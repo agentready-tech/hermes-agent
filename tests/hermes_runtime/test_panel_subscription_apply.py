@@ -647,6 +647,16 @@ async def test_go_standalone_switch_key_rotation_and_local_overrides_without_poo
                 assert subscriptions._config()["model"] == managed
                 assert (agent.provider, agent.model, agent.base_url, agent.api_key) == (
                     "custom", "managed-fixture", managed["base_url"], "managed-fixture-key")
+
+                config_path = home / "config.yaml"
+                config = subscriptions._config()
+                config.pop("providers")
+                config_path.write_text(json.dumps(config))
+                local_model("fixture-local", "session", provider=None)
+                local_model(managed["default"], "session", "custom")
+                submit()
+                assert observed[-1] == ("custom", managed["default"], "chat_completions",
+                                        "http://127.0.0.1:1/v1", "local-fixture-key")
                 assert subscriptions.disconnect(PROVIDER) == {"disconnected": True}
                 assert not (home / ".env").read_text().count(KEY_ENV)
         finally:

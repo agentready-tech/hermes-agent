@@ -108,6 +108,23 @@ class TestApplySessionModelOverride:
         assert rt["base_url"] == "https://openrouter.ai/api/v1"
         assert rt["api_mode"] == "chat_completions"
 
+    def test_panel_go_runtime_preserves_credential_and_endpoint_binding(self):
+        from providers.opencode_go import BASE_URL, PROVIDER
+
+        runner = _make_runner()
+        sk = build_session_key(_make_source())
+        runner._session_model_overrides[sk] = {
+            "model": "deepseek-flash", "provider": PROVIDER,
+            "api_key": "custom-fixture", "base_url": "https://custom.invalid/v1",
+        }
+        resolved = {"provider": PROVIDER, "api_mode": "chat_completions", "panel_go": True,
+                    "api_key": "own-fixture", "base_url": BASE_URL, "credential_pool": None}
+
+        model, runtime = runner._apply_session_model_override(sk, "deepseek-flash", dict(resolved))
+
+        assert model == "deepseek-flash"
+        assert runtime == resolved
+
     def test_no_override_returns_originals(self):
         runner = _make_runner()
         sk = build_session_key(_make_source())

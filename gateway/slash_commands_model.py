@@ -201,6 +201,7 @@ class GatewayModelCommandsMixin:
                 new_model=result.new_model, new_provider=result.target_provider,
                 api_key=result.api_key, base_url=result.base_url, api_mode=result.api_mode,
                 capabilities=getattr(result, "runtime_capabilities", None),
+                **({"panel_go": result.panel_go} if getattr(result, "panel_go", None) is not None else {}),
             )
         except Exception as exc:
             logger.warning(

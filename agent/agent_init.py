@@ -992,10 +992,10 @@ def _init_openai_client(agent, api_key, base_url, fallback_model, _provider_time
         raise RuntimeError(f"Failed to initialize OpenAI client: {e}")
 
 
-def _build_client(agent, api_key, base_url, fallback_model):
+def _build_client(agent, api_key, base_url, fallback_model, panel_go=None):
     from agent.agy_turn import initialize
     from providers.opencode_go import PROVIDER, is_panel_go_endpoint
-    agent._panel_go = agent.provider == PROVIDER and is_panel_go_endpoint(base_url)
+    agent._panel_go = panel_go if panel_go is not None else (agent.provider == PROVIDER and is_panel_go_endpoint(base_url))
     agent._anthropic_client = None
     agent._is_anthropic_oauth = False
     if initialize(agent, base_url):
@@ -2245,7 +2245,7 @@ def init_agent(
     checkpoint_max_snapshots: int = 20, checkpoint_max_total_size_mb: int = 500,
     checkpoint_max_file_size_mb: int = 10, pass_session_id: bool = False,
     requested_provider: str | None = None, capabilities: Optional[dict[str, bool]] = None, cwd: Optional[str] = None,
-    side_agent: bool = False, memory_manager=None,
+    side_agent: bool = False, memory_manager=None, panel_go: bool | None = None,
     tool_result_metadata_callback: Optional[Callable[..., dict]] = None,
 ):
     from agent.safe_worker_policy import safe_worker_enabled
@@ -2319,7 +2319,7 @@ def init_agent(
     _init_turn_state(agent, run_budget_seconds)
     _setup_logging(agent)
     _set_defaults(agent, _STREAM_STATE)
-    _build_client(agent, api_key, base_url, fallback_model)
+    _build_client(agent, api_key, base_url, fallback_model, panel_go)
     _init_fallback_chain(agent, fallback_model)
     _load_tools(agent, enabled_toolsets, disabled_toolsets)
     init_session_state(

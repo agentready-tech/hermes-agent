@@ -212,6 +212,8 @@ def _apply_pending_model_switch(sid: str, session: dict) -> None:
             from hermes_runtime.standalone.agy_selection import standalone_selection
             ticket = standalone_selection(selection, session.get("session_key"), model, pending["display_provider"])
             options = {"selection_ticket": ticket, "persist_override": False, "pin_session_override": False}
+        elif revision := pending.get("panel_managed_revision"):
+            options = {"panel_managed_revision": revision, "persist_override": False, "pin_session_override": False}
         result = _apply_model_switch(sid, session, pending["raw"],
                                      confirm_expensive_model=bool(pending.get("confirm_expensive_model")), **options)
         # Honour the expensive-model confirm: drop the switch rather than spend on a model the user

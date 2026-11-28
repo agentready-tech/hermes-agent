@@ -93,6 +93,7 @@ class ConfigSetParams(ProfileParams):
     scope: str | None = None
     confirm_expensive_model: bool = False
     panel_selection: PanelModelSelection | None = None
+    panel_managed_revision: str | None = None
 
 
 class ConfigSetResult(Result):

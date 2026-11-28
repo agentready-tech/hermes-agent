@@ -1050,7 +1050,7 @@ def panel_go_runtime(requested_provider: str, target_model: str | None, *, turn_
         raise AuthError("Connect OpenCode Go in Panel.", provider=PROVIDER, code="missing_api_key")
     runtime = _explicit_api_key_provider(
         PROVIDER, PROVIDER_REGISTRY[PROVIDER], PROVIDER, config.get("model", {}), key, BASE_URL, target_model)
-    return {**runtime, "source": RUNTIME_SOURCE}
+    return {**runtime, "source": RUNTIME_SOURCE, "panel_go": True}
 
 
 def resolve_runtime_provider(*, requested: Optional[str] = None, explicit_api_key: Optional[str] = None,

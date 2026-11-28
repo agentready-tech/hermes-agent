@@ -11,6 +11,10 @@ _MODEL_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._/\[\]:-]{0,159}")
 _API_KEY = re.compile(r"[!-~]{1,4096}")
 
 
+class PanelGoCredentialError(ValueError):
+    """The current Panel Go route no longer has a profile credential."""
+
+
 def valid_model_id(value) -> bool:
     return isinstance(value, str) and bool(_MODEL_ID.fullmatch(value))
 

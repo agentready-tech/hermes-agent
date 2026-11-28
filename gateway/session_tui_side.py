@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 # Strong references to the running side-agent threads (dropped as each one finishes).
 _RUNNING = set()
 _RUNTIME_KEYS = ('api_key', 'base_url', 'provider', 'requested_provider', 'api_mode', 'command', 'args',
-                 'credential_pool', 'max_tokens', 'capabilities')
+                 'credential_pool', 'max_tokens', 'capabilities', 'panel_go')
 
 
 def handlers(connection):

@@ -440,9 +440,15 @@ def _launch_tui(
 
     import tempfile
     # TUI child is a hermes process: propagate the profile-home contract via
-    # the single factory; keep secrets (the TUI/agent needs provider creds).
+    # the single factory; keep the provider credentials allowed in the process environment.
+    from hermes_cli.config import get_hermes_home
+    from hermes_cli.env_loader import _profile_only_dotenv_keys
     from tools.environments.local import build_subprocess_env
+
+    excluded = _profile_only_dotenv_keys(get_hermes_home(), protect_missing_config=True)
     env = build_subprocess_env(scrub_secrets=False, inherit_profile_home=True)
+    for key in excluded:
+        env.pop(key, None)
     _require_bypass_model(env, model, resume_session_id)
     # The directory this launch was invoked from is the source of truth. An inherited
     # HERMES_CWD (exported by an outer `hermes --tui`, or by the user's own shell) merely

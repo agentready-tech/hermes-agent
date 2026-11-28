@@ -753,6 +753,28 @@ class ClientLifecycleMixin:
             return False
 
 
+    def _require_panel_go_key(self) -> str:
+        from providers.opencode_go import PanelGoCredentialError, profile_go_key
+
+        if key := profile_go_key():
+            return key
+        self.api_key = self._anthropic_api_key = ""
+        self._env_creds_seen = None
+        self._client_kwargs.pop("api_key", None)
+        runtime = getattr(self, "_primary_runtime", None) or {}
+        for field in ("api_key", "anthropic_api_key", "compressor_api_key"):
+            if field in runtime:
+                runtime[field] = ""
+        runtime.get("client_kwargs", {}).pop("api_key", None)
+        if compressor := getattr(self, "context_compressor", None):
+            compressor.api_key = ""
+        self.release_clients()
+        anthropic, self._anthropic_client = getattr(self, "_anthropic_client", None), None
+        if anthropic is not None:
+            with suppress(Exception):
+                anthropic.close()
+        raise PanelGoCredentialError("OpenCode Go is disconnected. Connect it again in Panel.")
+
     def _resolve_env_credentials(self) -> Optional[tuple]:
         """Current ``.env``-sourced ``(api_key, base_url, default_base)`` for this provider, or ``None``.
 
@@ -760,11 +782,11 @@ class ClientLifecycleMixin:
         """
         if getattr(self, "_panel_go", False) is True:
             from hermes_cli.models import normalize_opencode_base_url
-            from providers.opencode_go import BASE_URL, PROVIDER, profile_go_key
+            from providers.opencode_go import BASE_URL, PROVIDER
 
+            key = self._require_panel_go_key()
             base_url = normalize_opencode_base_url(PROVIDER, self.api_mode, BASE_URL)
-            key = profile_go_key()
-            return (key, base_url, base_url) if key else None
+            return key, base_url, base_url
         try:
             from agent.credential_pool import get_env_prefer_dotenv
             from hermes_cli.auth import PROVIDER_REGISTRY
@@ -833,7 +855,19 @@ class ClientLifecycleMixin:
         latter resolve to ``provider="custom"`` with no registry entry, so they are matched through the
         runtime provider's config lookup instead.
         """
-        if self.api_mode != "chat_completions" or getattr(self, "_fallback_activated", False):
+        panel_go = getattr(self, "_panel_go", False) is True
+        if panel_go and self.api_mode == "anthropic_messages":
+            key = self._require_panel_go_key()
+            if self.api_key == key:
+                return False
+            client = self._build_direct_anthropic_client(key, self.base_url)
+            previous, self._anthropic_client = self._anthropic_client, client
+            self.api_key = self._anthropic_api_key = key
+            if previous is not None:
+                with suppress(Exception):
+                    previous.close()
+            return True
+        if not panel_go and (self.api_mode != "chat_completions" or getattr(self, "_fallback_activated", False)):
             return False
         resolved = self._resolve_env_credentials()
         if resolved is None:

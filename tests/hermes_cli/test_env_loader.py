@@ -707,3 +707,47 @@ if standalone:
     assert "OPENCODE_GO_API_KEY" in os.environ
 """, "tui" if standalone else "cli", str(cli_home)], cwd=Path(__file__).resolve().parents[2],
         env=env, capture_output=True, check=True, timeout=60)
+
+
+@pytest.mark.parametrize("config", [None, ""], ids=["missing", "empty"])
+@pytest.mark.parametrize("mode", ["--tui", "--cli", "model"])
+def test_first_cli_load_and_tui_launcher_keep_panel_key_private(tmp_path, config, mode):
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    if config is not None:
+        (tmp_path / "config.yaml").write_text(config)
+    (tmp_path / ".env").write_text("OPENCODE_GO_API_KEY=local-fixture\n")
+    env = {**os.environ, "HERMES_HOME": str(tmp_path)}
+    env.pop("OPENCODE_GO_API_KEY", None)
+    env.pop("HERMES_TUI", None)
+    if mode == "model":
+        env["HERMES_TUI"] = "1"
+    probe = """
+import importlib
+import os
+import sys
+from pathlib import Path
+from unittest.mock import patch
+
+tui = sys.argv[1] == "--tui"
+importlib.import_module("hermes_cli.main")
+assert ("OPENCODE_GO_API_KEY" not in os.environ) == tui
+if tui:
+    from hermes_cli import main_tui_launch
+    os.environ["OPENCODE_GO_API_KEY"] = "stale-launcher-fixture"
+    child = [sys.executable, "-c", "import os; assert 'OPENCODE_GO_API_KEY' not in os.environ"]
+    with patch.object(main_tui_launch, "_make_tui_argv", return_value=(child, Path.cwd())), \\
+         patch.object(main_tui_launch, "_print_tui_exit_summary"), \\
+         patch("hermes_cli.shared_session_attach.configure_tui_attachment"):
+        try:
+            main_tui_launch._launch_tui()
+        except SystemExit as exc:
+            assert exc.code == 0
+        else:
+            raise AssertionError("TUI launcher did not run its child")
+"""
+    result = subprocess.run([sys.executable, "-c", probe, mode], cwd=Path(__file__).resolve().parents[2],
+                            env=env, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr

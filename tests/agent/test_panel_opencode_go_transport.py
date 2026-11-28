@@ -209,3 +209,48 @@ def test_main_panel_go_turn_ignores_ambient_base_url(transport, tmp_path, rotate
     [request] = transport
     assert str(request.url) == f"{BASE_URL}/chat/completions"
     assert request.headers["authorization"] == f"Bearer {key}"
+
+
+def test_resolved_go_route_survives_config_change_before_agent_build(transport, tmp_path):
+    from gateway.run import GatewayRunner, _runtime_agent_kwargs
+    from hermes_cli.runtime_provider import resolve_runtime_provider
+    from run_agent import AIAgent
+
+    runtime = resolve_runtime_provider(requested=PROVIDER, target_model=_CHAT_MODEL)
+    _select_managed(tmp_path)
+    route = GatewayRunner._resolve_turn_agent_config(
+        SimpleNamespace(), "Fixture question", _CHAT_MODEL, _runtime_agent_kwargs(runtime),
+    )
+    agent = AIAgent(model=route["model"], **route["runtime"], quiet_mode=True,
+                    skip_memory=True, skip_context_files=True, enabled_toolsets=[])
+    try:
+        assert agent.run_conversation("Fixture question")["final_response"] == "ok"
+    finally:
+        agent.close()
+
+    [request] = transport
+    assert str(request.url) == f"{BASE_URL}/chat/completions"
+    assert request.headers["authorization"] == f"Bearer {_PROFILE_KEY}"
+
+
+@pytest.mark.parametrize("model", [_CHAT_MODEL, _MESSAGES_MODEL, "gpt-5.5"])
+def test_revoked_panel_go_session_refuses_the_next_turn_before_http(transport, tmp_path, monkeypatch, model):
+    from hermes_runtime.standalone.panel_subscriptions import Subscriptions
+    from providers.opencode_go import PanelGoCredentialError
+
+    agent = _go_agent(model)
+    service = Subscriptions(tmp_path, SimpleNamespace())
+    monkeypatch.setattr(service, "_request", lambda _path: {})
+    monkeypatch.setattr(service, "_claude", dict)
+    try:
+        _select_managed(tmp_path)
+        assert service.disconnect(PROVIDER) == {"disconnected": True}
+        assert KEY_ENV not in (tmp_path / ".env").read_text()
+        with pytest.raises(PanelGoCredentialError, match="OpenCode Go is disconnected"):
+            agent.run_conversation("Fixture question")
+        assert not agent.api_key
+        assert agent.client is None and agent._anthropic_client is None
+        assert not agent._primary_runtime.get("api_key")
+        assert transport == []
+    finally:
+        agent.close()

@@ -2183,7 +2183,7 @@ def _build_switched_client(agent, new_provider, api_key, base_url, api_mode, new
     agent.client = agent._create_openai_client(dict(agent._client_kwargs), reason="switch_model", shared=True)
 
 
-def _swap_switch_runtime(agent, new_model, new_provider, api_key, base_url, api_mode, old_provider, old_norm, new_norm) -> None:
+def _swap_switch_runtime(agent, new_model, new_provider, api_key, base_url, api_mode, old_provider, old_norm, new_norm, panel_go=None) -> None:
     """Swap identity/transport fields, reload the pool, rebuild the client (rolled back by the caller on error)."""
     # Clear the per-config override so the new model's context window is re-resolved.
     agent._config_context_length = None
@@ -2213,7 +2213,7 @@ def _swap_switch_runtime(agent, new_model, new_provider, api_key, base_url, api_
     # Reload the credential pool on provider change: a pool with a mismatched provider makes
     # recover_with_credential_pool short-circuit. Reload failure is non-fatal.
     from providers.opencode_go import PROVIDER, is_panel_go_endpoint
-    panel_go = agent._panel_go = new_norm == PROVIDER and is_panel_go_endpoint(agent.base_url)
+    panel_go = agent._panel_go = panel_go if panel_go is not None else (new_norm == PROVIDER and is_panel_go_endpoint(agent.base_url))
     if panel_go:
         # Resolver supplied the profile's only Go credential. Rotation must never use a pool.
         agent._credential_pool = None
@@ -2387,7 +2387,7 @@ def _persist_switch_billing_route(agent) -> None:
 
 
 def switch_model(
-    agent, new_model, new_provider, api_key='', base_url='', api_mode='', capabilities=None
+    agent, new_model, new_provider, api_key='', base_url='', api_mode='', capabilities=None, *, panel_go: bool | None = None
 ):
     """Switch the model/provider in-place for a live agent (rebuild clients, caching flags,
     compressor). Mirrors ``_try_activate_fallback()`` but also updates ``_primary_runtime`` so
@@ -2409,7 +2409,7 @@ def switch_model(
     snapshot = _snapshot_switch_state(agent)
     try:
         _swap_switch_runtime(
-            agent, new_model, new_provider, api_key, base_url, api_mode, old_provider, old_norm, new_norm
+            agent, new_model, new_provider, api_key, base_url, api_mode, old_provider, old_norm, new_norm, panel_go
         )
     except Exception:
         _restore_switch_snapshot(agent, snapshot)

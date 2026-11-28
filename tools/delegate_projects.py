@@ -96,6 +96,7 @@ def _build_child(parent, store, project, message):
         parent_agent=parent, session_id=sid, subagent_id=project["subagent_id"], override_provider=creds["provider"],
         override_base_url=creds["base_url"], override_api_key=creds["api_key"],
         override_api_mode=creds["api_mode"], override_request_overrides=creds.get("request_overrides"),
+        override_panel_go=creds.get("panel_go"),
         override_acp_command=creds.get("command"), override_acp_args=creds.get("args"), routing_cfg=cfg)
     child.ephemeral_system_prompt = store.instruction(project["subagent_id"], child.ephemeral_system_prompt)
     child._persistent_project_id = project["subagent_id"]

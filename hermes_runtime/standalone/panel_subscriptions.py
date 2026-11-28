@@ -400,7 +400,8 @@ class Subscriptions:
             # subscription's endpoint. Native model switching resolves the explicit provider.
             result = await call(2, "config.set", {"session_id": session["session_id"], "key": "model",
                 "value": f"{route['default']} --provider {route['provider']}", "confirm_expensive_model": True,
-                **({"panel_selection": selection} if selection else {})})
+                **({"panel_selection": selection} if selection else {}),
+                **({"panel_managed_revision": revision} if provider == "managed" and revision and not selection else {})})
         if ticket is not None:
             _verify_selection(ticket)
             expected = {"revision": revision, "generation": ticket.generation, "session_id": session["session_id"],

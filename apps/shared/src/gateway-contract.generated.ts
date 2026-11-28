@@ -498,6 +498,7 @@ export interface ConfigSetParams {
   scope?: string | null
   confirm_expensive_model?: boolean
   panel_selection?: PanelModelSelection | null
+  panel_managed_revision?: string | null
 }
 /** Standalone Panel's precondition for applying an already saved model selection. */
 export interface PanelModelSelection {

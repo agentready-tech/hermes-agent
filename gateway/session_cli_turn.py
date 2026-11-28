@@ -105,6 +105,7 @@ def one_turn_runtime(override, model, runtime_kwargs, config):
         runtime.update(credential_pool=None, command=None, args=[])
     runtime.update(provider=result.target_provider, requested_provider=result.target_provider,
                    api_key=result.api_key, base_url=result.base_url, api_mode=result.api_mode or None,
+                   panel_go=getattr(result, "panel_go", None),
                    request_overrides=dict(result.request_overrides or {}),
                    capabilities=dict(result.runtime_capabilities or {}))
     return result.new_model, runtime

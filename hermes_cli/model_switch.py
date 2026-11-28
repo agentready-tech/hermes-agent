@@ -458,6 +458,7 @@ class ModelSwitchResult:
     runtime_capabilities: Optional[dict[str, bool]] = None
     model_info: Optional[ModelInfo] = None
     is_global: bool = False
+    panel_go: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -1189,6 +1190,7 @@ class _Switch:
     validation_headers: dict = field(default_factory=dict)
     suppress_ollama_headers: bool = False
     validation: dict = field(default_factory=dict)
+    panel_go: bool | None = None
 
     def fail(self, message: str, **fields) -> ModelSwitchResult:
         return ModelSwitchResult(success=False, is_global=self.is_global, error_message=message, **fields)
@@ -1209,6 +1211,7 @@ class _Switch:
         self.api_key, self.base_url = rt.get("api_key", ""), rt.get("base_url", "")
         self.api_mode = rt.get("api_mode", "")
         self.validation_headers = rt.get("extra_headers") or self.validation_headers
+        self.panel_go = bool(rt.get("panel_go"))
 
 
 def _route_explicit_provider(st: _Switch) -> Optional[ModelSwitchResult]:
@@ -1734,23 +1737,24 @@ def _build_switch_result(st: _Switch) -> ModelSwitchResult:
         provider_label=st.provider_label, resolved_via_alias=st.resolved_alias, capabilities=capabilities,
         runtime_capabilities={
             k: v for k, v in runtime_capabilities.items() if isinstance(k, str) and isinstance(v, bool)},
-        model_info=model_info, is_global=st.is_global)
+        model_info=model_info, is_global=st.is_global, panel_go=st.panel_go if st.target_provider == "opencode-go" else None)
 
 
-def _switch_panel_go(model: str, requested: str, current: str, is_global: bool) -> ModelSwitchResult | None:
-    from providers.opencode_go import PROVIDER, is_panel_go_route, selected_panel_managed_route
+def _switch_panel_go(model, requested, current, is_global, panel_managed_revision) -> ModelSwitchResult | None:
+    from providers.opencode_go import PROVIDER, is_panel_go_route, panel_settings, selected_panel_managed_route
 
-    if requested not in (PROVIDER, "custom"):
+    if requested != PROVIDER and panel_managed_revision is None:
         return None
     from hermes_cli.runtime_provider import load_config, resolve_runtime_provider
     from hermes_cli.auth import AuthError
     from hermes_cli.models import normalize_opencode_model_id
 
     config = load_config()
-    if requested == "custom":
+    if panel_managed_revision is not None:
         route = selected_panel_managed_route(config)
-        if route is None or route["default"] != model:
-            return None
+        if (requested != "custom" or route is None or route["default"] != model
+                or panel_settings(config).get("model_selection_revision") != panel_managed_revision):
+            return ModelSwitchResult(False, error_message="The saved Panel inference selection has changed.")
         from hermes_cli.config import get_env_value_prefer_dotenv
 
         key = get_env_value_prefer_dotenv(route["key_env"])
@@ -1759,7 +1763,7 @@ def _switch_panel_go(model: str, requested: str, current: str, is_global: bool) 
         return ModelSwitchResult(
             True, new_model=model, target_provider=requested, provider_changed=current != requested,
             api_key=key, base_url=route["base_url"], api_mode=route.get("api_mode") or "chat_completions",
-            is_global=is_global,
+            is_global=is_global, panel_go=False,
         )
     if not is_panel_go_route(config):
         return None
@@ -1771,20 +1775,21 @@ def _switch_panel_go(model: str, requested: str, current: str, is_global: bool) 
     return ModelSwitchResult(
         True, new_model=model, target_provider=requested, provider_changed=current != requested,
         api_key=runtime["api_key"], base_url=runtime["base_url"],
-        api_mode=runtime["api_mode"], is_global=is_global)
+        api_mode=runtime["api_mode"], is_global=is_global, panel_go=runtime.get("panel_go", False))
 
 
 def switch_model(
     raw_input: str, current_provider: str, current_model: str, current_base_url: str = "",
     current_api_key: str = "", is_global: bool = False, explicit_provider: str = "",
-    user_providers: dict | None = None, custom_providers: list | None = None) -> ModelSwitchResult:
+    user_providers: dict | None = None, custom_providers: list | None = None,
+    *, panel_managed_revision: str | None = None) -> ModelSwitchResult:
     """Core model-switching pipeline shared between CLI and gateway.
 
     Route (PATH A with ``--provider``, else PATH B) -> credentials -> validation -> result; each
     step returns a failure :class:`ModelSwitchResult` to stop the chain, or ``None`` to continue.
     ``user_providers`` / ``custom_providers`` are the config.yaml ``providers:`` dict and
     ``custom_providers:`` list."""
-    if panel_switch := _switch_panel_go(raw_input.strip(), explicit_provider, current_provider, is_global):
+    if panel_switch := _switch_panel_go(raw_input.strip(), explicit_provider, current_provider, is_global, panel_managed_revision):
         return panel_switch
     from providers.agy_policy import AgyError, PROVIDER, is_agy
     if is_agy(explicit_provider) or (not explicit_provider and is_agy(current_provider)):

@@ -283,7 +283,8 @@ def _commit_agent_switch(sid: str, session: dict, agent, result, current_model: 
         agent.switch_model(
             new_model=result.new_model, new_provider=result.target_provider, api_key=result.api_key,
             base_url=result.base_url, api_mode=result.api_mode,
-            capabilities=getattr(result, "runtime_capabilities", None))
+            capabilities=getattr(result, "runtime_capabilities", None),
+            **({"panel_go": result.panel_go} if getattr(result, "panel_go", None) is not None else {}))
     except Exception as exc:
         # The in-place swap rolled the agent back and re-raised. Abort the whole commit (worker
         # restart, persist, marker, override, config write) or the session pins a broken model.
@@ -312,7 +313,8 @@ def _commit_agent_switch(sid: str, session: dict, agent, result, current_model: 
 def _apply_model_switch(
     sid: str, session: dict, raw_input: str, *, confirm_expensive_model: bool = False,
     pin_session_override: bool = True, parsed_flags: Any | None = None,
-    persist_override: bool | None = None, count_switch: bool = True, selection_ticket=None) -> dict:
+    persist_override: bool | None = None, count_switch: bool = True, selection_ticket=None,
+    panel_managed_revision: str | None = None) -> dict:
     """``count_switch=False``: an internal swap (config adoption, MoA one-shot and its restore), not a
     user's /model pick, so it stays out of the shared-metrics switch count."""
     from hermes_cli.model_switch import switch_model
@@ -338,7 +340,8 @@ def _apply_model_switch(
         raw_input=model_input, current_provider=current_provider, current_model=current_model,
         current_base_url=current_base_url, current_api_key=current_api_key, is_global=persist_global,
         explicit_provider=explicit_provider, user_providers=user_provs,
-        custom_providers=custom_provs)
+        custom_providers=custom_provs,
+        **({"panel_managed_revision": panel_managed_revision} if panel_managed_revision else {}))
     if not result.success:
         raise ValueError(result.error_message or "model switch failed")
     restore_snapshot = _snapshot_agent_model_runtime(agent) if (one_turn and agent) else None
@@ -558,9 +561,13 @@ def _refresh_panel_go_key(sid, session):
 
 
 def _require_panel_go_switch(sid, session, model, provider, config):
+    from providers.opencode_go import panel_settings
+
+    revision = panel_settings(config).get("model_selection_revision") if provider == "custom" else None
     try:
         _apply_model_switch(sid, session, f"{model} --provider {provider}", confirm_expensive_model=True,
-                            pin_session_override=False, persist_override=False, count_switch=False)
+                            pin_session_override=False, persist_override=False, count_switch=False,
+                            **({"panel_managed_revision": revision} if revision else {}))
     except Exception:  # health: allow BLE001 -- the turn must surface a fixed message, never provider errors
         raise ValueError(_PANEL_GO_APPLY_ERROR) from None
     if not _panel_go_route_matches(session.get("agent"), model, provider, config):
