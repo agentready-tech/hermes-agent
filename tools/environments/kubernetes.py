@@ -4,8 +4,9 @@ import json
 import logging
 import re
 import subprocess
-import sys
 import uuid
+from contextlib import contextmanager, nullcontext
+from threading import RLock
 
 from tools.environments.base import BaseEnvironment, EnvironmentConnectionError
 from tools.environments.base_output import _popen_bash
@@ -24,12 +25,12 @@ def validate_target(namespace: str, pod: str, container: str) -> None:
             raise ValueError(f"Set a valid terminal.kubernetes_{label}; an explicit sandbox target is required")
 
 
-def read_pod(executable: str, namespace: str, pod: str, *, missing_ok: bool = False) -> dict:
+def read_pod(executable: str, namespace: str, pod: str, *, missing_ok: bool = False, timeout: float = 15) -> dict:
     args = [executable, "--namespace", namespace, "get", "pod", pod, "-o", "json"]
     if missing_ok:
         args.append("--ignore-not-found")
     try:
-        result = run_capture(args, timeout=15)
+        result = run_capture(args, timeout=timeout)
     except (OSError, subprocess.SubprocessError) as error:
         raise EnvironmentConnectionError("Cannot reach the configured Kubernetes sandbox") from error
     if result.returncode:
@@ -98,31 +99,51 @@ class KubernetesEnvironment(BaseEnvironment):
                 raise ValueError("On-demand Kubernetes lifecycle requires the enrolled sandbox StatefulSet")
             self.lifecycle = SandboxLifecycle(get_hermes_home(), self._kubectl_exe, namespace, idle_seconds)
         super().__init__(cwd=cwd, timeout=timeout, persist_env=persistent)
+        self._identity_lock = RLock()
         self.kubernetes_identity = {}
         if probe_only:
             self.kubernetes_identity = self._identity()
-        else:
+        elif not self.lifecycle or not self.lifecycle.recreates_pod:
             self.activate()
 
     def activate(self) -> None:
-        """A real use may wake an idle sandbox, even when an environment is cached."""
+        """Prepare the target. The execution boundary records real use."""
         if self.lifecycle:
             if self._probe_only:
                 raise EnvironmentConnectionError("The probe cannot activate a Kubernetes sandbox")
+            if self.lifecycle.recreates_pod:
+                with self.operation(arm=False, wake=False):
+                    return
             with self.lifecycle.active() as (identity, _):
                 current = {**identity, "kubectl": self._kubectl_exe}
                 self._refresh_identity(current)
         else:
             self._refresh_identity(self._identity())
 
-    def _refresh_identity(self, current: dict) -> None:
-        if current != self.kubernetes_identity:
-            recreated = bool(self.kubernetes_identity)
-            self.kubernetes_identity = current
-            self._snapshot_ready = False
-            self.init_session()
-            if recreated:
-                self._mark_recreated()
+    @contextmanager
+    def operation(self, *, arm=True, bind=True, wake=True):
+        if self._probe_only or not self.lifecycle or not self.lifecycle.recreates_pod:
+            yield
+            return
+        admitted = self.lifecycle.current_admission() if bind else None
+        context = nullcontext(admitted) if admitted else self.lifecycle.active(arm=arm, bind=bind, wake=wake)
+        with context as (identity, _):
+            self._refresh_identity({**identity, "kubectl": self._kubectl_exe}, snapshot=False)
+            yield
+
+    def _refresh_identity(self, current: dict, *, snapshot=True) -> None:
+        with self._identity_lock:
+            if current != self.kubernetes_identity:
+                recreated = bool(self.kubernetes_identity)
+                self.kubernetes_identity = current
+                self._snapshot_ready = False
+                self._prefer_nonlogin = False
+                if snapshot:
+                    self.init_session()
+                if recreated:
+                    from tools.environments.streams import close_port_forwards
+                    close_port_forwards(self)
+                    self._mark_recreated()
 
     def _identity(self) -> dict:
         if self.lifecycle:
@@ -131,7 +152,8 @@ class KubernetesEnvironment(BaseEnvironment):
         return {**pod_identity(value, self.namespace, self.pod, self.container), "kubectl": self._kubectl_exe}
 
     def exec_prefix(self, *, user: str | None = None, interactive: bool = True,
-                    passive: bool = False, require_current: bool = False, expected_uid: str = "") -> list[str]:
+                    passive: bool = False, require_current: bool = False, expected_uid: str = "",
+                    expected_container: str = "") -> list[str]:
         argv = [self._kubectl_exe, "--namespace", self.namespace, "exec"]
         if interactive:
             argv.append("-i")
@@ -139,32 +161,57 @@ class KubernetesEnvironment(BaseEnvironment):
         if user:
             argv.extend(["runuser", "-u", user, "--"])
         if self.lifecycle:
+            admitted = self.lifecycle.current_admission()
+            if admitted and not expected_uid:
+                expected_uid = admitted[0]["uid"]
+                expected_container = admitted[0]["container_id"]
+                passive = True
             # A probe-only handle stays tied to the same existing Pod.
             passive = passive or self._probe_only
             if (passive or require_current) and not expected_uid:
                 expected_uid = self.kubernetes_identity["uid"]
-            return [sys.executable, "-m", "tools.environments.kubernetes_lifecycle", str(self.lifecycle.home),
-                    self.namespace, str(self.lifecycle.idle_seconds), "passive" if passive else "active",
-                    expected_uid, *argv]
+                expected_container = self.kubernetes_identity["container_id"]
+            expected = f"{expected_uid}|{expected_container}" if expected_container else expected_uid
+            return self.lifecycle.exec_argv(argv, passive=passive, expected=expected)
         return argv
 
     def _before_execute(self) -> None:
-        self.activate()
+        if self.lifecycle and self.lifecycle.current_admission():
+            if not self._snapshot_ready:
+                with self._identity_lock:
+                    if not self._snapshot_ready:
+                        self.init_session()
+        elif not self._probe_only:
+            self.activate()
+
+    def execute(self, command: str, cwd: str = "", **kwargs) -> dict:
+        with self.operation():
+            return super().execute(command, cwd, **kwargs)
 
     def _run_bash(self, cmd_string: str, *, login: bool = False, timeout: int = 120,
                   stdin_data: str | None = None) -> subprocess.Popen:
         values, unset = resolve_passthrough_env()
         record = f"{self.get_temp_dir()}/hermes-kube-{uuid.uuid4().hex}.json"
         payload = frame(cmd_string, record, values, unset, login, stdin_data)
-        proc = _popen_bash(self.exec_prefix(require_current=True) + ["python3", "-c", RUN], payload)
+        admitted = self.lifecycle.current_admission() if self.lifecycle else None
+        # Keep the underlying exec client pinned if the foreground waiter exits early.
+        identity = admitted[0] if admitted else self.kubernetes_identity
+        argv = self.exec_prefix(require_current=True) + ["python3", "-c", RUN]
+        with self.lifecycle.child_exec_fds() if admitted else nullcontext(()) as fds:
+            kwargs = {"pass_fds": fds} if fds else {}
+            proc = _popen_bash(argv, payload, **kwargs)
         proc._hermes_kubernetes_record = record
+        proc._hermes_kubernetes_identity = identity.copy()
         return proc
 
     def _kill_process(self, proc) -> None:
         record = getattr(proc, "_hermes_kubernetes_record", None)
         if record and proc.poll() is None:
             try:
-                run_capture(self.exec_prefix(passive=True) + ["python3", "-c", CANCEL, record], timeout=8)
+                target = proc._hermes_kubernetes_identity
+                prefix = self.exec_prefix(passive=True, expected_uid=target["uid"],
+                                          expected_container=target["container_id"])
+                run_capture(prefix + ["python3", "-c", CANCEL, record], timeout=8)
             except (OSError, subprocess.SubprocessError):
                 logger.warning("Kubernetes command cancellation could not reach its sandbox")
         super()._kill_process(proc)

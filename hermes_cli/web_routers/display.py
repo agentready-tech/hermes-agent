@@ -22,12 +22,14 @@ import asyncio
 from dataclasses import dataclass, field
 import logging
 import threading
+import time
 from pathlib import Path
 from typing import Optional
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from hermes_cli.web_server_chat import _ws_request_is_allowed
+from tools.bot_desktop.rfb_filter import RfbClientFilter, _CLIENT_CUT_TEXT
 
 _log = logging.getLogger(__name__)
 router = APIRouter()
@@ -54,6 +56,25 @@ class _ViewerStreams:
 
 
 _viewer_streams: dict[tuple[str, str], _ViewerStreams] = {}
+
+
+class _DesktopInputFilter(RfbClientFilter):
+    """Count accepted clipboard input while preserving the sandbox helper's wire ABI."""
+
+    def __init__(self, authorize, on_user_input):
+        self._authorize = authorize
+        self._message_type = None
+        super().__init__(self._admit_input, on_user_input=on_user_input)
+
+    def _message_length(self):
+        self._message_type = self._buf[0]
+        return super()._message_length()
+
+    def _admit_input(self):
+        allowed = self._authorize()
+        if allowed and self._message_type == _CLIENT_CUT_TEXT:
+            self._on_user_input()
+        return allowed
 
 
 def connected_viewer_generation(viewer_id: str) -> Optional[int]:
@@ -133,7 +154,7 @@ async def display_ws(ws: WebSocket) -> None:
     await _bridge(ws, info)
 
 
-async def _open_rfb(profile_home: Path):
+async def _open_rfb(profile_home: Path, *, expected_generation: str | None = None):
     """``(reader, writer, relay)`` for THIS profile's Xvnc. Gateway-hosted screen: its unix socket. Screen inside
     the terminal backend: a ``docker exec`` / ``ssh`` relay whose stdio IS the RFB stream (``relay`` is that
     Popen; None for a socket). Raises OSError when nothing is running."""
@@ -142,6 +163,11 @@ async def _open_rfb(profile_home: Path):
 
     def owned_open():
         with _session_profile_runtime_scope({"profile_home": str(profile_home)}, hydrate_secrets=False):
+            if expected_generation is not None:
+                try:
+                    return _bd_runtime.open_rfb_stream(expected_generation=expected_generation)
+                except RuntimeError:
+                    raise OSError("sandbox screen generation changed") from None
             if _bd_runtime.sandbox_screen_running():
                 return _bd_runtime.open_rfb_stream()
         return None
@@ -181,6 +207,10 @@ async def _open_browser_rfb(info):
     from tui_gateway.server import _session_profile_runtime_scope
     def owned_open():
         with _session_profile_runtime_scope({"profile_home":info["hermes_home"]},hydrate_secrets=False):
+            if info.get("sandbox_generation"):
+                from tools.bot_desktop.runtime import screen_generation
+                if screen_generation() != info["sandbox_generation"]:
+                    raise OSError("sandbox screen generation changed")
             return browser_window.open_stream(info["viewer_id"],info["lease_epoch"],info["window_nonce"])
     relay=None;writer=None
     try:
@@ -222,11 +252,12 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
     the lease."""
     from hermes_constants import hermes_home_key
     from tools.bot_desktop import lease as _lease
-    from tools.bot_desktop.rfb_filter import RfbClientFilter
+    from tools.environments.kubernetes_pins import async_pin
 
     profile_home = str(info["hermes_home"])
     profile_key = hermes_home_key(profile_home)
     viewer_id = str(info.get("viewer_id") or info.get("user_id") or "viewer")
+    generation = info.get("sandbox_generation")
     is_desktop = info.get("surface") != "browser-window"
     viewer_idle_seconds = _desktop_viewer_idle_seconds(profile_home) if is_desktop else 0
     stream_key = (profile_key, viewer_id)
@@ -253,7 +284,8 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
 
     try:
         reader, writer, relay = (await _open_browser_rfb(info) if info.get("surface")=="browser-window"
-                                 else await _open_rfb(Path(profile_home)))
+                                 else await _open_rfb(Path(profile_home), **(
+                                     {"expected_generation": generation} if generation else {})))
     except OSError as exc:
         with streams.lock:streams.opening -= 1
         if info.get("surface")=="browser-window":await _finish_browser_view(info,lambda action:_commit_finish(action,failed=True))
@@ -310,12 +342,16 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
     unsubscribe = _lease.on_change(_on_lease)
 
     last_user_input = loop.time()
+    input_epoch = None
 
     def touch_user_input() -> None:
-        nonlocal last_user_input
-        last_user_input = loop.time()
+        nonlocal last_user_input, input_epoch
+        if generation:
+            input_epoch = last_held_epoch["value"]
+        else:
+            last_user_input = loop.time()
 
-    rfb_filter = RfbClientFilter(_may_send_input, on_user_input=touch_user_input)
+    rfb_filter = _DesktopInputFilter(_may_send_input, on_user_input=touch_user_input)
 
     view_change = {"value":False}
     activity_file = Path(profile_home) / "bot-desktop" / "activity"
@@ -346,7 +382,44 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
             _stamp_activity()
             await ws.send_bytes(chunk)  # awaiting the send is the backpressure toward Xvnc
 
+    async def deliver_user_input(data: bytes, epoch: int) -> None:
+        from contextlib import contextmanager
+        from tools.bot_desktop import runtime
+        from tui_gateway.server import _session_profile_runtime_scope
+
+        @contextmanager
+        def pin():
+            with _session_profile_runtime_scope({"profile_home": profile_home}, hydrate_secrets=False):
+                lifecycle = runtime.managed_sandbox_lifecycle()
+                if lifecycle is None:
+                    raise RuntimeError("The Kubernetes sandbox stream target changed")
+                uid, _, container = generation.partition("|")
+                with lifecycle.pin_live_stream(uid, container) as admission:
+                    yield lifecycle, admission
+
+        nonlocal last_user_input
+        try:
+            async with async_pin(pin()) as (lifecycle, admission):
+                path = _lease._path(profile_home)
+                with _lease._locked(path):
+                    current = _lease._read(path)
+                    deadline = _lease._deadline(current)
+                    if (not _owns_stream() or viewer_closed.is_set() or current.holder != _lease.HUMAN
+                            or current.viewer_id != viewer_id or current.epoch != epoch or deadline is None
+                            or deadline <= time.time()):
+                        return
+                    writer.write(data)
+                last_user_input = loop.time()
+                await asyncio.to_thread(lifecycle.record_activity, *admission)
+                try:
+                    await asyncio.wait_for(writer.drain(), timeout=5)
+                finally:
+                    await asyncio.to_thread(lifecycle._finish, admission[0])
+        except (OSError, RuntimeError):
+            await ws.close(code=_CLOSE_DESKTOP_GONE, reason="sandbox screen generation changed")
+
     async def ws_to_rfb() -> None:
+        nonlocal input_epoch
         while True:
             message = await ws.receive()
             if message.get("type") == "websocket.disconnect":
@@ -362,13 +435,17 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
                 await ws.close(code=_CLOSE_PROTOCOL, reason="RFB is binary")
                 return
             try:
+                input_epoch = None
                 allowed = rfb_filter.feed(data)
             except ValueError as exc:
                 await ws.close(code=_CLOSE_PROTOCOL, reason=str(exc)[:100])
                 return
             if allowed:
-                writer.write(allowed)
-                await writer.drain()  # backpressure toward the browser
+                if input_epoch is not None:
+                    await deliver_user_input(allowed, input_epoch)
+                else:
+                    writer.write(allowed)
+                    await writer.drain()  # backpressure toward the browser
 
     async def watch_eviction() -> None:
         await evicted.wait()

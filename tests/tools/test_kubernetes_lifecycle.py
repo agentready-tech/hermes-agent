@@ -28,7 +28,9 @@ def sandbox(monkeypatch, tmp_path):
 
     def pod(identity):
         return {
-            "metadata": {"namespace": namespace, "name": "sandbox-0", "uid": identity},
+            "metadata": {"namespace": namespace, "name": "sandbox-0", "uid": identity,
+                         "ownerReferences": [{"kind": "StatefulSet", "apiVersion": "apps/v1",
+                                              "name": "sandbox", "controller": True}]},
             "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}],
                        "containerStatuses": [{"name": "sandbox", "containerID": "containerd://" + identity,
                                               "state": {"running": {"startedAt": "now"}}}]},
@@ -161,7 +163,8 @@ def test_scale_requires_a_valid_spec(tmp_path, monkeypatch, spec):
         lifecycle._scale()
 
 
-def test_cached_terminal_wakes_after_retirement_but_stream_probe_does_not(tmp_path, monkeypatch):
+@pytest.mark.parametrize("managed", [False, True])
+def test_cached_terminal_wakes_after_retirement_but_stream_probe_does_not(tmp_path, monkeypatch, managed):
     from tools.environments import streams
     from tools.environments.kubernetes import KubernetesEnvironment
 
@@ -169,6 +172,8 @@ def test_cached_terminal_wakes_after_retirement_but_stream_probe_does_not(tmp_pa
     profile.mkdir()
     namespace = "agentsee-a-" + "a" * 32
     monkeypatch.setenv("HERMES_HOME", str(profile))
+    if managed:
+        _enroll_job(SandboxLifecycle(profile, "kubectl", namespace, 300))
     state = tmp_path / "replicas.json"
     state.write_text(json.dumps({"replicas": 0, "version": 0, "scales": []}))
     kubectl = tmp_path / "kubectl"
@@ -191,9 +196,16 @@ def test_cached_terminal_wakes_after_retirement_but_stream_probe_does_not(tmp_pa
         "    s['version'] += 1\n"
         "    s['scales'].append(s['replicas'])\n"
         "    path.write_text(json.dumps(s))\n"
+        "elif args[0] == 'delete':\n"
+        "    options = json.load(sys.stdin)\n"
+        "    assert options['preconditions']['uid'] == str(s['version'])\n"
+        "    assert 'gracePeriodSeconds' not in options and s['replicas'] == 1\n"
+        "    s['version'] += 1\n"
+        "    path.write_text(json.dumps(s))\n"
         "elif args[2:5] == ['get', 'pod', 'sandbox-0']:\n"
         "    if s['replicas']:\n"
-        "        print(json.dumps({'metadata': {'namespace':namespace,'name':'sandbox-0','uid':str(s['version'])},"
+        "        print(json.dumps({'metadata': {'namespace':namespace,'name':'sandbox-0','uid':str(s['version']),"
+        "'ownerReferences':[{'kind':'StatefulSet','apiVersion':'apps/v1','name':'sandbox','controller':True}]},"
         "'status':{'phase':'Running','conditions':[{'type':'Ready','status':'True'}],"
         "'containerStatuses':[{'name':'sandbox','containerID':str(s['version']),'state':{'running':{'startedAt':'now'}}}]}}))\n"
         "else:\n"
@@ -215,25 +227,35 @@ def test_cached_terminal_wakes_after_retirement_but_stream_probe_does_not(tmp_pa
     env = make_env()
     assert env.execute("printf first")["output"].strip() == "first"
     old_uid = env.kubernetes_identity["uid"]
-    _age(env.lifecycle.activity, 301)
-    last_use = env.lifecycle.activity.stat().st_mtime_ns
+    def age_use():
+        if managed:
+            idle = env.lifecycle.idle
+            value = json.loads(idle.read_text())
+            value["last_used_at"] -= 301
+            idle.write_text(json.dumps(value))
+        else:
+            _age(env.lifecycle.activity, 301)
+
+    age_use()
+    activity = env.lifecycle.idle if managed else env.lifecycle.activity
+    last_use = activity.stat().st_mtime_ns
     probe = make_env(probe_only=True)
     assert streams.run_in(probe, ["printf", "watchdog receipt"]).stdout == b"watchdog receipt"
-    assert env.lifecycle.activity.stat().st_mtime_ns == last_use
+    assert activity.stat().st_mtime_ns == last_use
     with pytest.raises(EnvironmentConnectionError, match="cannot activate"):
         probe.activate()
     assert env.lifecycle.stop_if_idle()
     assert streams.run_in(probe, ["printf", "forbidden"]).returncode == 125
     assert streams.probe_in(env, ["printf", "forbidden"]).returncode == 125
-    assert json.loads(state.read_text())["scales"] == [1, 0]
+    assert json.loads(state.read_text())["scales"] == ([1] if managed else [1, 0])
     assert env.execute("printf next")["output"].strip() == "next"
     assert env.kubernetes_identity["uid"] != old_uid
-    assert json.loads(state.read_text())["scales"] == [1, 0, 1]
-    _age(env.lifecycle.activity, 301)
+    assert json.loads(state.read_text())["scales"] == ([1] if managed else [1, 0, 1])
+    age_use()
     assert env.lifecycle.stop_if_idle()
     result = streams.run_in(env, ["printf", "workspace request"])
     assert result.stdout == b"workspace request"
-    assert json.loads(state.read_text())["scales"] == [1, 0, 1, 0, 1]
+    assert json.loads(state.read_text())["scales"] == ([1] if managed else [1, 0, 1, 0, 1])
 
 
 def test_mcp_tool_dispatch_wakes_new_pod_and_holds_it_through_rpc(sandbox, monkeypatch):
@@ -343,3 +365,456 @@ async def test_mcp_connection_loop_is_passive_and_releases_its_forwarding_listen
             worker.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await worker
+
+
+def _enroll_job(lifecycle):
+    (lifecycle.home / "base-plan.json").write_text(json.dumps({"items": [{
+        "kind": "RoleBinding",
+        "metadata": {"name": "shared-hermes-sandbox", "namespace": lifecycle.namespace},
+        "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole",
+                    "name": "agentsee-sandbox-runtime"},
+    }]}))
+
+
+def test_job_profile_replaces_once_without_scaling_down(sandbox, monkeypatch):
+    lifecycle, state, pod = sandbox
+    _enroll_job(lifecycle)
+    deleted = []
+
+    def delete(argv, **kwargs):
+        assert argv[1:3] == ["delete", "--raw"]
+        options = json.loads(kwargs["input"])
+        assert options == {"apiVersion": "v1", "kind": "DeleteOptions",
+                           "preconditions": {"uid": state["pod"]["metadata"]["uid"]}}
+        deleted.append(options["preconditions"]["uid"])
+        state["pod"] = pod("replacement")
+        return SimpleNamespace(returncode=0, stderr="")
+
+    monkeypatch.setattr("tools.environments.kubernetes_lifecycle.subprocess.run", delete)
+    now = time.time()
+    monkeypatch.setattr("tools.environments.kubernetes_lifecycle.time.time", lambda: now)
+    with lifecycle.active() as (identity, _):
+        assert identity["uid"] == "generation-1"
+    if lifecycle.activity.exists():
+        _age(lifecycle.activity, 310)
+    now += 310
+    assert lifecycle.stop_if_idle()
+    assert state["scales"] == [1]
+    assert lifecycle.identity()["uid"] == "replacement"
+    for _ in range(2):
+        now += 310
+        assert not lifecycle.stop_if_idle()
+    assert deleted == ["generation-1"]
+
+
+@pytest.fixture
+def managed_sandbox(sandbox, monkeypatch):
+    lifecycle, state, pod = sandbox
+    _enroll_job(lifecycle)
+    now = [time.time()]
+    monkeypatch.setattr("tools.environments.kubernetes_lifecycle.time.time", lambda: now[0])
+    return lifecycle, state, pod, now
+
+
+def test_replacing_fences_old_uid_through_absent_pending_and_old_container(managed_sandbox, monkeypatch):
+    lifecycle, state, pod, now = managed_sandbox
+    with lifecycle.active() as (identity, _):
+        old = identity["uid"]
+    old_pod = state["pod"]
+    replacements = []
+
+    def delete(*args, **kwargs):
+        replacements.append(json.loads(kwargs["input"])["preconditions"]["uid"])
+        assert lifecycle._read_idle().phase == "replacing"
+        return SimpleNamespace(returncode=0, stderr="")
+
+    monkeypatch.setattr("tools.environments.kubernetes_lifecycle.subprocess.run", delete)
+    now[0] += 301
+    assert lifecycle.stop_if_idle()
+    with pytest.raises(EnvironmentConnectionError, match="being replaced"):
+        lifecycle.identity()
+
+    terminating = pod(old)
+    terminating["metadata"]["deletionTimestamp"] = "now"
+    pending = pod("next")
+    pending["status"]["conditions"][0]["status"] = "False"
+    stale_container = pod("next")
+    stale_container["status"]["containerStatuses"] = old_pod["status"]["containerStatuses"]
+    reads = iter((old_pod, terminating, {}, pending, stale_container, pod("next")))
+    monkeypatch.setattr(lifecycle, "_pod", lambda: next(reads))
+    with lifecycle.active() as (identity, _):
+        assert identity["uid"] == "next"
+        assert not lifecycle.stop_if_idle()
+    assert replacements == [old]
+    assert lifecycle._read_idle().phase == "armed"
+
+
+@pytest.mark.parametrize("result", ["NotFound", "Conflict", "timeout"])
+def test_delete_outcome_is_reconciled_after_api_already_changed_uid(managed_sandbox, monkeypatch, result):
+    import subprocess
+
+    lifecycle, state, pod, now = managed_sandbox
+    with lifecycle.active():
+        pass
+    old_uid = state["pod"]["metadata"]["uid"]
+    attempts = []
+
+    def delete(argv, **kwargs):
+        attempts.append(json.loads(kwargs["input"])["preconditions"]["uid"])
+        state["pod"] = pod("external")
+        if result == "timeout":
+            raise subprocess.TimeoutExpired(argv, 1)
+        return SimpleNamespace(returncode=1, stderr=f"Error from server ({result}): synthetic")
+
+    monkeypatch.setattr("tools.environments.kubernetes_lifecycle.subprocess.run", delete)
+    now[0] += 301
+    assert not lifecycle.stop_if_idle()
+    assert lifecycle._read_idle().phase == "replacing"
+    lifecycle = _restart(lifecycle, monkeypatch)
+    assert not lifecycle.stop_if_idle()
+    assert lifecycle._read_idle().phase == "disarmed"
+    assert attempts == [old_uid]
+    assert state["scales"] == [1]
+
+
+def _restart(lifecycle, monkeypatch):
+    restarted = SandboxLifecycle(lifecycle.home, lifecycle.executable, lifecycle.namespace, lifecycle.idle_seconds)
+    for method in ("_scale", "_set_scale", "_pod"):
+        monkeypatch.setattr(restarted, method, getattr(lifecycle, method))
+    return restarted
+
+
+def test_uncertain_delete_reissues_only_original_uid_after_backoff(managed_sandbox, monkeypatch):
+    import subprocess
+
+    lifecycle, state, pod, now = managed_sandbox
+    with lifecycle.active():
+        pass
+    calls = []
+
+    def delete(argv, **kwargs):
+        calls.append(json.loads(kwargs["input"])["preconditions"]["uid"])
+        if len(calls) == 1:
+            raise subprocess.TimeoutExpired(argv, 1)
+        state["pod"] = pod("replacement")
+        return SimpleNamespace(returncode=0, stderr="")
+
+    monkeypatch.setattr("tools.environments.kubernetes_lifecycle.subprocess.run", delete)
+    now[0] += 301
+    assert not lifecycle.stop_if_idle()
+    lifecycle = _restart(lifecycle, monkeypatch)
+    assert not lifecycle.stop_if_idle()
+    assert calls == ["generation-1"]
+    now[0] += 31
+    lifecycle.stop_if_idle()
+    lifecycle.stop_if_idle()
+    assert calls == ["generation-1", "generation-1"]
+    assert lifecycle._read_idle().phase == "disarmed"
+
+
+def test_forbidden_delete_keeps_armed_but_allows_real_use(managed_sandbox, monkeypatch, caplog):
+    lifecycle, _, _, now = managed_sandbox
+    with lifecycle.active() as (old, _):
+        pass
+    calls = []
+
+    def delete(*args, **kwargs):
+        calls.append(kwargs["input"])
+        return SimpleNamespace(returncode=1, stderr="(Forbidden) sentinel-secret")
+
+    monkeypatch.setattr("tools.environments.kubernetes_lifecycle.subprocess.run", delete)
+    now[0] += 301
+    assert not lifecycle.stop_if_idle()
+    assert not lifecycle.stop_if_idle()
+    assert len(calls) == 1 and "sentinel-secret" not in caplog.text
+    assert lifecycle._read_idle().phase == "armed"
+    with lifecycle.active() as (current, _):
+        assert current == old
+    assert not lifecycle.stop_if_idle()
+
+
+def test_corrupt_idle_refuses_auto_delete(managed_sandbox, monkeypatch):
+    lifecycle, _, _, now = managed_sandbox
+    with lifecycle.active():
+        pass
+    lifecycle.idle.write_text("{")
+    now[0] += 301
+    with pytest.raises(EnvironmentConnectionError, match="Invalid Kubernetes sandbox idle state"):
+        lifecycle.stop_if_idle()
+
+
+def test_turn_pins_hold_between_calls_and_only_for_own_profile(managed_sandbox, monkeypatch, tmp_path):
+    from contextvars import copy_context
+
+    from tools.environments.kubernetes_pins import sandbox_pin_scope
+
+    lifecycle, _, _, now = managed_sandbox
+    neighbour_home = tmp_path / ("env_" + "b" * 32)
+    neighbour_home.mkdir()
+    neighbour = SandboxLifecycle(neighbour_home, lifecycle.executable, "agentsee-a-" + "b" * 32, 300)
+    _enroll_job(neighbour)
+    neighbour_state = {"pod": {
+        "metadata": {"namespace":neighbour.namespace, "name":"sandbox-0", "uid":"neighbour",
+                     "ownerReferences":[{"apiVersion":"apps/v1","kind":"StatefulSet","name":"sandbox","controller":True}]},
+        "status": lifecycle._pod().get("status", {}),
+    }}
+    with lifecycle.active():
+        pass
+    neighbour_state["pod"]["status"] = lifecycle._pod()["status"]
+    monkeypatch.setattr(neighbour, "_pod", lambda: neighbour_state["pod"])
+    monkeypatch.setattr(neighbour, "_scale", lambda: (1, "1"))
+    with neighbour.active():
+        pass
+    deletes = []
+    monkeypatch.setattr("tools.environments.kubernetes_lifecycle.subprocess.run", lambda argv, **_:
+                        deletes.append(argv[3]) or SimpleNamespace(returncode=0, stderr=""))
+
+    def command():
+        with lifecycle.active():
+            pass
+
+    monkeypatch.setenv("HERMES_HOME", str(lifecycle.home))
+    with sandbox_pin_scope(independent=True):
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            worker.submit(copy_context().run, command).result(timeout=3)
+        now[0] += 301
+        assert not lifecycle.stop_if_idle()
+        assert neighbour.stop_if_idle()
+        assert deletes == [neighbour.pod_path]
+    assert not lifecycle.stop_if_idle()
+    now[0] += 301
+    assert lifecycle.stop_if_idle()
+
+
+def test_posix_reaper_cannot_replace_a_live_pin_and_process_death_releases_it(managed_sandbox, monkeypatch):
+    import select
+    import subprocess
+
+    lifecycle, _, _, now = managed_sandbox
+    with lifecycle.active():
+        pass
+    child = subprocess.Popen(
+        [sys.executable, "-c", """
+import fcntl, sys
+from pathlib import Path
+from tools.environments.kubernetes_lifecycle import SandboxLifecycle
+home, namespace = sys.argv[1:]
+owner = SandboxLifecycle(Path(home), 'kubectl', namespace, 300)
+with owner._lock('active.lock', fcntl.LOCK_SH):
+    print('pinned', flush=True)
+    sys.stdin.read()
+""", str(lifecycle.home), lifecycle.namespace],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    try:
+        assert select.select([child.stdout], [], [], 5)[0]
+        assert child.stdout.readline() == "pinned\n"
+        now[0] += 301
+        assert not lifecycle.stop_if_idle()
+    finally:
+        child.kill()
+        child.communicate(timeout=5)
+    attempted = []
+    monkeypatch.setattr("tools.environments.kubernetes_lifecycle.subprocess.run", lambda argv, **kwargs:
+                        attempted.append(argv[3]) or SimpleNamespace(returncode=0, stderr=""))
+    assert lifecycle.stop_if_idle()
+    assert attempted == [lifecycle.pod_path]
+
+
+def test_display_start_arms_without_frames_or_human_lease(managed_sandbox, monkeypatch):
+    from tools.bot_desktop import runtime
+    from tools.bot_desktop.placement import Placement
+    from tui_gateway.methods_display import _display_snapshot
+
+    lifecycle, state, _, now = managed_sandbox
+    monkeypatch.setenv("HERMES_HOME", str(lifecycle.home))
+    monkeypatch.setattr(runtime.placement, "resolve", lambda: Placement("terminal", "kubernetes"))
+    monkeypatch.setattr("tools.environments.network_transport.on_demand_sandbox_lifecycle", lambda: lifecycle)
+
+    def start(wait_seconds, **kwargs):
+        assert lifecycle.current_admission()[0]["uid"] == "generation-1"
+        assert state["scales"] == [1]
+        assert not lifecycle.stop_if_idle()
+        return runtime.DesktopStatus(profile="default", supported=True, installed=True, missing=[], running=True,
+                                     pid=None, display=":20", socket=None, geometry="1440x900", install_command=None,
+                                     browser=None, placement="terminal:kubernetes")
+
+    monkeypatch.setattr(runtime, "_launch_sandbox_desktop", start)
+    assert not lifecycle.stop_if_idle()
+    snapshot = _display_snapshot(runtime.start())
+    assert snapshot["sandbox_generation"] == "generation-1|containerd://generation-1"
+    assert snapshot["running"]
+    assert lifecycle._read_idle().phase == "armed"
+    assert lifecycle._read_idle().last_used_at == now[0]
+
+
+def test_background_jobs_defer_reaper_when_api_cannot_confirm_completion(managed_sandbox, monkeypatch):
+    from dataclasses import asdict
+
+    from tools.process_registry_kubernetes import SandboxJob
+
+    lifecycle, _, _, now = managed_sandbox
+    with lifecycle.active() as (identity, _):
+        job = SandboxJob("proc_0123456789ab", identity["uid"], identity["container_id"],
+                         "/tmp/hermes_bg_proc_0123456789ab", {})  # no-tmp: ok — sandbox process record
+        lifecycle._write_private_json(lifecycle.root / job.path, asdict(job))
+
+    def unknown(*args):
+        raise EnvironmentConnectionError("API unavailable")
+
+    monkeypatch.setattr(SandboxJob, "probe", unknown)
+    now[0] += 310
+    assert not lifecycle.stop_if_idle()
+    assert (lifecycle.root / job.path).exists()
+    monkeypatch.setattr(SandboxJob, "probe", lambda *_: {"running": False})
+    assert not lifecycle.stop_if_idle()
+    assert lifecycle._read_idle().last_used_at == now[0]
+    assert not (lifecycle.root / job.path).exists()
+
+
+@pytest.mark.parametrize("async_mode", [False, True])
+def test_http_keepalive_pins_each_request_and_replaces_the_pool_on_new_uid(
+        managed_sandbox, monkeypatch, async_mode):
+    import asyncio
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    import httpx
+
+    from tools.environments import network_transport
+    from tools.environments.kubernetes import KubernetesEnvironment
+
+    lifecycle, state, pod, now = managed_sandbox
+    monkeypatch.setenv("HERMES_HOME", str(lifecycle.home))
+    monkeypatch.setattr("tools.environments.kubernetes.locate_command",
+                        lambda _: SimpleNamespace(command=(lifecycle.executable,)))
+    env = KubernetesEnvironment(lifecycle.namespace, "sandbox-0", "sandbox", idle_seconds=300)
+    env.lifecycle = lifecycle
+    monkeypatch.setattr(network_transport, "sandbox_environment", lambda: env)
+    connections, requests = [], []
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            requests.append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+    def delete(*args, **kwargs):
+        state["pod"] = pod("generation-2")
+        return SimpleNamespace(returncode=0, stderr="")
+
+    monkeypatch.setattr("tools.environments.kubernetes_lifecycle.subprocess.run", delete)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+
+        def route(target, *_args, **_kwargs):
+            connections.append(target.kubernetes_identity["uid"])
+            return server.server_port
+
+        monkeypatch.setattr(network_transport.streams, "forward_port", route)
+        adapter = network_transport.http_transport(httpx, async_mode=async_mode)
+        url = "http://sandbox-http.test"
+
+        def assert_busy():
+            assert lifecycle._read_idle().phase == "armed"
+            now[0] += 301
+            assert not lifecycle.stop_if_idle()
+
+        def retire():
+            assert connections == ["generation-1"]  # Second HTTP request reused the TCP connection.
+            assert lifecycle._read_idle().last_used_at == now[0]
+            now[0] += 301
+            assert lifecycle.stop_if_idle()  # The idle TCP connection holds no flock.
+
+        async def run_async():
+            async with httpx.AsyncClient(transport=adapter, trust_env=False) as client:
+                assert (await client.get(url + "/one")).text == "ok"
+                async with client.stream("GET", url + "/two") as response:
+                    assert_busy()
+                    assert await response.aread() == b"ok"
+                retire()
+                assert (await client.get(url + "/three")).text == "ok"
+
+        def run_sync():
+            with httpx.Client(transport=adapter, trust_env=False) as client:
+                assert client.get(url + "/one").text == "ok"
+                with client.stream("GET", url + "/two") as response:
+                    assert_busy()
+                    assert response.read() == b"ok"
+                retire()
+                assert client.get(url + "/three").text == "ok"
+
+        try:
+            if async_mode:
+                asyncio.run(run_async())
+            else:
+                run_sync()
+        finally:
+            server.shutdown()
+            worker.join(timeout=3)
+
+    assert requests == ["/one", "/two", "/three"]
+    assert connections == ["generation-1", "generation-2"]
+
+
+def test_cold_wake_retries_scale_with_the_observed_resource_version(managed_sandbox, monkeypatch):
+    lifecycle, state, _, _ = managed_sandbox
+    update = lifecycle._set_scale
+    versions = []
+
+    def conflict_or_write(replicas, version):
+        versions.append(version)
+        if len(versions) == 1:
+            state["version"] += 1
+            raise EnvironmentConnectionError("Stale Scale resourceVersion")
+        update(replicas, version)
+
+    monkeypatch.setattr(lifecycle, "_set_scale", conflict_or_write)
+    assert not lifecycle.stop_if_idle()
+    with lifecycle.active():
+        assert state["scales"] == [1]
+    assert versions == ["0", "1"]
+
+
+@pytest.mark.parametrize(("profile", "workload", "idle_seconds", "managed"), [
+    ("mike", "sandbox", 300, False),
+    ("env_" + "a" * 32, "agy-a", 300, False),
+    ("env_" + "a" * 32, "agy-b", 300, False),
+    ("env_" + "a" * 32, "sandbox", 0, False),
+    ("env_" + "a" * 32, "sandbox", 300, True),
+])
+def test_only_job_enrolled_sandbox_uses_recreate(tmp_path, profile, workload, idle_seconds, managed):
+    home = tmp_path / profile
+    home.mkdir()
+    namespace = "agentsee-mike" if profile == "mike" else "agentsee-a-" + profile[4:]
+    lifecycle = SandboxLifecycle(home, "kubectl", namespace, idle_seconds, workload=workload)
+    assert not lifecycle.recreates_pod
+    _enroll_job(lifecycle)
+    assert lifecycle.recreates_pod is managed
+
+
+def test_bound_rfb_input_cannot_enter_replacing_generation(managed_sandbox, monkeypatch):
+    lifecycle, _, _, now = managed_sandbox
+    with lifecycle.active() as (identity, _):
+        pass
+    now[0] += 301
+    with lifecycle.pin_live_stream(identity["uid"], identity["container_id"]) as pin:
+        assert not lifecycle.stop_if_idle()
+        lifecycle.record_activity(*pin)
+        lifecycle._finish(pin[0])
+    assert not lifecycle.stop_if_idle()
+    monkeypatch.setattr("tools.environments.kubernetes_lifecycle.subprocess.run",
+                        lambda *_args, **_kwargs: SimpleNamespace(returncode=0, stderr=""))
+    now[0] += 301
+    assert lifecycle.stop_if_idle()
+    with pytest.raises(EnvironmentConnectionError, match="stream generation changed"):
+        with lifecycle.pin_live_stream(identity["uid"], identity["container_id"]):
+            pytest.fail("the old WebSocket must not dispatch input once replacement is reserved")

@@ -177,12 +177,12 @@ def open_google():
 def _request(operation, target=None, viewport=None):
     from tools.bot_desktop import sandbox_host
     from tools.environments import streams
-    env=_sandbox();request={'operation':operation,'profile':sandbox_host.browser_profile_dir(env)}
+    env=_sandbox(passive=True);request={'operation':operation,'profile':sandbox_host.browser_profile_dir(env)}
     if target is not None:request['target']=target
     if viewport is not None:request['viewport']=viewport
-    _helper_dir(env)
+    _helper_dir(env, passive=True)
     try:
-        result=streams.run_in(env,isolated_command('browser_window_x11',desktop_environment(env)),stdin=json.dumps(request).encode(),
+        result=streams.probe_in(env,isolated_command('browser_window_x11',desktop_environment(env)),stdin=json.dumps(request).encode(),
             child_env={},user=sandbox_host.DESKTOP_USER,timeout=15)
     except (OSError,subprocess.SubprocessError):raise WindowUnavailable('browser_window_unavailable') from None
     try:value=json.loads(result.stdout)
@@ -229,6 +229,7 @@ def _qualified(viewer, epoch, nonce=None):
 
 def ticket(viewer, epoch, *, resume=False):
     from hermes_cli.dashboard_auth.ws_tickets import mint_ticket
+    generation = runtime.screen_generation()
     def qualified():
         value=_qualified(viewer,epoch)
         if resume:
@@ -237,7 +238,8 @@ def ticket(viewer, epoch, *, resume=False):
         else:_request('verify',value['target'])
         token=mint_ticket(user_id='display:'+viewer,provider='bot-desktop',extra={
             'hermes_home':str(get_hermes_home()),'viewer_id':viewer,'surface':'browser-window',
-            'lease_epoch':epoch,'window_nonce':value['nonce']})
+            'lease_epoch':epoch,'window_nonce':value['nonce'],
+            **({'sandbox_generation': generation} if generation else {})})
         return {'surface':'browser-window','viewer_id':viewer,'ticket':token,'path':'/api/display/ws',
                 'geometry':value['target']['geometry']}
     result=_held(viewer,epoch,qualified)
@@ -285,8 +287,8 @@ def open_stream(viewer, epoch, nonce):
     from tools.bot_desktop import sandbox_host
     from tools.environments import streams
     value=_held(viewer,epoch,lambda:_qualified(viewer,epoch,nonce))
-    env=_sandbox();request={'profile':sandbox_host.browser_profile_dir(env),'target':value['target']}
-    _helper_dir(env)
+    env=_sandbox(passive=True);request={'profile':sandbox_host.browser_profile_dir(env),'target':value['target']}
+    _helper_dir(env, passive=True)
     relay=streams.open_stream(env,isolated_command('browser_window_stream',desktop_environment(env)),
         child_env={},user=sandbox_host.DESKTOP_USER,passive=True)
     try:

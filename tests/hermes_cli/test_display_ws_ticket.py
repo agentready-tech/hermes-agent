@@ -60,3 +60,24 @@ def test_a_bad_ticket_is_refused_with_a_close_frame_the_renderer_can_read(monkey
                     delattr(web_server.app.state, k)
             else:
                 setattr(web_server.app.state, k, v)
+
+
+def test_desktop_input_filter_counts_paste_without_reordering_frames():
+    from hermes_cli.web_routers.display import _DesktopInputFilter
+
+    handshake = b"RFB 003.008\n\x01\x01"
+    update = b"\x03" + b"\0" * 9
+    resize = b"\xfb" + b"\0" * 7
+    paste = b"\x06\0\0\0\0\0\0\x03abc"
+    key = b"\x04\x01\0\0\0\0\0A"
+    touches = []
+    current = _DesktopInputFilter(lambda: True, lambda: touches.append(True))
+    assert current.feed(handshake + update + paste[:7]) == handshake + update
+    assert not touches
+    assert current.feed(paste[7:] + resize + key + update) == paste + resize + key + update
+    assert len(touches) == 2
+    assert current.feed(resize) == resize
+    assert len(touches) == 2
+    watcher = _DesktopInputFilter(lambda: False, lambda: touches.append(True))
+    assert watcher.feed(handshake + update + paste + resize + key + update) == handshake + update + update
+    assert len(touches) == 2

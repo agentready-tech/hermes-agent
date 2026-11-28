@@ -91,15 +91,14 @@ class _OpenWs(_Ws):
 
 def test_a_takeover_made_by_another_process_stops_input_before_the_next_frame(monkeypatch):
     """The authoritative frame gate also observes a transition made by another process."""
-    from tools.bot_desktop import rfb_filter
     captured = {}
 
-    class _Filter(rfb_filter.RfbClientFilter):
+    class _Filter(display._DesktopInputFilter):
         def __init__(self, allow_input, **kwargs):
             super().__init__(allow_input, **kwargs)
             captured["allow"] = allow_input
             captured["ready"].set()
-    monkeypatch.setattr(rfb_filter, "RfbClientFilter", _Filter)
+    monkeypatch.setattr(display, "_DesktopInputFilter", _Filter)
 
     async def _run(home: str) -> None:
         sock_dir = os.path.join(home, "bot-desktop")

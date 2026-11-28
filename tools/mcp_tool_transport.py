@@ -381,6 +381,7 @@ class MCPServerTransportMixin:
         command, safe_env, stdio_cwd = inputs[:3]
         from tools.mcp_sandbox_stdio import custody_arguments, custody_broker, remote_parameters, send_startup, stdio_sandbox
         sandbox = stdio_sandbox(config)
+        self._http_sandbox_uid = (getattr(sandbox, "kubernetes_identity", {}) or {}).get("uid")
         # The malware guard always runs; cached host executables cannot run in a sandbox.
         if sandbox is None:
             command, args = await _core._preflight_stdio_command(self.name, command, config.get("args", []))

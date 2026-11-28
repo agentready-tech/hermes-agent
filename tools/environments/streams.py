@@ -17,9 +17,34 @@ import shlex
 import socket
 import subprocess
 import threading
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
+import time
 from typing import Optional, Sequence
 
 from tools.environments.base import BaseEnvironment
+
+_exec_deadline = ContextVar("sandbox_exec_deadline", default=None)
+
+
+@contextmanager
+def exec_budget(seconds: float):
+    deadline = time.monotonic() + seconds
+    token = _exec_deadline.set(min(_exec_deadline.get() or deadline, deadline))
+    try:
+        yield
+    finally:
+        _exec_deadline.reset(token)
+
+
+def remaining_exec_time(limit: float) -> float:
+    deadline = _exec_deadline.get()
+    if deadline is None:
+        return limit
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise RuntimeError("The sandbox Desktop launch budget was exhausted")
+    return min(remaining, limit)
 
 
 def client_environment() -> dict[str, str]:
@@ -122,12 +147,16 @@ def open_stream(env: BaseEnvironment, argv: Sequence[str], *, child_env: Optiona
 def run_in(env: BaseEnvironment, argv: Sequence[str], *, child_env: Optional[dict] = None, user: Optional[str] = None,
            timeout: float = 30.0, stdin: Optional[bytes] = None, passive: bool = False) -> subprocess.CompletedProcess:
     """One short command inside ``env`` with captured bytes output (probes: ``command -v``, ``cat env``)."""
-    command = remote_command(env, argv, child_env=child_env, user=user,
-                             interactive=stdin is not None, passive=passive)
-    if command is None:
-        raise RuntimeError(f"{type(env).__name__} cannot exec argv")
-    return subprocess.run(  # windows-footgun: ok — Linux sandbox client
-        command, input=stdin, capture_output=True, timeout=timeout, check=False)
+    from tools.environments.kubernetes import KubernetesEnvironment
+
+    operation = env.operation() if isinstance(env, KubernetesEnvironment) and not passive else nullcontext()
+    with operation:
+        command = remote_command(env, argv, child_env=child_env, user=user,
+                                 interactive=stdin is not None, passive=passive)
+        if command is None:
+            raise RuntimeError(f"{type(env).__name__} cannot exec argv")
+        return subprocess.run(  # windows-footgun: ok — Linux sandbox client
+            command, input=stdin, capture_output=True, timeout=remaining_exec_time(timeout), check=False)
 
 
 def probe_in(env: BaseEnvironment, argv: Sequence[str], *, child_env: Optional[dict] = None,
@@ -213,8 +242,9 @@ class PortForward:
             if self.passive_generation is None:
                 proc = open_stream(self.env, argv, user=self.user)
             elif self.passive_generation.startswith("kubernetes:"):
-                uid = self.passive_generation.split(":", 1)[1]
-                prefix = self.env.exec_prefix(user=self.user, passive=True, expected_uid=uid)
+                uid, _, container = self.passive_generation.split(":", 1)[1].partition("|")
+                prefix = self.env.exec_prefix(user=self.user, passive=True, expected_uid=uid,
+                                              expected_container=container)
                 proc = subprocess.Popen(remote_argv(prefix, argv), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=subprocess.DEVNULL, close_fds=True)
             else:
@@ -291,8 +321,10 @@ def forward_port(env: BaseEnvironment, remote_port: int, *, remote_host: str = "
         passive = env.instance_id
         if not passive:
             raise RuntimeError("Cannot forward CDP for an inactive Firecracker generation")
-    if browser_cdp and isinstance(env, KubernetesEnvironment) and env.lifecycle:
-        passive = "kubernetes:" + env.kubernetes_identity["uid"]
+    if isinstance(env, KubernetesEnvironment) and env.lifecycle and (
+            browser_cdp or env._probe_only or env.lifecycle.recreates_pod):
+        identity = env.kubernetes_identity
+        passive = f"kubernetes:{identity['uid']}|{identity['container_id']}"
     key = (id(env), remote_host, int(remote_port), close_grace, passive)
     with _forwards_lock:
         if passive:

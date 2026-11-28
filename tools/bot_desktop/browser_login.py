@@ -55,13 +55,20 @@ def _rpc_live():
     return transport is not None and not getattr(transport,"closed",False)
 
 
-def open_google(viewer_id, expected_epoch):
+def open_google(viewer_id, expected_epoch, *, expected_generation=None):
+    if not isinstance(viewer_id,str) or not 1<=len(viewer_id)<=128 or type(expected_epoch) is not int or expected_epoch<0:
+        raise BrowserLoginError("browser_login_invalid_request")
+    from tools.bot_desktop import browser_window
+
+    browser_window.intent(viewer_id)
+    with runtime.sandbox_command_activity(expected_generation=expected_generation, arm=False, managed_only=True) as lifecycle:
+        return _open_google_admitted(viewer_id, expected_epoch, lifecycle)
+
+
+def _open_google_admitted(viewer_id, expected_epoch, lifecycle):
     from tools.bot_desktop import browser_window
     from utils import atomic_write_text
 
-    if not isinstance(viewer_id,str) or not 1<=len(viewer_id)<=128 or type(expected_epoch) is not int or expected_epoch<0:
-        raise BrowserLoginError("browser_login_invalid_request")
-    browser_window.intent(viewer_id)
     path=runtime.state_dir()/"google-login.json"
     identity=hashlib.sha256(viewer_id.encode()).hexdigest()
     with lease._locked(path):
@@ -79,11 +86,16 @@ def open_google(viewer_id, expected_epoch):
         except lease.HumanHasControl:
             raise BrowserLoginError("browser_login_control_changed") from None
         external_started=False
+        admission = lifecycle.current_admission() if lifecycle else None
+        recorded = False
         try:
             _schedule_intent(viewer_id,owned.epoch)
             receipt={"viewer_hash":identity,"requested_epoch":expected_epoch,"lease_epoch":owned.epoch,"phase":"attempted"}
             atomic_write_text(path,json.dumps(receipt),mode=0o600)
             if not _rpc_live():raise BrowserLoginError("browser_login_control_changed")
+            if admission:
+                lifecycle.record_activity(*admission)
+                recorded = True
             runtime.start()  # The own existing X display, never a second browser/profile or a Desktop stream.
             external_started=True
             if browser_window.open_google() is not True:raise BrowserLoginError("browser_login_outcome_unknown")
@@ -100,3 +112,6 @@ def open_google(viewer_id, expected_epoch):
             finally:lease.release(viewer_id,expected_epoch=owned.epoch)
             if isinstance(error,(BrowserLoginError,browser_window.WindowUnavailable)):raise
             raise BrowserLoginError("browser_login_outcome_unknown" if external_started else "browser_login_unavailable") from None
+        finally:
+            if recorded:
+                lifecycle._finish(admission[0])

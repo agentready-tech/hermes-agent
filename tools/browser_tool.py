@@ -1114,12 +1114,16 @@ def _browser_eval(expression: str, task_id: Optional[str] = None) -> str:
     # The supervisor answers over its own WebSocket and never reaches _run_browser_command, so the Bot
     # Desktop lease fence has to bracket it here too — otherwise the one command that reads arbitrary
     # page state is the one a human's takeover does not stop. Same fence, same session identity.
-    fenced = _session.run_fenced(_active_sessions.get(effective_task_id) or {},
-                                 lambda: {"fast": _eval_supervisor_fast_path(effective_task_id, expression)})
-    if fenced.get("code") == "human_has_control":
-        return _dumps(fenced)
-    if fenced["fast"] is not None:
-        return fenced["fast"]
+    from tools.bot_desktop.runtime import managed_sandbox_lifecycle
+
+    session_info = _active_sessions.get(effective_task_id) or {}
+    if not ((session_info.get("features") or {}).get("local") and managed_sandbox_lifecycle()):
+        fenced = _session.run_fenced(session_info,
+                                     lambda: {"fast": _eval_supervisor_fast_path(effective_task_id, expression)})
+        if "fast" not in fenced:
+            return _dumps(fenced)
+        if fenced["fast"] is not None:
+            return fenced["fast"]
 
     result = _session._run_browser_command(effective_task_id, "eval", [expression])
     if not result.get("success"):

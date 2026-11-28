@@ -17166,6 +17166,18 @@
             ],
             "default": null
           },
+          "sandbox_generation": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Sandbox Generation"
+          },
           "lease": {
             "$ref": "#/components/schemas/DisplayLease"
           },
@@ -17359,6 +17371,18 @@
             ],
             "default": null
           },
+          "sandbox_generation": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Sandbox Generation"
+          },
           "lease": {
             "$ref": "#/components/schemas/DisplayLease"
           },
@@ -17521,6 +17545,18 @@
               }
             ],
             "default": null
+          },
+          "sandbox_generation": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Sandbox Generation"
           },
           "lease": {
             "$ref": "#/components/schemas/DisplayLease"
@@ -17716,6 +17752,18 @@
             ],
             "default": null
           },
+          "sandbox_generation": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Sandbox Generation"
+          },
           "lease": {
             "$ref": "#/components/schemas/DisplayLease"
           },
@@ -17907,6 +17955,18 @@
               }
             ],
             "default": null
+          },
+          "sandbox_generation": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Sandbox Generation"
           },
           "lease": {
             "$ref": "#/components/schemas/DisplayLease"

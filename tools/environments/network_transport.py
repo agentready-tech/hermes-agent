@@ -5,7 +5,7 @@ changes: the existing exec-stream relay resolves and connects from inside the sa
 """
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager
 from contextvars import ContextVar
 
 from tools.environments import streams
@@ -93,6 +93,9 @@ def sandbox_environment():
         environment = ensure_task_env('agentready_home')
         if environment is None or not streams.supports_streams(environment):
             raise SandboxTransportUnavailable('The configured sandbox cannot host this connection; host execution is disabled')
+        lifecycle = getattr(environment, "lifecycle", None)
+        if lifecycle and lifecycle.current_admission():
+            environment.activate()
         return environment
 
 
@@ -126,20 +129,115 @@ class _AsyncSandboxBackend:
         return await self.backend.sleep(seconds)
 
 
-def http_transport(httpx_module, *, async_mode=True, **kwargs):
+def http_transport(httpx_module, *, async_mode=True, passive=False, **kwargs):
     """SDK-compatible HTTP transport; all remote TCP/DNS uses the native sandbox.
 
     httpx and the MCP SDK's httpx2 expose no public network-backend argument. Their
     pinned httpcore pools share this single backend seam; keeping the original pool
     preserves its TLS, proxy, HTTP/2, timeout and connection-limit behavior.
     """
-    environment = sandbox_environment()
+    environment = (_probe_on_demand_environment() if passive else None) or sandbox_environment()
     transport_class = httpx_module.AsyncHTTPTransport if async_mode else httpx_module.HTTPTransport
-    transport = transport_class(**kwargs)
-    if environment is not None:
-        backend_class = _AsyncSandboxBackend if async_mode else _SyncSandboxBackend
-        transport._pool._network_backend = backend_class(transport._pool._network_backend, environment)
-    return transport
+
+    def new_transport():
+        transport = transport_class(**kwargs)
+        if environment is not None:
+            backend_class = _AsyncSandboxBackend if async_mode else _SyncSandboxBackend
+            transport._pool._network_backend = backend_class(transport._pool._network_backend, environment)
+        return transport
+
+    lifecycle = getattr(environment, "lifecycle", None)
+    if not lifecycle or not lifecycle.recreates_pod or environment._probe_only:
+        return new_transport()
+    if async_mode:
+        return _async_request_transport(httpx_module, environment, new_transport)
+    return _sync_request_transport(httpx_module, environment, new_transport)
+
+
+def _sync_request_transport(httpx, env, new_transport):
+    from threading import Lock
+
+    class ResponseStream(httpx.SyncByteStream):
+        def __init__(self, stream, owner):
+            self.stream, self.owner = stream, owner
+
+        def __iter__(self):
+            try:
+                yield from self.stream
+            finally:
+                self.close()
+
+        def close(self):
+            self.owner.close()
+
+    class Transport(httpx.BaseTransport):
+        def __init__(self):
+            self.pool = self.generation = None
+            self.lock = Lock()
+
+        def handle_request(self, request):
+            with ExitStack() as owner:
+                owner.enter_context(env.operation(bind=False))
+                identity = env.kubernetes_identity
+                with self.lock:
+                    if identity != self.generation:
+                        self.close()
+                        self.pool, self.generation = new_transport(), identity
+                    pool = self.pool
+                response = pool.handle_request(request)
+                owner.callback(response.stream.close)
+                response.stream = ResponseStream(response.stream, owner.pop_all())
+                # The stream may be consumed on a different thread/context.
+                return response
+
+        def close(self):
+            if self.pool is not None:
+                self.pool.close()
+
+    return Transport()
+
+
+def _async_request_transport(httpx, env, new_transport):
+    from tools.environments.kubernetes_pins import async_pin
+
+    class ResponseStream(httpx.AsyncByteStream):
+        def __init__(self, stream, owner):
+            self.stream, self.owner = stream, owner
+
+        async def __aiter__(self):
+            try:
+                async for chunk in self.stream:
+                    yield chunk
+            finally:
+                await self.aclose()
+
+        async def aclose(self):
+            await self.owner.aclose()
+
+    class Transport(httpx.AsyncBaseTransport):
+        def __init__(self):
+            self.pool = self.generation = None
+            self.lock = asyncio.Lock()
+
+        async def handle_async_request(self, request):
+            async with AsyncExitStack() as owner:
+                await owner.enter_async_context(async_pin(env.operation(bind=False)))
+                identity = env.kubernetes_identity
+                async with self.lock:
+                    if identity != self.generation:
+                        await self.aclose()
+                        self.pool, self.generation = new_transport(), identity
+                    pool = self.pool
+                response = await pool.handle_async_request(request)
+                owner.push_async_callback(response.stream.aclose)
+                response.stream = ResponseStream(response.stream, owner.pop_all())
+                return response
+
+        async def aclose(self):
+            if self.pool is not None:
+                await self.pool.aclose()
+
+    return Transport()
 
 
 def sandbox_identity(environment):

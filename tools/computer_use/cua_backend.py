@@ -126,7 +126,13 @@ def desktop_identity(env: Optional[dict[str, str]] = None) -> str:
     """The screen a backend spawned from ``env`` acts on: its DISPLAY (``''`` when none). Recorded next to the
     cached backend so a Bot Desktop that starts (or restarts on another number) AFTER the backend was cached is
     noticed — the cached cua-driver still points at the old seat or at no display at all."""
-    return str((cua_driver_child_env(env) if env is None else env).get("DISPLAY") or "")
+    display = str((cua_driver_child_env(env) if env is None else env).get("DISPLAY") or "")
+    if env is None:
+        from tools.environments.kubernetes_lifecycle import admitted_identity
+
+        if identity := admitted_identity():
+            return f"{display}|{identity['uid']}|{identity['container_id']}"
+    return display
 
 
 def backend_display_stale(recorded: str, current: str) -> bool:

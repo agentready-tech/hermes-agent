@@ -322,16 +322,14 @@ def handle_computer_use(args: dict[str, Any], **kwargs) -> Any:
         return json.dumps({"error": "missing `action`"})
     session_id = str(kwargs.get("session_id") or "")  # approval-state / daemon-mode isolation key
     # Bot Desktop lease: while a human drives the screen every action, capture included, is refused.
-    from tools.bot_desktop import lease as _bd_lease
-    from tools.bot_desktop.runtime import ensure_started_for_tool as _bd_ensure_started
-    from tools.bot_desktop.runtime import sandbox_command_activity
+    from tools.bot_desktop import lease as _bd_lease, runtime as _bd_runtime
     def _refused(e: Exception) -> str:
         return json.dumps({"ok": False, "action": action, "code": "human_has_control", "error": str(e)})
     try:
-        admitted = _bd_lease.assert_agent_may_act()
+        _bd_lease.assert_agent_may_act()
     except _bd_lease.HumanHasControl as e:
-        return _refused(e)
-    _bd_ensure_started()  # headless gateway: bring the profile's screen up before the backend probes DISPLAY
+        if not _bd_runtime.managed_sandbox_lifecycle() or _bd_runtime.screen_generation():
+            return _refused(e)
     if (err := _reject_unsafe(action, args)) is not None:
         return err
     scopes = ([action] if action in _ACTIONS and _ACTIONS[action].destructive else []) + (
@@ -344,9 +342,17 @@ def handle_computer_use(args: dict[str, Any], **kwargs) -> Any:
     call = contextlib.ExitStack()
     try:
         with call:
-            call.enter_context(sandbox_command_activity())
+            lifecycle = call.enter_context(_bd_runtime.sandbox_command_activity(arm=False))
+            admitted = _bd_lease.assert_agent_may_act()
+            if lifecycle:
+                identity, fd = lifecycle.current_admission()
+                lifecycle.record_activity(identity, fd)
+                call.callback(lifecycle._finish, identity)
+            _bd_runtime.ensure_started_for_tool()
             backend = call.enter_context(_backend_for_call(session_id))
             call = call.pop_all()
+    except _bd_lease.HumanHasControl as e:
+        return _refused(e)
     except Exception as e:
         from plugins.computer_use import DEFAULT_BACKEND, configured_backend_name
         hint = ({"hint": "If the cua-driver binary is missing, run `hermes computer-use install`. If a Python "

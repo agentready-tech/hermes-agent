@@ -332,6 +332,13 @@ class MCPServerRunMixin:
 
     async def _serve_connection(self, config: dict):
         if not self._is_http():
+            from tools.environments.network_transport import on_demand_sandbox_lifecycle
+            from tools.mcp_sandbox_stdio import custody_broker
+
+            lifecycle = on_demand_sandbox_lifecycle()
+            if lifecycle and lifecycle.recreates_pod and not custody_broker(config):
+                async with passive_sandbox_connections():
+                    return await self._run_stdio(config)
             return await self._run_stdio(config)
         async with passive_sandbox_connections():
             return await self._run_http(config)

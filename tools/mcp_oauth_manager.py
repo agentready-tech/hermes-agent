@@ -121,7 +121,8 @@ class HermesMCPOAuthProvider(HermesProviderMixin, *_SDK_BASES):
                 logger.debug("MCP OAuth '%s': %s discovery to %s failed: %s", self._hermes_server_name, label, url, exc)
                 return None
         # HTTPX environment proxy mounts would bypass the sandbox transport.
-        async with httpx.AsyncClient(timeout=10.0, trust_env=False, transport=http_transport(httpx)) as client:
+        transport = await asyncio.to_thread(http_transport, httpx, passive=True)
+        async with httpx.AsyncClient(timeout=10.0, trust_env=False, transport=transport) as client:
             # PRM discovery to learn the authorization_server URL.
             for url in build_protected_resource_metadata_discovery_urls(None, server_url):
                 resp = await _send(client, url, "PRM")

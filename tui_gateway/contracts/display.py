@@ -65,6 +65,7 @@ class DisplayStatus(Result):
     memory_limit_mb: int | None = None
     placement: str = "gateway"  # "gateway" | "terminal:<backend>" — where Xvnc runs (bot_desktop.placement)
     image_switch: DisplayImageSwitch | None = None  # a default-image switch the pane may approve (docker placement)
+    sandbox_generation: str | None = None  # generation of a live Job-enrolled Kubernetes desktop
     lease: DisplayLease
     profile_key: str
 

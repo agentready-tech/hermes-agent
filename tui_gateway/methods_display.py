@@ -33,7 +33,15 @@ def _display_snapshot(st=None) -> dict:
     from tools.bot_desktop import lease as _bd_lease, runtime as _bd_runtime
     if st is None:
         st = _bd_runtime.status()
-    return {**st.as_dict(), "lease": _bd_lease.public_view(_bd_lease.get()), "profile_key": hermes_home_key()}
+    snapshot = st.as_dict()
+    if snapshot.get("placement") == "terminal:kubernetes" and _bd_runtime.managed_sandbox_lifecycle():
+        generation = snapshot.get("sandbox_generation")
+        if generation is None and snapshot["running"]:
+            generation = _bd_runtime.screen_generation()
+        snapshot.update(sandbox_generation=generation, running=bool(generation))
+    else:
+        snapshot.pop("sandbox_generation", None)
+    return {**snapshot, "lease": _bd_lease.public_view(_bd_lease.get()), "profile_key": hermes_home_key()}
 
 
 def _install_lease_listener() -> None:
@@ -111,28 +119,28 @@ def _(rid, params: dict) -> dict:
 
 # viewer ids minted per connection (keyed by the transport that asked), so a reconnecting pane can
 # keep its identity — and its lease — while nobody can claim an id minted for another connection.
-_minted_viewer_ids: weakref.WeakKeyDictionary[object, set[str]] = weakref.WeakKeyDictionary()
+_minted_viewer_ids: weakref.WeakKeyDictionary[object, dict[str, str | None]] = weakref.WeakKeyDictionary()
 # Transports that cannot be weakly referenced (stdio, slotted, or none bound at all) are one
 # connection per process — the TUI's own pipe — so their minted ids share one process-wide set.
-_unweakable_minted_ids: set[str] = set()
+_unweakable_minted_ids: dict[str, str | None] = {}
 
 
-def _minted_for_this_connection() -> set[str]:
+def _minted_for_this_connection() -> dict[str, str | None]:
     try:
-        return _minted_viewer_ids.setdefault(current_transport(), set())
+        return _minted_viewer_ids.setdefault(current_transport(), {})
     except TypeError:
         return _unweakable_minted_ids
 
 
-def _mint_viewer_id(requested: str) -> str:
+def _mint_viewer_id(requested: str, generation: str | None = None) -> str:
     """Server-minted viewer identity. ``requested`` is honoured only when THIS connection minted it
     earlier; anything else (including a holder id read off display.status) gets a fresh id."""
     import secrets
     mine = _minted_for_this_connection()
-    if requested in mine:
+    if requested in mine and mine[requested] == generation:
         return requested
     viewer_id = secrets.token_urlsafe(16)
-    mine.add(viewer_id)
+    mine[viewer_id] = generation
     return viewer_id
 
 
@@ -140,7 +148,12 @@ def _foreign_viewer_id(rid, viewer_id: str):
     """The error for a viewer id this connection never minted, or None. acquire/release take the id
     as a capability, so one a caller invented or read off the wire must be refused — otherwise the
     minting only shapes the honest path and a made-up id still evicts or releases the human."""
-    if viewer_id in _minted_for_this_connection():
+    minted = _minted_for_this_connection()
+    if viewer_id in minted:
+        if minted[viewer_id] is not None:
+            from tools.bot_desktop import runtime as _bd_runtime
+            if _bd_runtime.screen_generation() != minted[viewer_id]:
+                return _err(rid, _DISPLAY_ERR, "The sandbox screen changed", data={"code": "display_generation_changed"})
         return None
     return _err(rid, _DISPLAY_ERR, "viewer_id was not minted for this connection; call display.observe first",
                 data={"code": "viewer_mismatch"})
@@ -180,12 +193,16 @@ def _(rid, params: dict) -> dict:
     from tools.bot_desktop import runtime as _bd_runtime
     try:
         snapshot = _display_snapshot()
+        generation = snapshot.get("sandbox_generation")
         sandbox_running = snapshot["running"] and snapshot.get("placement", "").startswith("terminal:")
+        if not sandbox_running and "sandbox_generation" in snapshot:
+            return _err(rid, _DISPLAY_ERR, "The sandbox screen changed", data={"code": "display_generation_changed"})
         if not sandbox_running and _bd_runtime.rfb_socket_path() is None:
             return _err(rid, _DISPLAY_ERR, "this profile's Bot Desktop is not running; call display.start first")
-        viewer_id = _mint_viewer_id(str(params.get("viewer_id") or "").strip())
+        viewer_id = _mint_viewer_id(str(params.get("viewer_id") or "").strip(), generation)
         ticket = mint_ticket(user_id=f"display:{viewer_id}", provider="bot-desktop",
-                             extra={"hermes_home": str(get_hermes_home()), "viewer_id": viewer_id})
+                             extra={"hermes_home": str(get_hermes_home()), "viewer_id": viewer_id,
+                                    **({"sandbox_generation": generation} if generation else {})})
         return _ok(rid, {"ticket": ticket, "path": "/api/display/ws", "viewer_id": viewer_id,
                          **snapshot})
     except Exception as e:
@@ -258,13 +275,21 @@ def _(rid, params: dict) -> dict:
 @method("display.lease.acquire")
 @_profile_scoped
 def _(rid, params: dict) -> dict:
-    from tools.bot_desktop import lease as _bd_lease
+    from tools.bot_desktop import lease as _bd_lease, runtime as _bd_runtime
     viewer_id = str(params.get("viewer_id") or "").strip()
     if not viewer_id:
         return _err(rid, _DISPLAY_ERR, "viewer_id required")
     if (refused := _foreign_viewer_id(rid, viewer_id)) is not None:
         return refused
-    lease = _bd_lease.acquire(viewer_id, reason=str(params.get("reason") or ""))
+    generation = _minted_for_this_connection()[viewer_id]
+    try:
+        if generation:
+            with _bd_runtime.sandbox_command_activity(expected_generation=generation, arm=False, managed_only=True):
+                lease = _bd_lease.acquire(viewer_id, reason=str(params.get("reason") or ""))
+        else:
+            lease = _bd_lease.acquire(viewer_id, reason=str(params.get("reason") or ""))
+    except RuntimeError:
+        return _err(rid, _DISPLAY_ERR, "The sandbox screen changed", data={"code": "display_generation_changed"})
     return _ok(rid, {"lease": _bd_lease.public_view(lease)})
 
 
@@ -297,7 +322,9 @@ def _(rid, params: dict) -> dict:
     if not isinstance(viewer_id, str) or (refused := _foreign_viewer_id(rid, viewer_id)) is not None:
         return refused if isinstance(viewer_id, str) else _err(rid, _DISPLAY_ERR, "viewer_id required")
     try:
-        return _ok(rid, open_google(viewer_id, params.get("expected_epoch")))
+        generation = _minted_for_this_connection()[viewer_id]
+        return _ok(rid, open_google(viewer_id, params.get("expected_epoch"),
+                                    **({"expected_generation": generation} if generation else {})))
     except (BrowserLoginError,WindowUnavailable) as error:
         return _err(rid, _DISPLAY_ERR, "Не удалось открыть Google. Проверьте экран и управление; повторный вход не запущен.",
                     data={"code": str(error)})

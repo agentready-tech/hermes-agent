@@ -530,7 +530,7 @@ def profile_reconciliation_chores(runner):
 
     return (
         (1, "MCP config reconcile", _mcp_config_reconciler(runner)),
-        (1, "Idle Kubernetes sandbox stop", profile_scoped_chore(runner, stop_profile_sandbox_if_idle)),
+        (1, "Idle Kubernetes sandbox lifecycle", profile_scoped_chore(runner, stop_profile_sandbox_if_idle)),
     )
 
 

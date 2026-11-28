@@ -78,14 +78,14 @@ class ProcessCheckpointMixin:
         )
         from tools.process_registry_output_log import adoptable_log
 
+        recovered = self._recover_kubernetes_jobs()
         checkpoint_path = _checkpoint_path()
         if not checkpoint_path.exists():
-            return 0
+            return recovered
         try:
             entries = json.loads(checkpoint_path.read_text(encoding="utf-8-sig"))
         except Exception:
-            return 0
-        recovered = 0
+            return recovered
         unresolved_scope_entries: list[dict[str, Any]] = []
         for entry in entries:
             pid, pid_scope = entry.get("pid"), entry.get("pid_scope", "host")
@@ -99,8 +99,7 @@ class ProcessCheckpointMixin:
                 continue
             if pid_scope != "host":  # in-sandbox PIDs mean nothing once the env handle is gone
                 logger.info(
-                    "Skipping recovery for non-host process: %s (pid=%s, scope=%s)",
-                    entry.get("command", "unknown")[:60], pid, pid_scope)
+                    "Skipping recovery for unregistered non-host process %s", entry.get("session_id"))
                 continue
             # Alive and still ours: re-attach. A start-time probe that cannot
             # be read is not proof the PID was reused — dropping it would leave
@@ -156,4 +155,26 @@ class ProcessCheckpointMixin:
                     "parent_session_id": session.parent_session_id,
                 })
         self._write_checkpoint(extra_entries=unresolved_scope_entries)
+        return recovered
+
+    def _recover_kubernetes_jobs(self) -> int:
+        from hermes_constants import get_hermes_home
+        from tools.environments.network_transport import on_demand_sandbox_lifecycle
+        from tools.process_registry import ProcessSession
+        from tools.process_registry_kubernetes import jobs
+
+        if not any((get_hermes_home() / "kubernetes-sandbox").glob("job-proc_*.json")):
+            return 0
+        lifecycle = on_demand_sandbox_lifecycle()
+        if lifecycle is None or not lifecycle.recreates_pod:
+            return 0
+        recovered = 0
+        for job in jobs(lifecycle):
+            with self._lock:
+                if job.id in self._running or job.id in self._finished:
+                    continue
+            session = ProcessSession(id=job.id, detached=True, pid_scope="sandbox",
+                                     sandbox_job=job, sandbox_lifecycle=lifecycle, **job.session)
+            self._track_started(session, self._kubernetes_job_poller, f"proc-poller-{job.id}")
+            recovered += 1
         return recovered

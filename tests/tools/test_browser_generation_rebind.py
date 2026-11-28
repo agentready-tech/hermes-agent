@@ -75,7 +75,7 @@ def native_route(monkeypatch, tmp_path):
         return {'success': True, 'data': {'cdpUrl': f'ws://127.0.0.1:{port}/devtools/browser/fixture'}}
 
     def harness(cmd, code, env, timeout):
-        route.executions.append((code, env['BU_NAME'], env['BU_CDP_WS']))
+        route.executions.append((code, env['BU_NAME'], env['BU_CDP_URL']))
         if route.result == 'timeout':
             raise subprocess.TimeoutExpired(cmd, timeout)
         rc = int(route.result == 'refused')
@@ -101,37 +101,43 @@ def test_new_chrome_rebinds_both_clients_once_and_only_for_the_calling_task(nati
     route = native_route
     assert run_program('before = 1')['success']
     assert run_program('unrelated = 1', 'child')['success']
+    assert session._run_browser_command('parent', 'click', ['fixture'])['success']
+    assert session._run_browser_command('child', 'click', ['fixture'])['success']
     first_name = route.handshakes[0][1]
     sibling = route.session('child')['session_name']
     first_harness = route.executions[0][1]
     route.endpoint = browser_instance.BrowserEndpoint(new_port, 'b' * 64)
     assert run_program('after = 1')['success']
     assert run_program('again = 1')['success']
+    assert session._run_browser_command('parent', 'click', ['fixture'])['success']
+    assert session._run_browser_command('parent', 'click', ['fixture'])['success']
     second, third = route.handshakes[2:]
     assert second == third and second[1] != first_name and second[2] == str(new_port)
     assert route.session('child')['session_name'] == sibling
     assert route.executions[2][1] == route.executions[3][1] != first_harness
     assert len(route.executions) == 4 and 'after = 1' in route.executions[2][0]
-    assert route.admissions == ['ensure'] * 4
-    assert route.actions == []
+    assert route.admissions == ['ensure'] * 8
+    assert [action[0] for action in route.actions] == ['parent', 'child', 'parent', 'parent']
+    assert route.executions[2][2] == f'http://127.0.0.1:{new_port}'
 
 
 def test_handshake_race_rechecks_owner_once_before_running_any_program(native_route):
     route = native_route
     route.change_during_probe = browser_instance.BrowserEndpoint(56353, 'b' * 64)
-    assert run_program('only_once = 1')['success']
+    assert session._run_browser_command('parent', 'click', ['fixture'])['success']
     assert route.admissions == ['ensure', 'inspect']
     assert [row[2] for row in route.handshakes] == ['36655', '56353']
     assert route.handshakes[0][1] != route.handshakes[1][1]
-    assert len(route.executions) == 1 and 'only_once = 1' in route.executions[0][0]
+    assert [action[1] for action in route.actions] == ['click']
+    assert route.executions == []
 
 
 def test_failed_probe_does_not_dispatch_when_chrome_generation_is_unchanged(native_route):
     route = native_route
     route.result = 'probe-refused'
-    assert 'CDP connection refused' in run_program('never = 1')['error']
+    assert 'CDP connection refused' in session._run_browser_command('parent', 'click', ['fixture'])['error']
     assert route.admissions == ['ensure', 'inspect']
-    assert len(route.handshakes) == 1 and route.executions == []
+    assert len(route.handshakes) == 1 and route.actions == [] and route.executions == []
 
 
 @pytest.mark.parametrize('result', ['timeout', 'refused'])
@@ -142,7 +148,8 @@ def test_failure_after_browser_exec_dispatch_never_replays_user_program(native_r
     assert not outcome.get('success')
     message = outcome.get('error') if result == 'timeout' else outcome.get('output')
     assert ('timed out' if result == 'timeout' else 'Connection refused') in message
-    assert len(route.executions) == len(route.handshakes) == 1
+    assert len(route.executions) == 1
+    assert route.handshakes == []
     assert route.admissions == ['ensure']
 
 

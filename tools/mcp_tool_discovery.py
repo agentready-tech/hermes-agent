@@ -228,13 +228,15 @@ def _request_lazy_reconnect(server_name: str, server: _core.MCPServerTask, *, sa
                 loop.call_soon_threadsafe(_clear_request)
 
 
-def http_sandbox_activity(configs):
+def http_sandbox_activity(configs, *, discovery=False):
     """Use the profile's sandbox for an explicitly requested HTTP MCP connection or RPC."""
     if not any(isinstance(config, dict) and 'url' in config and mcp_server_enabled(config) for config in configs):
         return nullcontext()
     from tools.environments.network_transport import on_demand_sandbox_lifecycle
 
     lifecycle = on_demand_sandbox_lifecycle()
+    if discovery and lifecycle is not None and lifecycle.recreates_pod:
+        return nullcontext()
     return lifecycle.active() if lifecycle is not None else nullcontext()
 
 
@@ -244,7 +246,15 @@ def mcp_call_sandbox_activity(server_name):
         key = _resolve_server_key(server_name)
         server = _core._servers.get(key)
         config = getattr(server, '_config', None) or _core._lazy_server_configs.get(key)
-    with http_sandbox_activity([config]) as activity:
+    pin = http_sandbox_activity([config])
+    if isinstance(config, dict) and 'url' not in config and config.get('command'):
+        from tools.environments.network_transport import on_demand_sandbox_lifecycle
+        from tools.mcp_sandbox_stdio import custody_broker
+
+        lifecycle = on_demand_sandbox_lifecycle()
+        if lifecycle and lifecycle.recreates_pod and not custody_broker(config):
+            pin = lifecycle.active()
+    with pin as activity:
         yield activity[0]['uid'] if activity is not None else None
 
 
@@ -597,7 +607,7 @@ def register_mcp_servers(servers: dict[str, dict], *, explicit=True, bootstrap=F
         return []
     servers = _config._filter_suspicious_mcp_servers(servers)
     try:
-        with http_sandbox_activity(servers.values()) if explicit else nullcontext():
+        with http_sandbox_activity(servers.values(), discovery=True) if explicit else nullcontext():
             return _register_mcp_servers(servers, explicit=explicit, bootstrap=bootstrap)
     finally:
         # An owner's scoped reload orphaned adopters of its shared connections: now that this
@@ -626,7 +636,7 @@ def _register_mcp_servers(servers: dict[str, dict], *, explicit=False, bootstrap
     if not (explicit or bootstrap):
         new_servers = _defer_uncached_http_servers(new_servers)
     try:
-        with http_sandbox_activity(new_servers.values()) if bootstrap else nullcontext():
+        with http_sandbox_activity(new_servers.values(), discovery=True) if bootstrap else nullcontext():
             if new_servers:
                 _loop._ensure_mcp_loop()
                 _run_discovery_pass(new_servers)
@@ -935,7 +945,7 @@ def probe_mcp_server_tools() -> dict[str, list[tuple]]:
         await asyncio.gather(*(s.shutdown() for s in probed_servers), return_exceptions=True)
 
     try:
-        with http_sandbox_activity(enabled.values()):
+        with http_sandbox_activity(enabled.values(), discovery=True):
             _loop._run_on_mcp_loop(_probe_all, timeout=120)
     except Exception as exc:
         logger.debug("MCP probe failed: %s", exc)
