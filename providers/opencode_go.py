@@ -43,6 +43,14 @@ def managed_panel_route(config: dict) -> dict | None:
     return None
 
 
+def panel_go_turn_key(runtime: dict) -> str | None:
+    """Return the live route's credential, or None when the turn does not own a Panel Go route."""
+    if runtime.get("source") != RUNTIME_SOURCE or runtime.get("provider") != PROVIDER:
+        return None
+    key = runtime.get("api_key")
+    return key if isinstance(key, str) else ""
+
+
 def profile_go_key() -> str:
     from agent.secret_scope import load_env_file
     from hermes_cli.config import get_env_path

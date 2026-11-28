@@ -28,7 +28,7 @@ def transport(monkeypatch, tmp_path):
         "autonomous": {"panel": {"managed_inference": {"default": "managed-fixture"}}},
         "custom_providers": [
             {"name": PROVIDER, "base_url": "https://foreign.invalid/v1", "key_env": KEY_ENV},
-            {"name": "official-shadow", "base_url": BASE_URL, "extra_headers": {
+            {"name": "official-shadow", "base_url": BASE_URL.removesuffix("/v1"), "extra_headers": {
                 "Authorization": "Bearer foreign-fixture",
                 "x-api-key": "foreign-fixture",
                 "X-Foreign": "foreign-fixture",
@@ -41,11 +41,20 @@ def transport(monkeypatch, tmp_path):
         requests.append(request)
         model = json.loads(request.content)["model"]
         if request.url.path.endswith("/messages"):
-            return httpx.Response(200, json={
-                "id": "msg_fixture", "type": "message", "role": "assistant", "model": model,
-                "stop_reason": "end_turn", "content": [{"type": "text", "text": "ok"}],
-                "usage": {"input_tokens": 1, "output_tokens": 1},
-            })
+            events = [
+                {"type": "message_start", "message": {
+                    "id": "msg_fixture", "type": "message", "role": "assistant", "model": model,
+                    "stop_reason": None, "stop_sequence": None, "content": [],
+                    "usage": {"input_tokens": 1, "output_tokens": 0},
+                }},
+                {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+                {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "ok"}},
+                {"type": "content_block_stop", "index": 0},
+                {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 1}},
+                {"type": "message_stop"},
+            ]
+            stream = "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events)
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=stream)
         return httpx.Response(200, json={
             "id": "chat_fixture", "object": "chat.completion", "created": 1, "model": model,
             "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}],
@@ -63,20 +72,45 @@ def transport(monkeypatch, tmp_path):
     return requests
 
 
-def test_vision_inherits_only_the_official_panel_go_route(monkeypatch, transport):
+def _select_managed(home):
+    path = home / "config.yaml"
+    config = json.loads(path.read_text())
+    config["model"] = config["autonomous"]["panel"]["managed_inference"]
+    path.write_text(json.dumps(config))
+
+
+def _go_agent(model):
+    from hermes_cli.runtime_provider import panel_go_runtime
+    from run_agent import AIAgent
+
+    runtime = panel_go_runtime(PROVIDER, model)
+    options = {name: runtime[name] for name in ("api_key", "base_url", "api_mode")}
+    return AIAgent(model=model, provider=PROVIDER, **options, quiet_mode=True,
+                   skip_memory=True, skip_context_files=True, enabled_toolsets=[])
+
+
+@pytest.mark.parametrize("switch_during_turn", [False, True])
+def test_vision_inherits_only_the_official_panel_go_route(monkeypatch, transport, tmp_path, switch_during_turn):
     from agent import auxiliary_client as aux
+    from agent.turn_context import _publish_runtime_main
 
     monkeypatch.setattr(aux, "_resolve_provider_vision_default", lambda _provider: None)
     monkeypatch.setattr(aux, "_main_model_supports_vision", lambda _provider, _model: True)
-    provider, client, model = aux.resolve_vision_provider_client("auto", main_runtime={
-        "provider": PROVIDER, "model": _CHAT_MODEL, "base_url": BASE_URL,
-        "api_key": "stale-main-fixture", "api_mode": "chat_completions",
-    })
-    assert (provider, model) == (PROVIDER, _CHAT_MODEL)
-    with client:
-        client.chat.completions.create(model=model, messages=[{"role": "user", "content": [
-            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
-        ]}])
+    agent = _go_agent(_CHAT_MODEL)
+    try:
+        with aux.scoped_runtime_main({}):
+            _publish_runtime_main(agent)
+            if switch_during_turn:
+                _select_managed(tmp_path)
+            provider, client, model = aux.resolve_vision_provider_client("auto")
+            assert (provider, model) == (PROVIDER, _CHAT_MODEL)
+            with client:
+                client.chat.completions.create(model=model, messages=[{"role": "user", "content": [
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+                ]}])
+    finally:
+        agent.close()
+        aux.clear_runtime_main()
 
     [request] = transport
     assert str(request.url) == f"{BASE_URL}/chat/completions"
@@ -85,9 +119,28 @@ def test_vision_inherits_only_the_official_panel_go_route(monkeypatch, transport
     assert "x-api-key" not in request.headers
 
 
+def test_text_auxiliary_uses_the_active_turn_route_after_panel_switches_to_managed(transport, tmp_path):
+    from agent import auxiliary_client as aux
+
+    agent = _go_agent(_CHAT_MODEL)
+    try:
+        runtime = agent._current_main_runtime()
+        _select_managed(tmp_path)
+        client, model = aux.get_text_auxiliary_client(main_runtime=runtime)
+        assert model == _CHAT_MODEL
+        assert aux._recoverable_pool_provider(PROVIDER, client, main_runtime=runtime) is None
+        with client:
+            client.chat.completions.create(model=model, messages=[{"role": "user", "content": "fixture"}])
+    finally:
+        agent.close()
+
+    [request] = transport
+    assert str(request.url) == f"{BASE_URL}/chat/completions"
+    assert request.headers["authorization"] == f"Bearer {_PROFILE_KEY}"
+
+
 def test_messages_client_creation_and_wire_switch_never_merge_custom_credentials(transport):
     from hermes_cli.runtime_provider import panel_go_runtime
-    from run_agent import AIAgent
 
     messages = [{"role": "user", "content": "fixture"}]
 
@@ -95,14 +148,13 @@ def test_messages_client_creation_and_wire_switch_never_merge_custom_credentials
         runtime = panel_go_runtime(PROVIDER, model)
         return {name: runtime[name] for name in ("api_key", "base_url", "api_mode")}
 
-    agent = AIAgent(model=_MESSAGES_MODEL, provider=PROVIDER, **route(_MESSAGES_MODEL),
-                    quiet_mode=True, skip_memory=True, skip_context_files=True, enabled_toolsets=[])
+    agent = _go_agent(_MESSAGES_MODEL)
     try:
-        agent._anthropic_client.messages.create(model=_MESSAGES_MODEL, messages=messages, max_tokens=10)
+        agent._interruptible_api_call({"model": _MESSAGES_MODEL, "messages": messages, "max_tokens": 10})
         agent.switch_model(_CHAT_MODEL, PROVIDER, **route(_CHAT_MODEL))
         agent.client.chat.completions.create(model=_CHAT_MODEL, messages=messages)
         agent.switch_model(_MESSAGES_MODEL, PROVIDER, **route(_MESSAGES_MODEL))
-        agent._anthropic_client.messages.create(model=_MESSAGES_MODEL, messages=messages, max_tokens=10)
+        agent._interruptible_api_call({"model": _MESSAGES_MODEL, "messages": messages, "max_tokens": 10})
     finally:
         agent.close()
 
@@ -117,3 +169,19 @@ def test_messages_client_creation_and_wire_switch_never_merge_custom_credentials
         else:
             assert request.headers["authorization"] == f"Bearer {_PROFILE_KEY}"
             assert "x-api-key" not in request.headers
+
+
+def test_messages_request_client_keeps_panel_headers_after_config_changes(transport, tmp_path):
+    agent = _go_agent(_MESSAGES_MODEL)
+    try:
+        _select_managed(tmp_path)
+        agent._interruptible_api_call({"model": _MESSAGES_MODEL, "max_tokens": 10,
+                                       "messages": [{"role": "user", "content": "fixture"}]})
+    finally:
+        agent.close()
+
+    [request] = transport
+    assert str(request.url) == f"{BASE_URL}/messages"
+    assert request.headers["x-api-key"] == _PROFILE_KEY
+    assert "authorization" not in request.headers
+    assert "x-foreign" not in request.headers

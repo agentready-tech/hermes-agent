@@ -1,6 +1,8 @@
 import codecs
 import os
 
+import pytest
+
 from hermes_cli.env_loader import load_hermes_dotenv
 
 
@@ -625,8 +627,8 @@ def test_dotenv_published_dashboard_session_token_still_reloads(tmp_path, monkey
 
 
 def test_ordinary_go_cli_still_loads_its_dotenv_key(tmp_path, monkeypatch):
-    import os
     from hermes_cli import env_loader
+    from hermes_cli.config import reload_env
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.delenv("OPENCODE_GO_API_KEY", raising=False)
@@ -635,3 +637,35 @@ def test_ordinary_go_cli_still_loads_its_dotenv_key(tmp_path, monkeypatch):
     (tmp_path / ".env").write_text("OPENCODE_GO_API_KEY=ordinary-fixture\n")
     env_loader.load_hermes_dotenv(hermes_home=tmp_path, load_external_secrets=False)
     assert os.environ["OPENCODE_GO_API_KEY"] == "ordinary-fixture"
+
+    (tmp_path / ".env").write_text("OPENCODE_GO_API_KEY=rotated-cli-fixture\n")
+    assert reload_env() >= 1
+    assert os.environ["OPENCODE_GO_API_KEY"] == "rotated-cli-fixture"
+
+
+@pytest.mark.parametrize("config", [
+    "autonomous: {panel: {environment_id: fixture, url: 'https://panel.invalid'}}",
+    "autonomous: [malformed",
+    None,
+], ids=["panel", "broken-config", "missing-config"])
+def test_standalone_startup_and_reload_keep_the_go_key_profile_local(tmp_path, monkeypatch, config):
+    from hermes_cli import env_loader
+    from tui_gateway import server
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(server, "_hermes_home", tmp_path)
+    monkeypatch.setattr(env_loader, "_DOTENV_PUBLISHED", {})
+    monkeypatch.delenv("OPENCODE_GO_API_KEY", raising=False)
+    monkeypatch.delenv("AGE15_RELOAD_FIXTURE", raising=False)
+    if config is not None:
+        (tmp_path / "config.yaml").write_text(config)
+    env = tmp_path / ".env"
+    env.write_text("OPENCODE_GO_API_KEY=private-fixture\nAGE15_RELOAD_FIXTURE=before\n")
+    env_loader.load_hermes_dotenv(hermes_home=tmp_path, load_external_secrets=False, protect_missing_config=True)
+    assert "OPENCODE_GO_API_KEY" not in os.environ
+    assert os.environ["AGE15_RELOAD_FIXTURE"] == "before"
+    env.write_text("OPENCODE_GO_API_KEY=rotated-fixture\nAGE15_RELOAD_FIXTURE=after\n")
+    reply = server.handle_request({"id": 1, "method": "reload.env", "params": {}})
+    assert "result" in reply
+    assert os.environ["AGE15_RELOAD_FIXTURE"] == "after"
+    assert "OPENCODE_GO_API_KEY" not in os.environ

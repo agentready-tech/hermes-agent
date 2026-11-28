@@ -177,6 +177,20 @@ def _stored_session_runtime_overrides(row: dict | None) -> dict:
     return overrides
 
 
+def _restore_profile_model_state(session: dict, row: dict | None) -> None:
+    if not row:
+        return
+    model_config = _parse_model_config(row.get("model_config"), quiet=True)
+    if _row_follows_profile(row):
+        session["follow_profile_config"] = True
+        session["composer_override_profile"] = (
+            model_config.get("composer_override_profile") if session.get("model_override") else None
+        )
+    selection = model_config.get("panel_go_selection")
+    if isinstance(selection, list) and len(selection) == 2 and all(isinstance(v, str) and v for v in selection):
+        session["panel_go_selection"] = tuple(selection)
+
+
 def _runtime_model_config(agent, existing: dict | None = None) -> dict:
     """Merge the agent's CURRENT runtime identity onto the row's persisted ``model_config``. Falsy agent
     attributes DELETE the key rather than skip the write: resume reads provider/endpoint from this JSON
@@ -222,6 +236,8 @@ def _persist_live_session_runtime(session: dict | None) -> None:
             model_config["composer_override_profile"] = composer_profile
         elif "composer_override_profile" in session:
             model_config.pop("composer_override_profile", None)
+        if (selection := session.get("panel_go_selection")) is not None:
+            model_config["panel_go_selection"] = selection
         if (tier_override := session.get("create_service_tier_override")) is not None:
             # agent.service_tier is None for explicit normal; without this the distinction is erased on every persist.
             model_config["service_tier"] = tier_override or "normal"

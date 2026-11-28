@@ -753,9 +753,7 @@ def _init_anthropic_client(agent, api_key, base_url, _provider_timeout):
         if not agent.quiet_mode:
             print(f"🤖 AI Agent initialized with model: {agent.model} (AWS Bedrock + AnthropicBedrock SDK, {agent._bedrock_region})")
         return
-    # ANTHROPIC_TOKEN fallback only for native Anthropic — other anthropic_messages providers
-    # must use their own key or Anthropic credentials leak to third-party endpoints.
-    # Falling back would send Anthropic credentials to third-party endpoints (Fixes #1739, #minimax-401).
+    # Only native Anthropic may inherit ANTHROPIC_TOKEN (#1739).
     _is_native_anthropic = agent.provider == "anthropic"
     effective_key = api_key or (resolve_anthropic_token(model=getattr(agent, "model", None)) if _is_native_anthropic else None) or ""
 
@@ -782,7 +780,7 @@ def _init_anthropic_client(agent, api_key, base_url, _provider_timeout):
     # cause 401/403 on their endpoints. See #1739.
     from agent.anthropic_credentials import anthropic_route_is_oauth
     agent._is_anthropic_oauth = anthropic_route_is_oauth(base_url, effective_key, provider=agent.provider)
-    agent._anthropic_client = build_anthropic_client(effective_key, base_url, timeout=_provider_timeout)
+    agent._anthropic_client = build_anthropic_client(effective_key, base_url, timeout=_provider_timeout, **({"panel_go": True} if getattr(agent, "_panel_go", False) is True else {}))
     if not agent.quiet_mode:
         print(f"🤖 AI Agent initialized with model: {agent.model} (Anthropic native)")
         _print_key_banner(effective_key, "token")
@@ -996,6 +994,8 @@ def _init_openai_client(agent, api_key, base_url, fallback_model, _provider_time
 
 def _build_client(agent, api_key, base_url, fallback_model):
     from agent.agy_turn import initialize
+    from providers.opencode_go import PROVIDER, is_panel_go_endpoint
+    agent._panel_go = agent.provider == PROVIDER and is_panel_go_endpoint(base_url)
     agent._anthropic_client = None
     agent._is_anthropic_oauth = False
     if initialize(agent, base_url):
@@ -2146,7 +2146,7 @@ def _snapshot_primary_runtime(agent):
         "provider": agent.provider,
         "requested_provider": agent.requested_provider,
         "base_url": agent.base_url,
-        "api_mode": agent.api_mode,
+        "api_mode": agent.api_mode, "panel_go": getattr(agent, "_panel_go", False) is True,
         "api_key": getattr(agent, "api_key", ""),
         "request_overrides": dict(getattr(agent, "request_overrides", {}) or {}),
         "client_kwargs": dict(agent._client_kwargs),

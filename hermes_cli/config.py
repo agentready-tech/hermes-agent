@@ -2780,21 +2780,12 @@ def save_env_value_secure(key: str, value: str) -> dict[str, Any]:
     return {"success": True, "stored_as": key, "validated": False}
 
 
-def reload_env() -> int:
-    """Re-read ~/.hermes/.env into os.environ; returns count of vars changed.
-    Removes deleted vars only when known to Hermes (OPTIONAL_ENV_VARS and _EXTRA_ENV_KEYS) so
-    unrelated environment is never clobbered."""
-    env_vars = load_env()
-    count = 0
-    for key, value in env_vars.items():
-        if os.environ.get(key) != value:
-            os.environ[key] = value
-            count += 1
-    for key in (set(OPTIONAL_ENV_VARS) | _EXTRA_ENV_KEYS) - set(env_vars):
-        if key in os.environ:
-            del os.environ[key]
-            count += 1
-    return count
+def reload_env(*, protect_missing_config: bool = False) -> int:
+    """Re-read the profile's .env, counting the process environment changes."""
+    from hermes_cli.env_loader import reload_process_dotenv
+
+    return reload_process_dotenv(get_env_path().parent, load_env(), set(OPTIONAL_ENV_VARS) | _EXTRA_ENV_KEYS,
+                                 protect_missing_config=protect_missing_config)
 
 
 def _scoped_environ_get(key: str) -> Optional[str]:

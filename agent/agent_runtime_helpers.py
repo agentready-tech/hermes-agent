@@ -1075,7 +1075,8 @@ def _apply_primary_runtime_fields(agent, rt: dict[str, Any]) -> None:
     agent.model = rt["model"]
     agent.provider = rt["provider"]
     agent.requested_provider = rt.get("requested_provider", agent.provider)
-    agent.base_url = rt["base_url"]           # setter updates _base_url_lower
+    agent._panel_go = rt.get("panel_go", False)
+    agent.base_url = rt["base_url"]
     from hermes_cli.providers import is_actual_route
     agent.api_mode = "chat_completions" if is_actual_route(agent.provider, agent.base_url) else rt["api_mode"]
     if hasattr(agent, "_transport_cache"):
@@ -1093,7 +1094,7 @@ def _build_anthropic_client_from_runtime(agent, rt: dict[str, Any]) -> None:
     agent._anthropic_base_url = rt["anthropic_base_url"]
     agent._anthropic_client = build_anthropic_client(
         rt["anthropic_api_key"], rt["anthropic_base_url"],
-        timeout=get_provider_request_timeout(agent.provider, agent.model),
+        timeout=get_provider_request_timeout(agent.provider, agent.model), **({"panel_go": True} if rt.get("panel_go") else {}),
     )
     agent._is_anthropic_oauth = rt["is_anthropic_oauth"]
     agent.client = None
@@ -2058,7 +2059,7 @@ _SWITCH_SNAPSHOT_FIELDS = (
     "model", "provider", "requested_provider", "base_url", "api_mode", "api_key", "client",
     "_anthropic_client", "_anthropic_api_key", "_anthropic_base_url", "_is_anthropic_oauth",
     "_config_context_length", "_reasoning_echo_flag", "runtime_capabilities",
-    "_credential_pool", "_credential_pool_entry_id",
+    "_credential_pool", "_credential_pool_entry_id", "_panel_go",
     "_codex_reasoning_replay_enabled", "_codex_reasoning_replay_rejected",
 )
 _MISSING = object()
@@ -2211,9 +2212,8 @@ def _swap_switch_runtime(agent, new_model, new_provider, api_key, base_url, api_
         agent.api_key = api_key
     # Reload the credential pool on provider change: a pool with a mismatched provider makes
     # recover_with_credential_pool short-circuit. Reload failure is non-fatal.
-    from providers.opencode_go import uses_panel_go_credentials
-
-    panel_go = uses_panel_go_credentials(new_norm)
+    from providers.opencode_go import PROVIDER, is_panel_go_endpoint
+    panel_go = agent._panel_go = new_norm == PROVIDER and is_panel_go_endpoint(agent.base_url)
     if panel_go:
         # Resolver supplied the profile's only Go credential. Rotation must never use a pool.
         agent._credential_pool = None
@@ -2311,14 +2311,13 @@ def _update_switch_compressor(agent, custom_providers, effective_context_length,
 
 
 def _build_primary_runtime_snapshot(agent, api_mode) -> dict[str, Any]:
-    """The ``_primary_runtime`` record that persists a switch across turns."""
     cc = getattr(agent, "context_compressor", None) or None
     rt = {
         "model": agent.model,
         "provider": agent.provider,
         "requested_provider": agent.requested_provider,
         "base_url": agent.base_url,
-        "api_mode": agent.api_mode,
+        "api_mode": agent.api_mode, "panel_go": agent._panel_go,
         "api_key": getattr(agent, "api_key", ""),
         "client_kwargs": dict(agent._client_kwargs),
         "use_prompt_caching": agent._use_prompt_caching,

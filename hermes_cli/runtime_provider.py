@@ -1037,19 +1037,19 @@ def _openrouter_fallback(requested_provider, explicit_api_key, explicit_base_url
                                             explicit_base_url=explicit_base_url), requested_provider)
 
 
-def panel_go_runtime(requested_provider: str, target_model: str | None) -> dict[str, Any] | None:
+def panel_go_runtime(requested_provider: str, target_model: str | None, *, turn_api_key: str | None = None) -> dict[str, Any] | None:
     """Panel's Go route reads its own env slot before any custom or pooled route."""
     from providers.opencode_go import BASE_URL, PROVIDER, RUNTIME_SOURCE, is_panel_go_route, profile_go_key
 
     if requested_provider != PROVIDER:
         return None
-    config = load_config()
-    if not is_panel_go_route(config):
+    config = load_config() if turn_api_key is None else {}
+    if turn_api_key is None and not is_panel_go_route(config):
         return None
-    if not (key := profile_go_key()):
+    if not (key := profile_go_key() if turn_api_key is None else turn_api_key):
         raise AuthError("Connect OpenCode Go in Panel.", provider=PROVIDER, code="missing_api_key")
     runtime = _explicit_api_key_provider(
-        PROVIDER, PROVIDER_REGISTRY[PROVIDER], PROVIDER, config["model"], key, BASE_URL, target_model)
+        PROVIDER, PROVIDER_REGISTRY[PROVIDER], PROVIDER, config.get("model", {}), key, BASE_URL, target_model)
     return {**runtime, "source": RUNTIME_SOURCE}
 
 

@@ -458,17 +458,23 @@ def _sanitize_env_file_if_needed(path: Path) -> None:
         pass  # best-effort — don't block gateway startup
 
 
-def _profile_only_dotenv_keys(home: Path) -> frozenset[str]:
+def _profile_only_dotenv_keys(home: Path, *, protect_missing_config: bool = False) -> frozenset[str]:
     from hermes_yaml import YAMLError
     from providers.opencode_go import KEY_ENV, panel_settings
 
     try:
         config = load_yaml_file_readonly(home / "config.yaml")
+        if config is None:  # An empty YAML document is a valid ordinary CLI config.
+            config = {}
+    except FileNotFoundError:
+        config = None if protect_missing_config else {}
     except (OSError, ValueError, YAMLError):
-        return frozenset()
-    panel = panel_settings(config) if isinstance(config, dict) else {}
-    if not (panel.get("managed_inference") or (panel.get("url") and panel.get("environment_id"))):
-        return frozenset()
+        config = None
+    # An unreadable or invalid config cannot establish that the slot is safe to export.
+    if isinstance(config, dict):
+        panel = panel_settings(config)
+        if not (panel.get("managed_inference") or (panel.get("url") and panel.get("environment_id"))):
+            return frozenset()
     with _DOTENV_LOCK:
         published = _DOTENV_PUBLISHED.pop(KEY_ENV, None)
         if published is not None and os.environ.get(KEY_ENV) == published[1]:
@@ -479,11 +485,34 @@ def _profile_only_dotenv_keys(home: Path) -> frozenset[str]:
     return frozenset({KEY_ENV})
 
 
+def reload_process_dotenv(home: Path, values: dict[str, str], known_keys: set[str], *,
+                          protect_missing_config: bool = False) -> int:
+    """Apply a reload under the same profile-only policy as startup."""
+    from providers.opencode_go import KEY_ENV
+
+    with _DOTENV_LOCK:
+        exclude = _profile_only_dotenv_keys(home, protect_missing_config=protect_missing_config)
+        count = 0
+        for key, value in values.items():
+            if key not in exclude and os.environ.get(key) != value:
+                if key == KEY_ENV:
+                    current = os.environ.get(key)
+                    baseline, published, _ = _DOTENV_PUBLISHED.get(key, (current, current, 0))
+                    _DOTENV_PUBLISHED[key] = (baseline if current == published else current, value, next(_DOTENV_PASSES))
+                os.environ[key] = value
+                count += 1
+        for key in (known_keys - values.keys() - exclude) & os.environ.keys():
+            del os.environ[key]
+            count += 1
+        return count
+
+
 def load_hermes_dotenv(
     *,
     hermes_home: str | os.PathLike | None = None,
     project_env: str | os.PathLike | None = None,
     load_external_secrets: bool = True,
+    protect_missing_config: bool = False,
 ) -> list[Path]:
     """Load Hermes env files: ``~/.hermes/.env`` overrides stale shell exports; project ``.env`` is a dev
     fallback that only fills gaps when the user env exists (and overrides shell vars when it does not)."""
@@ -527,7 +556,7 @@ def load_hermes_dotenv(
         return []
 
     loaded: list[Path] = []
-    exclude = _profile_only_dotenv_keys(home_path)
+    exclude = _profile_only_dotenv_keys(home_path, protect_missing_config=protect_missing_config)
     user_env = home_path / ".env"
     project_env_path = Path(project_env) if project_env else None
     load_pass = next(_DOTENV_PASSES)  # one pass: later layers below see the earlier layers' output

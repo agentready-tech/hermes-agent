@@ -9,7 +9,7 @@ facade (siblings never form a module-level cycle) so the seam every test patches
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Callable, Dict
+from typing import TYPE_CHECKING, Any, Callable, Dict
 
 if TYPE_CHECKING:
     from agent.auxiliary_client import _ResolveRequest, _ResolveResult
@@ -172,7 +172,7 @@ def resolve_registry_client(req: _ResolveRequest) -> _ResolveResult:
 
 def resolve_panel_go_client(req: _ResolveRequest) -> _ResolveResult | None:
     """Route Panel Go before named custom endpoints, using the Main resolver's profile slot."""
-    from providers.opencode_go import PROVIDER
+    from providers.opencode_go import PROVIDER, panel_go_turn_key
     if req.provider != PROVIDER:
         return None
     from hermes_cli.auth import AuthError
@@ -180,21 +180,41 @@ def resolve_panel_go_client(req: _ResolveRequest) -> _ResolveResult | None:
     from agent import auxiliary_client as aux
 
     model = aux._normalize_resolved_model(req.model or aux._get_aux_model_for_provider(PROVIDER), PROVIDER)
+    turn_key = panel_go_turn_key(aux._normalize_main_runtime(req.main_runtime))
     try:
-        runtime = panel_go_runtime(PROVIDER, model)
+        runtime = panel_go_runtime(PROVIDER, model, turn_api_key=turn_key)
     except AuthError:
         return None, None
     if runtime is None:
         return None
     key, url, mode = runtime["api_key"], runtime["base_url"], runtime["api_mode"]
-    if mode == "anthropic_messages" and not aux._aux_probe_active():
+    if aux._aux_probe_active():
+        return aux._route_client(req, aux._AuxProbeClientStub(api_key=key, base_url=url), model)
+    if mode == "anthropic_messages":
         from agent.anthropic_adapter import build_anthropic_client
 
         sdk = build_anthropic_client(key, url, panel_go=True)
         client = aux.AnthropicAuxiliaryClient(sdk, model, key, url, is_oauth=False)
     else:
         headers = aux._profile_default_headers(PROVIDER) or {}
-        client = aux._create_openai_client(api_key=key, base_url=url, default_headers=headers)
+        client = aux._create_openai_client(api_key=key, base_url=url, panel_go=True, default_headers=headers)
         if mode == "codex_responses" and not req.raw_codex:
             client = aux.CodexAuxiliaryClient(client, model)
-    return aux._route_client(req, client, model)
+    routed, final_model = aux._route_client(req, client, model)
+    routed._hermes_panel_go = True
+    return routed, final_model
+
+
+def resolve_aux_verify(base_url: str | None, *, panel_go: bool = False) -> Any:
+    """httpx ``verify`` for an aux base_url, mirroring the main client (per-provider ``ssl_ca_cert`` /
+    ``ssl_verify``; otherwise the OS trust store); any failure → httpx default (``True``)."""
+    try:
+        from agent.ssl_verify import resolve_httpx_verify
+        from hermes_cli.config import get_custom_provider_tls_settings, load_config_readonly
+        from providers.opencode_go import is_panel_go_endpoint
+        tls = {} if panel_go or is_panel_go_endpoint(base_url) else get_custom_provider_tls_settings(
+            str(base_url or ""), config=load_config_readonly())
+        return resolve_httpx_verify(
+            ca_bundle=tls.get("ssl_ca_cert"), ssl_verify=tls.get("ssl_verify"), base_url=str(base_url or ""))
+    except Exception:  # health: allow BLE001 -- a broken settings lookup keeps TLS verification on without logging config
+        return True

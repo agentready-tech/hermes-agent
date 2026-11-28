@@ -486,13 +486,17 @@ def _pending_panel_go_selection(session, config, current_provider):
 
 
 def _panel_go_route_matches(agent, model, provider):
-    from providers.opencode_go import PROVIDER, profile_go_key
+    from hermes_cli.models import normalize_opencode_base_url, opencode_model_api_mode
+    from providers.opencode_go import BASE_URL, PROVIDER, profile_go_key
 
     if (getattr(agent, "model", None), getattr(agent, "provider", None)) != (model, provider):
         return False
     if provider == PROVIDER:
         key = profile_go_key()
-        return bool(key) and getattr(agent, "api_key", None) == key
+        mode = opencode_model_api_mode(PROVIDER, model)
+        url = normalize_opencode_base_url(PROVIDER, mode, BASE_URL)
+        return (getattr(agent, "_panel_go", False) is True and agent.api_mode == mode
+                and str(agent.base_url).rstrip("/") == url and bool(key) and agent.api_key == key)
     return True
 
 
@@ -508,7 +512,7 @@ def _record_panel_go_selection(session, config, previous_provider):
     session.pop("model_override", None)
     if session.get("composer_override_profile") is not None:
         session["composer_override_profile"] = None
-        _persist_live_session_runtime(session)
+    _persist_live_session_runtime(session)
     return True
 
 

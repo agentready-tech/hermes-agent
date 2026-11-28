@@ -486,7 +486,8 @@ async def test_panel_go_main_routes_and_round_trips_tool_result(main_home, monke
 
 
 @pytest.mark.asyncio
-async def test_go_standalone_switch_key_rotation_and_local_overrides_without_pool(main_home, monkeypatch):
+@pytest.mark.parametrize("cli_endpoint", [False, True], ids=["managed", "cli-go-override"])
+async def test_go_standalone_switch_key_rotation_and_local_overrides_without_pool(main_home, monkeypatch, cli_endpoint):
     from hermes_runtime.sessions import HOME_SESSION_ID
     from hermes_runtime.standalone.panel_subscriptions import Subscriptions
     from hermes_runtime.workspace.transport import profile_scope
@@ -532,8 +533,13 @@ async def test_go_standalone_switch_key_rotation_and_local_overrides_without_poo
             await socket.send(json.dumps(response))
 
     with profile_scope(home):
-        agent = AIAgent(model=managed["default"], session_id=HOME_SESSION_ID, session_db=db,
-                        provider=managed["provider"], base_url=managed["base_url"], api_key="managed-fixture-key",
+        if cli_endpoint:
+            initial_route = {"provider": PROVIDER, "model": "deepseek-flash", "api_key": "own-fixture-key",
+                             "base_url": "https://cli-go.invalid/v1"}
+        else:
+            initial_route = {"provider": managed["provider"], "model": managed["default"],
+                             "base_url": managed["base_url"], "api_key": "managed-fixture-key"}
+        agent = AIAgent(**initial_route, session_id=HOME_SESSION_ID, session_db=db,
                         api_mode="chat_completions", quiet_mode=True, skip_context_files=True, skip_memory=True,
                         enabled_toolsets=[])
         sid = "age15-native-main"
@@ -542,8 +548,8 @@ async def test_go_standalone_switch_key_rotation_and_local_overrides_without_poo
         own["follow_profile_config"] = True
         observed = []
 
-        def prompt(*_a, **_k):
-            observed.append((agent.provider, agent.model, agent.api_mode, agent.base_url, agent.api_key))
+        def prompt(current, *_a, **_k):
+            observed.append((current.provider, current.model, current.api_mode, current.base_url, current.api_key))
             return {"final_response": "fixture reply", "messages": [{"role": "assistant", "content": "fixture reply"}]}
 
         def submit():
@@ -559,13 +565,21 @@ async def test_go_standalone_switch_key_rotation_and_local_overrides_without_poo
             }})
             assert "result" in reply
 
-        monkeypatch.setattr(agent, "run_conversation", prompt)
+        monkeypatch.setattr(AIAgent, "run_conversation", prompt)
         monkeypatch.setattr("hermes_cli.urllib_security.open_credentialed_url",
                             lambda *_a, **_k: go_http_response({"usage": {}}))
         try:
             async with serve(native, "127.0.0.1", 0) as socket:
                 auth.rpc_connection = lambda: (f"ws://127.0.0.1:{socket.sockets[0].getsockname()[1]}", {})
-                assert await subscriptions.select(PROVIDER, "deepseek-flash", False) == {"saved": True, "deferred": False}
+                if cli_endpoint:
+                    own["running"] = True
+                    assert await subscriptions.select(PROVIDER, "deepseek-flash", False) == {"saved": True, "deferred": True}
+                    assert agent.base_url == initial_route["base_url"]
+                    own["running"] = False
+                    submit()
+                    assert observed[-1] == (PROVIDER, "deepseek-flash", "chat_completions", BASE_URL, "own-fixture-key")
+                else:
+                    assert await subscriptions.select(PROVIDER, "deepseek-flash", False) == {"saved": True, "deferred": False}
                 assert (agent.provider, agent.model, agent.base_url, agent.api_key) == (PROVIDER, "deepseek-flash", BASE_URL, "own-fixture-key")
                 assert agent._credential_pool is None
 
@@ -587,6 +601,18 @@ async def test_go_standalone_switch_key_rotation_and_local_overrides_without_poo
                 submit()
                 assert observed[-1][:2] == (PROVIDER, "gpt-5.5")
                 assert subscriptions._config()["model"]["default"] == "deepseek-flash"
+
+                closed = server.handle_request({"id": 2, "method": "session.close", "params": {"session_id": sid}})
+                assert "result" in closed and sid not in server._sessions
+                resumed = server.handle_request({"id": 4, "method": "session.resume", "params": {
+                    "session_id": HOME_SESSION_ID, "eager_build": cli_endpoint,
+                }})
+                sid = resumed["result"]["session_id"]
+                own = server._sessions[sid]
+                submit()
+                agent = own["agent"]
+                assert observed[-1][:2] == (PROVIDER, "gpt-5.5")
+                assert own["model_override"]["model"] == "gpt-5.5"
 
                 own["running"] = True
                 assert await subscriptions.select(PROVIDER, "qwen-max", False) == {"saved": True, "deferred": True}
