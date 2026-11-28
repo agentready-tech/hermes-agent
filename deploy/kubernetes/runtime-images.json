@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "defaultRuntimeVersion": "2026.11.28.2",
+  "defaultRuntimeVersion": "2026.11.28.3",
   "versions": {
     "af0266796d58-mail-replies": {
       "image": "ghcr.io/agentready-tech/agentsee-hermes-kubernetes@sha256:e2abde50c28c20919210f766546a0857f4620f077a476433ee14d558718da7ef",
@@ -5510,6 +5510,43 @@
         "releaseRegressionTestsPassed": 322
       },
       "description": "Route subagent mail directly to recipients, deduplicate child Goal wakes, and keep goal_continuing turns inside the assignment branch (AGE-12).",
+      "sandboxImage": "ghcr.io/agentready-tech/agentsee-sandbox@sha256:d2fcb117ec8673d601a01804941ce3b34974d91a12f4434129e45a48145bc6a2",
+      "publisherRecipe": "agentready-tech/AgentReady:.github/workflows/agentsee-hermes-release.yml"
+    },
+    "2026.11.28.3": {
+      "image": "ghcr.io/agentready-tech/agentsee-hermes-runtime@sha256:31f526a01c0b08870b4f9a4102262833d311f978acc8a09754734cc88c1609de",
+      "tag": "ghcr.io/agentready-tech/agentsee-hermes-runtime:2026.11.28.3",
+      "configDigest": "sha256:c04e15609e0986f230a71ace3ef1fcad67ccd263c7957a982bf4c658c4f61dbd",
+      "platform": "linux/amd64",
+      "sourceRevision": "121f6312451733e52dea0926579ca3518336513a",
+      "runtimePolicy": "shared-per-worker",
+      "distribution": {
+        "registryImage": "ghcr.io/agentready-tech/agentsee-hermes-runtime@sha256:31f526a01c0b08870b4f9a4102262833d311f978acc8a09754734cc88c1609de",
+        "registryTag": "ghcr.io/agentready-tech/agentsee-hermes-runtime:2026.11.28.3",
+        "digest": "sha256:31f526a01c0b08870b4f9a4102262833d311f978acc8a09754734cc88c1609de",
+        "configDigest": "sha256:c04e15609e0986f230a71ace3ef1fcad67ccd263c7957a982bf4c658c4f61dbd",
+        "sourceRevision": "121f6312451733e52dea0926579ca3518336513a",
+        "sourceRepository": "agentready-tech/hermes-agent",
+        "packagePublisherRepository": "agentready-tech/AgentReady",
+        "private": true,
+        "packageVisibility": "private",
+        "pullVerified": true,
+        "runtimePolicy": "shared-per-worker",
+        "fullSourceBuild": true,
+        "workflowRunId": 46170390590,
+        "workflowAttempt": 1,
+        "delivery": "kubernetes-native-ghcr-pull",
+        "ordinaryRolloutReadiness": true,
+        "productionTestsPerformed": false,
+        "previousRuntimeImage": "ghcr.io/agentready-tech/agentsee-hermes-runtime@sha256:87afb73104f9b228cc22a3858fd50bb37e304db49eefae4af9e92115423a4d99",
+        "deployRunId": 46171918167
+      },
+      "validation": {
+        "runtimeReady": true,
+        "futureDefaultConfigured": true,
+        "releaseRegressionTestsPassed": 322
+      },
+      "description": "Remove legacy Continuation Guard and OpenRouter Decisions calls from Bot Mode turn finalization (AGE-13).",
       "sandboxImage": "ghcr.io/agentready-tech/agentsee-sandbox@sha256:d2fcb117ec8673d601a01804941ce3b34974d91a12f4434129e45a48145bc6a2",
       "publisherRecipe": "agentready-tech/AgentReady:.github/workflows/agentsee-hermes-release.yml"
     }
