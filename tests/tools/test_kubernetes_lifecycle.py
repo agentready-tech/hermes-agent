@@ -1069,3 +1069,157 @@ def test_spawn_without_supervisor_settles_while_turn_pin_is_held(
         subprocess.run([sys.executable, "-c", _REMOTE, "supervise", str(token),
                         "touch " + shlex.quote(str(effect))], check=True, timeout=2)
         assert not effect.exists()
+
+
+@pytest.mark.asyncio
+async def test_rfb_activity_survives_temporary_pod_get_failure(managed_sandbox, monkeypatch):
+    import asyncio
+
+    from hermes_cli.web_routers import display
+    from tools.bot_desktop import runtime
+
+    lifecycle, _, _, now = managed_sandbox
+    home = str(lifecycle.home)
+    with lifecycle.active() as (identity, _):
+        pass
+    get_pod = lifecycle._pod
+    sent = []
+    now[0] += 301
+    lease.acquire("viewer", profile_key=home)
+    marked_input = b"\x04\x01\0\0\0\0\0A"
+    handshake = b"RFB 003.008\n\x01\x01"
+
+    async def nothing(*_a, **_kw):
+        pass
+
+    class Viewer:
+        received = False
+
+        async def receive(self):
+            if self.received:
+                return {"type": "websocket.disconnect", "code": 1000}
+            self.received = True
+            return {"type": "websocket.receive", "bytes": handshake + marked_input}
+
+        close = nothing
+
+    async def open_rfb(*_a, **_kw):
+        return asyncio.StreamReader(), SimpleNamespace(
+            write=sent.append, drain=nothing, close=lambda: None, wait_closed=nothing,
+        ), None
+
+    def unavailable():
+        raise EnvironmentConnectionError("temporary API failure")
+
+    monkeypatch.setattr(display, "_open_rfb", open_rfb)
+    monkeypatch.setattr(runtime, "managed_sandbox_lifecycle", lambda: lifecycle)
+    monkeypatch.setattr(lifecycle, "_pod", unavailable)
+    await asyncio.wait_for(display._bridge(Viewer(), {
+        "hermes_home": home, "viewer_id": "viewer",
+        "sandbox_generation": f'{identity["uid"]}|{identity["container_id"]}',
+    }), 10)
+    monkeypatch.setattr(lifecycle, "_pod", get_pod)
+    deleted = []
+    monkeypatch.setattr("tools.environments.kubernetes_lifecycle.subprocess.run", lambda *_a, **_kw:
+                        deleted.append(True) or SimpleNamespace(returncode=0, stderr=""))
+    assert b"".join(sent) == handshake + marked_input
+    assert not lifecycle.stop_if_idle()
+    assert not deleted
+    assert lifecycle._read_idle().last_used_at == now[0]
+
+
+@pytest.mark.parametrize("read_failures", [1, 2], ids=["transient", "persistent"])
+def test_recovery_read_error_preserves_checkpoint_for_retry(monkeypatch, read_failures):
+    from tools.process_registry import ProcessRegistry, ProcessSession, _checkpoint_path
+
+    saved = ProcessRegistry()
+    host = ProcessSession(id="proc_host", command="host child", pid=os.getpid(),
+                          started_at=time.time(), task_id="host-task", pid_scope="host")
+    saved._running[host.id] = host
+    saved._write_checkpoint()
+    path = _checkpoint_path()
+    original = path.read_bytes()
+    read_text = Path.read_text
+    failed = []
+
+    def read_with_error(self, *args, **kwargs):
+        if self == path and len(failed) < read_failures:
+            failed.append(True)
+            raise OSError("temporary checkpoint read failure")
+        return read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_with_error)
+    restored = ProcessRegistry()
+    count = restored.recover_from_checkpoint()
+    assert len(failed) == read_failures
+    if read_failures == 2:
+        assert count == 0 and path.read_bytes() == original
+        count = restored.recover_from_checkpoint()
+    assert count == 1
+    assert restored.poll(host.id)["status"] == "running"
+
+
+def test_recovered_handoff_uses_parent_for_cleanup_and_notification(managed_sandbox, managed_environment, monkeypatch):
+    from tools.process_registry import ProcessRegistry
+    from tools.process_registry_kubernetes import SandboxJob
+
+    lifecycle, _, _, _ = managed_sandbox
+    env = managed_environment()
+    monkeypatch.setattr("tools.environments.network_transport.on_demand_sandbox_lifecycle", lambda: lifecycle)
+    monkeypatch.setattr(env, "execute", lambda *_a, **_kw: {"returncode": 0})
+    calls = []
+
+    def probe(job, target, mode):
+        calls.append((mode, job.uid))
+        return {"running": True, "pending": False, "pid": 51, "code": 0}
+
+    monkeypatch.setattr(SandboxJob, "probe", probe)
+    monkeypatch.setattr(ProcessRegistry, "_kubernetes_job_poller", lambda *_: None)
+    writer = ProcessRegistry()
+    session = writer.spawn_via_env(env, "fixture job", task_id="child-task",
+                                   owner_task_id="child", session_key="child-chat")
+    session.notify_on_complete = True
+    session.watcher_platform, session.watcher_chat_id, session.watcher_interval = "telegram", "parent-room", 17
+    assert writer.transfer_ownership(session.id, from_owner="child", to_owner="parent",
+                                     to_task_id="parent-task", to_session_key="parent-chat",
+                                     note="handoff receipt") is session
+
+    restored = ProcessRegistry()
+    assert restored.recover_from_checkpoint() == 1
+    assert restored.kill_all(task_id="child") == 0
+    recovered = restored.get(session.id)
+    assert (recovered.owner_task_id, recovered.task_id, recovered.session_key, recovered.handoff_note) == (
+        "parent", "parent-task", "parent-chat", "handoff receipt",
+    )
+    assert restored.pending_watchers[0]["chat_id"] == "parent-room"
+    assert restored.kill_all(task_id="parent") == 1
+    assert calls == [("poll", lifecycle._pod()["metadata"]["uid"]), ("kill", lifecycle._pod()["metadata"]["uid"])]
+    notice = restored.completion_queue.get_nowait()
+    assert (notice["owner_task_id"], notice["task_id"], notice["session_key"], notice["handoff_note"]) == (
+        "parent", "parent-task", "parent-chat", "handoff receipt",
+    )
+
+
+def test_foreground_admission_uses_one_ready_budget(managed_sandbox, managed_environment, monkeypatch):
+    from tools import terminal_tool
+    from tools.environments.base import BaseEnvironment
+
+    _, state, _, now = managed_sandbox
+    state["replicas"] = 1
+    env = managed_environment()
+    elapsed = [0.0]
+
+    def sleep(delay):
+        elapsed[0] += delay
+
+    clock = SimpleNamespace(monotonic=lambda: elapsed[0], time=lambda: now[0], sleep=sleep)
+    monkeypatch.setattr("tools.environments.kubernetes_lifecycle.time", clock)
+    monkeypatch.setattr(terminal_tool, "time", clock)
+    monkeypatch.setattr(BaseEnvironment, "execute", lambda *_a, **_kw: pytest.fail("unready pod dispatched"))
+    plan = terminal_tool._ExecPlan({}, "kubernetes", "foreground", "", "/workspace", None, 10)
+    result = terminal_tool._run_foreground(
+        "fixture command", env, plan, task_id=None, session_id=None, session_key="ready-budget",
+        workdir=None, approval_note=None, clear_interrupt=False, metered=False,
+    )
+    assert json.loads(result)["error"]
+    assert elapsed[0] == 120

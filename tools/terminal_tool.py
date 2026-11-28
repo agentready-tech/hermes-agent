@@ -1259,53 +1259,64 @@ def _run_foreground(
 
     from contextlib import nullcontext
 
-    for retry_count in range(max_retries + 1):
-        dispatched = False
-        result = None
-        try:
-            command_cwd = _resolve_command_cwd(
-                workdir=workdir, default_cwd=plan.cwd, session_key=session_key, env_type=env_type,
-                mounted_host=getattr(env, "host_cwd", None) or plan.host_cwd,
-                env=env,
-            )
-            # bounded_capture: model-facing output keeps a head/tail window
-            # while streaming so a verbose command can't OOM the gateway;
-            # internal env.execute() consumers stay unbounded.
-            kwargs = _yield_kwargs(command, env_type=env_type, cwd=command_cwd, effective_task_id=eff,
-                                   task_id=task_id, session_key=session_key)
-            with env.operation() if env_type == "kubernetes" else nullcontext():
-                dispatched = True
-                result = env.execute(command, timeout=effective_timeout, cwd=command_cwd,
-                                     bounded_capture=True, **kwargs)
-            break
-        except Exception as e:
-            if result is not None:
-                logger.warning("Could not record Kubernetes command completion (%s)", type(e).__name__)
+    budget = nullcontext()
+    if env_type == "kubernetes":
+        from tools.environments.kubernetes_lifecycle import sandbox_admission_budget
+        budget = sandbox_admission_budget()
+
+    def mark_dispatched():
+        nonlocal dispatched
+        dispatched = True
+
+    with budget as deadline:
+        for retry_count in range(max_retries + 1):
+            dispatched = False
+            result = None
+            try:
+                command_cwd = _resolve_command_cwd(
+                    workdir=workdir, default_cwd=plan.cwd, session_key=session_key, env_type=env_type,
+                    mounted_host=getattr(env, "host_cwd", None) or plan.host_cwd,
+                    env=env,
+                )
+                # bounded_capture: model-facing output keeps a head/tail window
+                # while streaming so a verbose command can't OOM the gateway;
+                # internal env.execute() consumers stay unbounded.
+                kwargs = _yield_kwargs(command, env_type=env_type, cwd=command_cwd, effective_task_id=eff,
+                                       task_id=task_id, session_key=session_key)
+                if deadline is not None:
+                    kwargs["on_dispatch"] = mark_dispatched
+                with env.operation() if deadline is not None else nullcontext():
+                    result = env.execute(command, timeout=effective_timeout, cwd=command_cwd,
+                                         bounded_capture=True, **kwargs)
                 break
-            # A backend exception (e.g. an SSH connect timeout) never reached an exit status, so it
-            # is not a terminal outcome; Hermes' own deadline arrives as ``hermes_timed_out``.
-            if "timeout" in str(e).lower():
-                return _error_json(f"Command timed out after {effective_timeout} seconds", exit_code=124)
-            if env_type == "kubernetes":
-                if dispatched:
-                    logger.warning("Kubernetes command outcome could not be confirmed (%s)", type(e).__name__)
-                    return _error_json("Kubernetes command outcome could not be confirmed")
-                if retry_count == max_retries:
-                    logger.warning("Kubernetes command admission failed (%s)", type(e).__name__)
-                    return _error_json("Kubernetes command admission failed")
-                logger.warning("Retrying Kubernetes command admission (%s)", type(e).__name__)
-                time.sleep(2 ** (retry_count + 1))
-                continue
-            # Retry on transient errors
-            if retry_count < max_retries:
-                wait_time = 2 ** (retry_count + 1)
-                logger.warning("Execution error, retrying in %ds (attempt %d/%d) - Command: %s - Error: %s: %s - Task: %s, Backend: %s",
-                               wait_time, retry_count + 1, max_retries, _safe_command_preview(command), type(e).__name__, e, eff, env_type)
-                time.sleep(wait_time)
-                continue
-            logger.error("Execution failed after %d retries - Command: %s - Error: %s: %s - Task: %s, Backend: %s",
-                         max_retries, _safe_command_preview(command), type(e).__name__, e, eff, env_type)
-            return _error_json(_redact_terminal_error_text(f"Command execution failed: {type(e).__name__}: {e}"))
+            except Exception as e:
+                if result is not None:
+                    logger.warning("Could not record Kubernetes command completion (%s)", type(e).__name__)
+                    break
+                if deadline is not None:
+                    if dispatched:
+                        logger.warning("Kubernetes command outcome could not be confirmed (%s)", type(e).__name__)
+                        return _error_json("Kubernetes command outcome could not be confirmed")
+                    wait_time = 2 ** (retry_count + 1)
+                    if time.monotonic() + wait_time >= deadline or retry_count == max_retries:
+                        logger.warning("Kubernetes command admission failed (%s)", type(e).__name__)
+                        return _error_json("Kubernetes command admission failed")
+                    logger.warning("Retrying Kubernetes command admission (%s)", type(e).__name__)
+                    time.sleep(wait_time)
+                    continue
+                # A backend exception (e.g. an SSH connect timeout) never reached an exit status.
+                if "timeout" in str(e).lower():
+                    return _error_json(f"Command timed out after {effective_timeout} seconds", exit_code=124)
+                # Retry on transient errors
+                if retry_count < max_retries:
+                    wait_time = 2 ** (retry_count + 1)
+                    logger.warning("Execution error, retrying in %ds (attempt %d/%d) - Command: %s - Error: %s: %s - Task: %s, Backend: %s",
+                                   wait_time, retry_count + 1, max_retries, _safe_command_preview(command), type(e).__name__, e, eff, env_type)
+                    time.sleep(wait_time)
+                    continue
+                logger.error("Execution failed after %d retries - Command: %s - Error: %s: %s - Task: %s, Backend: %s",
+                             max_retries, _safe_command_preview(command), type(e).__name__, e, eff, env_type)
+                return _error_json(_redact_terminal_error_text(f"Command execution failed: {type(e).__name__}: {e}"))
 
     if result.get("yielded_session_id"):  # handed to the background: no exit status yet
         return json.dumps({

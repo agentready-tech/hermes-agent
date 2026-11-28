@@ -110,7 +110,7 @@ class _DesktopInputFilter(RfbClientFilter):
 async def _write_authorized_input(writer, data, path, allowed):
     from tools.bot_desktop import lease
 
-    async with async_pin(lease._locked(path)):
+    async with async_pin(lease._locked(path), release_inline=True):
         if not allowed(lease._read(path)):
             return False
         writer.write(data)
@@ -360,192 +360,202 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
         if stream_token > streams.opened:
             streams.opened, streams.active = stream_token, stream_token
 
-    loop = asyncio.get_running_loop()
-    evicted = asyncio.Event()
-    path = _lease._path(profile_home)
-    current = await asyncio.to_thread(_lease.get, profile_home)
-    held = {"ever": current.holder == _lease.HUMAN and current.viewer_id == viewer_id}
-    last_held_epoch = {"value": current.epoch if held["ever"] else None}
+    tasks = []
+    unsubscribe = None
+    last_held_epoch = {"value": None}
     disconnect_epoch = {"value": None}
     viewer_closed = asyncio.Event()
-
-    def _input_allowed(lease) -> bool:
-        deadline = _lease._deadline(lease)
-        return (_owns_stream() and not viewer_closed.is_set() and lease.holder == _lease.HUMAN
-                and lease.viewer_id == viewer_id and deadline is not None and deadline > time.time()
-                and (is_desktop or lease.epoch == info["lease_epoch"]))
-
-    def _refresh_allowed(lease) -> bool:
-        authorized = _input_allowed(lease)
-        if authorized:
-            last_held_epoch["value"] = lease.epoch
-        return authorized
-
-    def _may_send_input() -> bool:
-        return _refresh_allowed(_lease._read(path))
-
-    def _on_lease(key: str, lease) -> None:
-        if key != profile_key:
-            return
-        if not _owns_stream():
-            loop.call_soon_threadsafe(evicted.set)
-            return
-        loop.call_soon_threadsafe(_refresh_allowed, lease)
-        if info.get("surface")=="browser-window" and (lease.holder!=_lease.HUMAN
-                or lease.viewer_id!=viewer_id or lease.epoch!=info["lease_epoch"]):
-            loop.call_soon_threadsafe(evicted.set)
-        if _should_evict(held, lease, viewer_id):
-            loop.call_soon_threadsafe(evicted.set)
-    unsubscribe = _lease.on_change(_on_lease)
-
-    last_user_input = loop.time()
-    rfb_filter = _DesktopInputFilter(_may_send_input, on_user_input=None)
-
-    view_change = {"value":False}
-    activity_file = Path(profile_home) / "bot-desktop" / "activity"
-    stamped = {"at": 0.0}
-
-    def _stamp_activity() -> None:
-        # An attached viewer is use: the idle auto-stop must not take a screen someone is watching.
-        if loop.time() - stamped["at"] < _ACTIVITY_STAMP_S:
-            return
-        stamped["at"] = loop.time()
-        try:
-            activity_file.touch()
-        except OSError:
-            pass
-
-    async def rfb_to_ws() -> None:
-        while True:
-            chunk = await reader.read(_READ_CHUNK)
-            if not chunk:
-                if info.get("surface")=="browser-window" and relay is not None:
-                    import subprocess
-                    try:code=await asyncio.to_thread(relay.wait,timeout=2)
-                    except subprocess.TimeoutExpired:code=None
-                    reason=_WINDOW_CHANGE_REASONS.get(code,"browser-window-unavailable")
-                    view_change["value"]=code in _WINDOW_CHANGE_REASONS
-                    await ws.close(code=_CLOSE_DESKTOP_GONE,reason=reason)
-                return
-            _stamp_activity()
-            await ws.send_bytes(chunk)  # awaiting the send is the backpressure toward Xvnc
-
-    async def deliver_user_input(data: bytes, epoch: int) -> None:
-        nonlocal last_user_input
-
-        def same_grant(lease):
-            return lease.epoch == epoch and _input_allowed(lease)
-
-        counts_as_use = data[0] in _USER_INPUT_TYPES
-        if not generation or not counts_as_use:
-            if await _write_authorized_input(writer, data, path, same_grant):
-                if counts_as_use:
-                    last_user_input = loop.time()
-                await writer.drain()
-            return
-        try:
-            async with async_pin(_pin_screen_input(profile_home, generation)) as (lifecycle, admission):
-                if not await _write_authorized_input(writer, data, path, same_grant):
-                    return
-                last_user_input = loop.time()
-                recorded = await asyncio.to_thread(lifecycle.record_activity, *admission)
-                try:
-                    await asyncio.wait_for(writer.drain(), timeout=5)
-                finally:
-                    if recorded:
-                        await asyncio.to_thread(lifecycle._finish, admission[0])
-        except (OSError, RuntimeError):
-            await ws.close(code=_CLOSE_DESKTOP_GONE, reason="sandbox screen generation changed")
-
-    async def ws_to_rfb() -> None:
-        while True:
-            message = await ws.receive()
-            if message.get("type") == "websocket.disconnect":
-                # Capture before async teardown: an old close must not release a newer
-                # acquisition, even when the same viewer reconnected in the meantime.
-                disconnect_epoch["value"] = last_held_epoch["value"]
-                # 1000/1001 = the viewer closed the window; anything else is a dropped link.
-                if message.get("code") in _CLEAN_CLOSE:
-                    viewer_closed.set()
-                return
-            data = message.get("bytes")
-            if data is None:
-                await ws.close(code=_CLOSE_PROTOCOL, reason="RFB is binary")
-                return
-            current = _lease._read(path)
-            if (deadline := _lease._deadline(current)) is not None and deadline <= time.time():
-                await asyncio.to_thread(_lease.expire, profile_home, expected_epoch=current.epoch)
-            try:
-                frames = list(rfb_filter.ordered(data, lambda: last_held_epoch["value"]))
-            except ValueError as exc:
-                await ws.close(code=_CLOSE_PROTOCOL, reason=str(exc)[:100])
-                return
-            for frame, epoch in frames:
-                if epoch is not None:
-                    await deliver_user_input(frame, epoch)
-                else:
-                    writer.write(frame)
-                    await writer.drain()  # backpressure toward the browser
-
-    async def watch_eviction() -> None:
-        await evicted.wait()
-        await ws.close(code=_CLOSE_CONTROL_TAKEN, reason="control-taken")
-
-    async def renew_human_control() -> None:
-        while _owns_stream():
-            current = await asyncio.to_thread(_lease.get, profile_home)
-            if (current.holder == _lease.HUMAN and current.viewer_id == viewer_id
-                    and (info.get("surface")!="browser-window" or current.epoch==info["lease_epoch"])):
-                await asyncio.to_thread(_lease.renew, viewer_id, expected_epoch=current.epoch, profile_key=profile_home)
-                _refresh_allowed(current)
-            await asyncio.sleep(_lease.RENEW_INTERVAL_S)
-
-    async def disconnect_idle_viewer() -> None:
-        while _owns_stream():
-            remaining = last_user_input + viewer_idle_seconds - loop.time()
-            if remaining <= 0:
-                viewer_closed.set()
-                await ws.close(code=1000, reason="desktop-idle")
-                return
-            await asyncio.sleep(remaining)
-
-    tasks = [asyncio.create_task(rfb_to_ws()), asyncio.create_task(ws_to_rfb()),
-             asyncio.create_task(watch_eviction()), asyncio.create_task(renew_human_control())]
-    if viewer_idle_seconds:
-        tasks.append(asyncio.create_task(disconnect_idle_viewer()))
+    view_change = {"value": False}
     try:
-        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-        for t in pending:
-            t.cancel()
-        # Cancelled pumps must finish before we tear down the socket they hold, or they outlive the
-        # bridge on the loop (a viewer reconnecting in a loop piled them up).
-        await asyncio.gather(*pending, return_exceptions=True)
-        for t in done:
-            exc = t.exception()
+        loop = asyncio.get_running_loop()
+        evicted = asyncio.Event()
+        path = _lease._path(profile_home)
+        current = await asyncio.to_thread(_lease.get, profile_home)
+        held = {"ever": current.holder == _lease.HUMAN and current.viewer_id == viewer_id}
+        if held["ever"]:
+            last_held_epoch["value"] = current.epoch
+
+        def _input_allowed(lease) -> bool:
+            deadline = _lease._deadline(lease)
+            return (_owns_stream() and not viewer_closed.is_set() and lease.holder == _lease.HUMAN
+                    and lease.viewer_id == viewer_id and deadline is not None and deadline > time.time()
+                    and (is_desktop or lease.epoch == info["lease_epoch"]))
+
+        def _refresh_allowed(lease) -> bool:
+            authorized = _input_allowed(lease)
+            if authorized:
+                last_held_epoch["value"] = lease.epoch
+            return authorized
+
+        def _may_send_input() -> bool:
+            return _refresh_allowed(_lease._read(path))
+
+        def _on_lease(key: str, lease) -> None:
+            if key != profile_key:
+                return
+            if not _owns_stream():
+                loop.call_soon_threadsafe(evicted.set)
+                return
+            loop.call_soon_threadsafe(_refresh_allowed, lease)
+            if info.get("surface")=="browser-window" and (lease.holder!=_lease.HUMAN
+                    or lease.viewer_id!=viewer_id or lease.epoch!=info["lease_epoch"]):
+                loop.call_soon_threadsafe(evicted.set)
+            if _should_evict(held, lease, viewer_id):
+                loop.call_soon_threadsafe(evicted.set)
+        unsubscribe = _lease.on_change(_on_lease)
+
+        last_user_input = loop.time()
+        rfb_filter = _DesktopInputFilter(_may_send_input, on_user_input=None)
+
+        activity_file = Path(profile_home) / "bot-desktop" / "activity"
+        stamped = {"at": 0.0}
+
+        def _stamp_activity() -> None:
+            # An attached viewer is use: the idle auto-stop must not take a screen someone is watching.
+            if loop.time() - stamped["at"] < _ACTIVITY_STAMP_S:
+                return
+            stamped["at"] = loop.time()
+            try:
+                activity_file.touch()
+            except OSError:
+                pass
+
+        async def rfb_to_ws() -> None:
+            while True:
+                chunk = await reader.read(_READ_CHUNK)
+                if not chunk:
+                    if info.get("surface")=="browser-window" and relay is not None:
+                        import subprocess
+                        try:code=await asyncio.to_thread(relay.wait,timeout=2)
+                        except subprocess.TimeoutExpired:code=None
+                        reason=_WINDOW_CHANGE_REASONS.get(code,"browser-window-unavailable")
+                        view_change["value"]=code in _WINDOW_CHANGE_REASONS
+                        await ws.close(code=_CLOSE_DESKTOP_GONE,reason=reason)
+                    return
+                _stamp_activity()
+                await ws.send_bytes(chunk)  # awaiting the send is the backpressure toward Xvnc
+
+        async def deliver_user_input(data: bytes, epoch: int) -> None:
+            nonlocal last_user_input
+
+            def same_grant(lease):
+                return lease.epoch == epoch and _input_allowed(lease)
+
+            counts_as_use = data[0] in _USER_INPUT_TYPES
+            if not generation or not counts_as_use:
+                if await _write_authorized_input(writer, data, path, same_grant):
+                    if counts_as_use:
+                        last_user_input = loop.time()
+                    await writer.drain()
+                return
+            try:
+                async with async_pin(_pin_screen_input(profile_home, generation), release_inline=True) as (lifecycle, admission):
+                    if not await _write_authorized_input(writer, data, path, same_grant):
+                        return
+                    last_user_input = loop.time()
+                    recorded = await asyncio.to_thread(lifecycle.record_activity, *admission)
+                    try:
+                        await asyncio.wait_for(writer.drain(), timeout=5)
+                    finally:
+                        if recorded:
+                            await asyncio.to_thread(lifecycle._finish, admission[0])
+            except (OSError, RuntimeError):
+                await ws.close(code=_CLOSE_DESKTOP_GONE, reason="sandbox screen generation changed")
+
+        async def ws_to_rfb() -> None:
+            while True:
+                message = await ws.receive()
+                if message.get("type") == "websocket.disconnect":
+                    # Capture before async teardown: an old close must not release a newer
+                    # acquisition, even when the same viewer reconnected in the meantime.
+                    disconnect_epoch["value"] = last_held_epoch["value"]
+                    # 1000/1001 = the viewer closed the window; anything else is a dropped link.
+                    if message.get("code") in _CLEAN_CLOSE:
+                        viewer_closed.set()
+                    return
+                data = message.get("bytes")
+                if data is None:
+                    await ws.close(code=_CLOSE_PROTOCOL, reason="RFB is binary")
+                    return
+                current = _lease._read(path)
+                if (deadline := _lease._deadline(current)) is not None and deadline <= time.time():
+                    await asyncio.to_thread(_lease.expire, profile_home, expected_epoch=current.epoch)
+                try:
+                    frames = list(rfb_filter.ordered(data, lambda: last_held_epoch["value"]))
+                except ValueError as exc:
+                    await ws.close(code=_CLOSE_PROTOCOL, reason=str(exc)[:100])
+                    return
+                for frame, epoch in frames:
+                    if epoch is not None:
+                        await deliver_user_input(frame, epoch)
+                    else:
+                        writer.write(frame)
+                        await writer.drain()  # backpressure toward the browser
+
+        async def watch_eviction() -> None:
+            await evicted.wait()
+            await ws.close(code=_CLOSE_CONTROL_TAKEN, reason="control-taken")
+
+        async def renew_human_control() -> None:
+            while _owns_stream():
+                current = await asyncio.to_thread(_lease.get, profile_home)
+                if (current.holder == _lease.HUMAN and current.viewer_id == viewer_id
+                        and (info.get("surface")!="browser-window" or current.epoch==info["lease_epoch"])):
+                    await asyncio.to_thread(_lease.renew, viewer_id, expected_epoch=current.epoch, profile_key=profile_home)
+                    _refresh_allowed(current)
+                await asyncio.sleep(_lease.RENEW_INTERVAL_S)
+
+        async def disconnect_idle_viewer() -> None:
+            while _owns_stream():
+                remaining = last_user_input + viewer_idle_seconds - loop.time()
+                if remaining <= 0:
+                    viewer_closed.set()
+                    await ws.close(code=1000, reason="desktop-idle")
+                    return
+                await asyncio.sleep(remaining)
+
+        tasks = [asyncio.create_task(rfb_to_ws()), asyncio.create_task(ws_to_rfb()),
+                 asyncio.create_task(watch_eviction()), asyncio.create_task(renew_human_control())]
+        if viewer_idle_seconds:
+            tasks.append(asyncio.create_task(disconnect_idle_viewer()))
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            exc = task.exception()
             if exc and not isinstance(exc, (WebSocketDisconnect, ConnectionError)):
                 _log.debug("display ws ended: %r", exc)
     finally:
-        unsubscribe()
-        writer.close()
+        for task in tasks:
+            task.cancel()
         try:
-            await writer.wait_closed()
-        except OSError:  # Xvnc already gone (ECONNRESET / EPIPE on the FIN)
-            pass
-        if relay is not None:
-            relay.kill()  # the exec client; Xvnc inside the sandbox stays up
-        epoch = disconnect_epoch["value"]
-        if epoch is None:
-            epoch = last_held_epoch["value"]
-        if epoch is not None and _owns_stream():
-            if viewer_closed.is_set() and not view_change["value"]:
-                if info.get("surface")=="browser-window":await _finish_browser_view(info,_commit_finish)
-                else:await asyncio.to_thread(_lease.release, viewer_id, profile_key=profile_home, expected_epoch=epoch)
-            else:
-                # Give a dropped viewer a short reconnect grace. Expiration is persisted
-                # even if no later agent action reads the lease; restart uses its deadline.
-                _expire_disconnected_viewer(profile_home, viewer_id, epoch)
-        _forget_stream()
-        try:
-            await ws.close()
-        except Exception:  # already closed by the peer or by an eviction
-            pass
+            # No pump should outlive the socket it holds, even if the bridge was cancelled.
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+        finally:
+            if unsubscribe is not None:
+                unsubscribe()
+            try:
+                writer.close()
+                if relay is not None:
+                    relay.kill()
+                try:
+                    await writer.wait_closed()
+                except OSError:  # Xvnc already gone (ECONNRESET / EPIPE on the FIN)
+                    pass
+                epoch = disconnect_epoch["value"]
+                if epoch is None:
+                    epoch = last_held_epoch["value"]
+                if epoch is not None and _owns_stream():
+                    if viewer_closed.is_set() and not view_change["value"]:
+                        if is_desktop:
+                            await asyncio.to_thread(_lease.release, viewer_id, profile_key=profile_home, expected_epoch=epoch)
+                        else:
+                            await _finish_browser_view(info, _commit_finish)
+                    else:
+                        # Persist expiry even if no later action reads a dropped viewer's lease.
+                        _expire_disconnected_viewer(profile_home, viewer_id, epoch)
+            finally:
+                _forget_stream()
+                try:
+                    await ws.close()
+                except Exception:  # already closed by the peer or by an eviction
+                    pass

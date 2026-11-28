@@ -10,6 +10,18 @@ from agent.redact import redact_sensitive_text
 logger = logging.getLogger("tools.process_registry")
 
 
+def _read_checkpoint(path):
+    for _ in range(2):
+        try:
+            return json.loads(path.read_text(encoding="utf-8-sig"))
+        except (FileNotFoundError, ValueError):
+            return []
+        except OSError:
+            continue
+    logger.warning("Could not read process checkpoint; recovery deferred")
+    return None
+
+
 class ProcessCheckpointMixin:
     def _detached_host_fate(self, pid: Optional[int], expected_start: Optional[int]) -> str:
         """Subclass supplies the live PID decision. See ProcessRegistry."""
@@ -37,6 +49,7 @@ class ProcessCheckpointMixin:
                     # PID, never re-runs it), so masking is lossless.
                     # See #77484.
                     entry["command"] = redact_sensitive_text(s.command, code_file=True)
+                    entry["handoff_note"] = redact_sensitive_text(s.handoff_note, code_file=True)
                     entry["owner_task_id"] = s.owner_task_id or s.task_id
                     entries.append(entry)
                 if extra_entries:
@@ -62,7 +75,7 @@ class ProcessCheckpointMixin:
         from tools.process_registry_output_log import _exit_path, adoptable_log
         try:
             on_disk = json.loads(path.read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError):
+        except (FileNotFoundError, ValueError):
             return []
         return [entry for entry in on_disk if isinstance(entry, dict) and entry.get("session_id") not in known
                 and (log := adoptable_log(entry.get("output_log"))) and Path(log).exists()
@@ -77,10 +90,9 @@ class ProcessCheckpointMixin:
         )
         from tools.process_registry_output_log import adoptable_log
 
-        try:
-            entries = json.loads(_checkpoint_path().read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError):
-            entries = []
+        entries = _read_checkpoint(_checkpoint_path())
+        if entries is None:
+            return 0
         if not isinstance(entries, list):
             entries = []
         entries = {entry["session_id"]: entry for entry in entries
@@ -183,7 +195,8 @@ class ProcessCheckpointMixin:
             old = entries.pop(job.id, {})
             metadata = dict(job.session)
             if old.get("pid_scope") == "sandbox":
-                for field in ("watcher_interval", "notify_on_complete", "session_key", "parent_session_id",
+                for field in ("task_id", "owner_task_id", "session_key", "handoff_note", "persist_on_release",
+                              "watcher_interval", "notify_on_complete", "parent_session_id",
                               "watch_patterns", "heartbeat_seconds", "completion_output_chars",
                               *(f"watcher_{key}" for key in _WATCHER_ROUTE_KEYS)):
                     if field in old:

@@ -273,3 +273,89 @@ async def test_rfb_lease_flock_does_not_stall_the_event_loop(managed_bridge, mon
         holder.join(1)
     assert fixture.written == [fixture.head, fixture.paste, fixture.end]
     assert fixture.activity == [True]
+
+
+@pytest.mark.asyncio
+@pytest.mark.platforms("posix")
+async def test_rfb_unlock_does_not_queue_behind_heartbeat(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from tests.waiting import wait_until
+
+    loop = asyncio.get_running_loop()
+    real_offload = asyncio.to_thread
+    pool = ThreadPoolExecutor(max_workers=1)
+    path = lease._path(str(tmp_path))
+    grant = lease.acquire("holder", profile_key=str(tmp_path))
+    real_lock = lease._locked
+    heartbeats = []
+
+    def heartbeat():
+        def lease_available():
+            try:
+                with real_lock(path, blocking=False):
+                    return lease._read(path).epoch == grant.epoch
+            except BlockingIOError:
+                return False
+
+        # A deadline in the contender lets even the broken bridge unwind.
+        return wait_until(lease_available, timeout=2, what="RFB lease released for renewal")
+
+    async def offload(fn, *args, **kwargs):
+        return await loop.run_in_executor(pool, lambda: fn(*args, **kwargs))
+
+    class Writer:
+        def write(self, data):
+            assert data == b"input"
+            heartbeats.append(loop.run_in_executor(pool, heartbeat))
+
+    try:
+        monkeypatch.setattr(asyncio, "to_thread", offload)
+        assert await display._write_authorized_input(Writer(), b"input", path, lambda _: True)
+        assert await heartbeats[0]
+    finally:
+        monkeypatch.setattr(asyncio, "to_thread", real_offload)
+        await real_offload(pool.shutdown)
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_initial_lease_read_closes_rfb_and_forgets_stream(tmp_path, monkeypatch):
+    from threading import Event
+    from types import SimpleNamespace
+
+    from hermes_constants import hermes_home_key
+
+    key = (hermes_home_key(str(tmp_path)), "opening")
+    entered, unblock = asyncio.Event(), Event()
+    loop = asyncio.get_running_loop()
+    closed = []
+
+    async def wait_closed():
+        closed.append("writer waited")
+
+    async def open_rfb(*_, **_kw):
+        return asyncio.StreamReader(), SimpleNamespace(
+            close=lambda: closed.append("writer closed"), wait_closed=wait_closed,
+        ), SimpleNamespace(kill=lambda: closed.append("relay killed"))
+
+    def get_lease(_):
+        loop.call_soon_threadsafe(entered.set)
+        unblock.wait(2)
+        return lease.Lease()
+
+    monkeypatch.setattr(display, "_open_rfb", open_rfb)
+    monkeypatch.setattr(lease, "get", get_lease)
+    task = asyncio.create_task(display._bridge(_Ws(1006), {
+        "hermes_home": str(tmp_path), "viewer_id": key[1],
+    }))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        assert display._viewer_streams[key].active
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert set(closed) == {"writer closed", "writer waited", "relay killed"}
+        assert key not in display._viewer_streams
+    finally:
+        unblock.set()
+        display._viewer_streams.pop(key, None)

@@ -1,6 +1,7 @@
 """Live profile pins shared by a turn and its actual tool workers."""
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar, copy_context
 import logging
@@ -11,6 +12,7 @@ from hermes_constants import get_hermes_home
 
 logger = logging.getLogger(__name__)
 _scopes = ContextVar("sandbox_pin_scopes", default=())
+_pin_releases = ThreadPoolExecutor(thread_name_prefix="sandbox-pin-release")
 
 
 class SandboxPinScope:
@@ -58,8 +60,8 @@ def retain_for_turn(lifecycle, identity, fd):
 
 
 @asynccontextmanager
-async def async_pin(manager):
-    """Run blocking admission outside the event loop and release in its original context."""
+async def async_pin(manager, *, release_inline=False):
+    """Run admission off-loop. Inline exit is for managers that only unlock or close."""
     context = copy_context()
     entry = asyncio.create_task(asyncio.to_thread(context.run, manager.__enter__))
     try:
@@ -71,6 +73,11 @@ async def async_pin(manager):
         async def release():
             await asyncio.wait({entry})
             if not entry.cancelled() and entry.exception() is None:
-                await asyncio.to_thread(context.run, manager.__exit__, None, None, None)
+                if release_inline:
+                    context.run(manager.__exit__, None, None, None)
+                else:
+                    # Acquirers can occupy every worker in the default executor.
+                    await asyncio.get_running_loop().run_in_executor(
+                        _pin_releases, context.run, manager.__exit__, None, None, None)
 
         await asyncio.shield(asyncio.create_task(release()))

@@ -148,7 +148,9 @@ class KubernetesEnvironment(BaseEnvironment):
     def _identity(self) -> dict:
         if self.lifecycle:
             return {**self.lifecycle.identity(), "kubectl": self._kubectl_exe}
-        value = read_pod(self._kubectl_exe, self.namespace, self.pod)
+        from tools.environments.kubernetes_lifecycle import _api_timeout
+
+        value = read_pod(self._kubectl_exe, self.namespace, self.pod, timeout=_api_timeout(15))
         return {**pod_identity(value, self.namespace, self.pod, self.container), "kubectl": self._kubectl_exe}
 
     def exec_prefix(self, *, user: str | None = None, interactive: bool = True,

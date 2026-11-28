@@ -37,6 +37,23 @@ def _api_timeout(limit: float) -> float:
     return limit if deadline is None else max(0.001, min(limit, deadline - time.monotonic()))
 
 
+def _admission_end(seconds: float) -> float:
+    end = time.monotonic() + seconds
+    outer = _deadline.get()
+    return end if outer is None else min(end, outer)
+
+
+@contextmanager
+def sandbox_admission_budget():
+    """Share one Ready deadline across preparation attempts for a command."""
+    end = _admission_end(_START_TIMEOUT)
+    token = _deadline.set(end)
+    try:
+        yield end
+    finally:
+        _deadline.reset(token)
+
+
 def admitted_identity():
     """Identity bound to the current operation, available to generation-keyed clients."""
     from hermes_constants import get_hermes_home
@@ -337,6 +354,7 @@ class SandboxLifecycle:
         return admission.child_fd() if admission and admission.root == self.root else nullcontext(())
 
     def record_activity(self, identity: dict, fd: int) -> bool:
+        """Record use of a pinned generation-bound stream."""
         import fcntl
         from tools.environments.kubernetes_pins import retain_for_turn
 
@@ -345,12 +363,8 @@ class SandboxLifecycle:
             if (state.phase == "replacing" or (state.uid and state.uid != identity["uid"])
                     or (state.container_id and state.container_id != identity["container_id"])):
                 return False
-            try:
-                current = self._ready_identity(self._pod())
-            except EnvironmentConnectionError:
-                return False
-            if (current["uid"], current["container_id"]) != (identity["uid"], identity["container_id"]):
-                return False
+            # The exec pipe cannot move to a different container. The reaper checks
+            # the API before deleting, and a newer admission already fenced this state.
             self._arm(identity)
             retain_for_turn(self, identity, fd)
             return True
@@ -424,7 +438,7 @@ class SandboxLifecycle:
     def _admit(self, stack: ExitStack, *, wake: bool, expected_uid: str | None, arm: bool) -> tuple[dict, int]:
         import fcntl
 
-        end = time.monotonic() + (_START_TIMEOUT if wake else 2)
+        end = _admission_end(_START_TIMEOUT if wake else 2)
         token = _deadline.set(end)
         try:
             while time.monotonic() < end:
@@ -446,11 +460,11 @@ class SandboxLifecycle:
         raise EnvironmentConnectionError(f"Kubernetes sandbox {self.namespace} did not become ready")
 
     def _wait_absent(self) -> None:
-        deadline = time.monotonic() + _STOP_TIMEOUT
+        deadline = _admission_end(_STOP_TIMEOUT)
         while self._pod():
             if time.monotonic() >= deadline:
                 raise EnvironmentConnectionError("The previous Kubernetes sandbox is still stopping")
-            time.sleep(_RETRY_INTERVAL)
+            time.sleep(min(_RETRY_INTERVAL, max(0, deadline - time.monotonic())))
 
     def _start_locked(self) -> dict:
         replicas, _ = self._scale()
@@ -461,14 +475,13 @@ class SandboxLifecycle:
             replicas, version = self._scale()
             if replicas == 0:
                 self._set_scale(1, version)
-        deadline = time.monotonic() + _START_TIMEOUT
-        while True:
+        deadline = _admission_end(_START_TIMEOUT)
+        while time.monotonic() < deadline:
             try:
                 return self.identity()
             except EnvironmentConnectionError:
-                if time.monotonic() >= deadline:
-                    raise EnvironmentConnectionError("The Kubernetes sandbox did not become ready") from None
-            time.sleep(_RETRY_INTERVAL)
+                time.sleep(min(_RETRY_INTERVAL, max(0, deadline - time.monotonic())))
+        raise EnvironmentConnectionError("The Kubernetes sandbox did not become ready")
 
     @contextmanager
     def active(self, *, wake: bool = True, expected_uid: str | None = None, arm: bool = True,
