@@ -68,7 +68,10 @@ def publish_recovery_wakeups():
             "LEFT JOIN delegated_projects g ON g.subagent_id=json_extract(m.origin_json, '$.goal_project_id') "
             "AND (COALESCE(json_extract(m.options_json, '$.agent_mail_wake'),0)=0 "
             "     OR json_extract(m.options_json, '$.agent_mail_id') IS NOT NULL) "
-            "WHERE (m.state IN ('pending','running') OR m.published=0) AND p.archived=0 AND p.paused=0").fetchall()
+            "WHERE (m.state IN ('pending','running') "
+            "       OR (m.published=0 AND COALESCE(CASE WHEN json_valid(m.result_json) "
+            "                                     THEN json_extract(m.result_json, '$.goal_continuing') END, 0)=0)) "
+            "AND p.archived=0 AND p.paused=0").fetchall()
         live_projects = {row['subagent_id'] for row in rows if row['pid'] and alive(row['pid'], row['started'])}
         rows = [row for row in rows if not row['goal_quiet'] and not mail_wake_satisfied(conn, row)]
     count = mail_count
@@ -91,13 +94,29 @@ def publish_recovery_wakeups():
     return count
 
 
-def publish_wakeup(identity, parent, origin, summary, *, agent_message=False, goal="Restore accepted work after restart"):
+def publish_wakeup(identity, parent, origin, summary, *, agent_message=False,
+                   goal="Restore accepted work after restart", republish=False):
     # One deterministic recovery notice per abandoned owner/input, including across
     # the managed serve and messaging gateway processes sharing this profile.
+    from tools.async_delegation import _MAX_DELIVERY_ATTEMPTS
+
     with _transaction() as conn:
-        if conn.execute("SELECT 1 FROM async_delegations WHERE delegation_id=?", (identity,)).fetchone():
+        existing = conn.execute(
+            "SELECT delivery_state, COALESCE(delivery_attempts, 0) FROM async_delegations WHERE delegation_id=?",
+            (identity,),
+        ).fetchone()
+        if existing is not None and not (republish and existing[0] == "delivered"):
             return False
         now = time.time()
+        if existing is not None:
+            if existing[1] >= _MAX_DELIVERY_ATTEMPTS:
+                conn.execute(
+                    "UPDATE async_delegations SET delivery_state='dropped',delivery_claim=NULL,"
+                    "delivery_claimed_at=NULL,updated_at=? "
+                    "WHERE delegation_id=? AND delivery_state='delivered' AND COALESCE(delivery_attempts,0)>=?",
+                    (now, identity, _MAX_DELIVERY_ATTEMPTS),
+                )
+                return False
         event = {"type": "async_delegation", "delegation_id": identity, "parent_session_id": parent,
             "durable_recovery": True, "agent_message": agent_message,
             "origin_session_id": origin.get("origin_session_id", ""), "status": "completed", "summary": summary,
@@ -106,6 +125,16 @@ def publish_wakeup(identity, parent, origin, summary, *, agent_message=False, go
         event["session_key"] = event.get("session_key") or parent
         # Persist both halves on the same admitted transaction, rather than holding
         # this lock while calling the public completion writers on another connection.
+        if existing is not None:
+            changed = conn.execute(
+                "UPDATE async_delegations SET origin_session=?,origin_ui_session_id=?,parent_session_id=?,"
+                "state='completed',completed_at=?,updated_at=?,event_json=?,result_json=?,delivery_state='pending',"
+                "delivered_at=NULL,delivery_claim=NULL,delivery_claimed_at=NULL,origin_session_id=? "
+                "WHERE delegation_id=? AND delivery_state='delivered' AND COALESCE(delivery_attempts,0)<?",
+                (event.get("session_key", ""), event.get("origin_ui_session_id", ""), parent, now, now,
+                 json.dumps(event), json.dumps({"summary": summary}), parent, identity, _MAX_DELIVERY_ATTEMPTS),
+            ).rowcount
+            return changed == 1
         conn.execute("INSERT INTO async_delegations(delegation_id,origin_session,origin_ui_session_id,parent_session_id,state,dispatched_at,completed_at,updated_at,event_json,result_json,delivery_state,origin_session_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
             (identity, event.get("session_key", ""), event.get("origin_ui_session_id", ""), parent, "completed", now,
              now, now, json.dumps(event), json.dumps({"summary": summary}), "pending", parent))

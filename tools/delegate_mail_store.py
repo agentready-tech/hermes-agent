@@ -42,6 +42,43 @@ def pending_mail_rows(conn, *, message_ids=None):
     )]
 
 
+def write_mail_row(conn, envelope):
+    identity = envelope["identity"]
+    target = envelope["target"]
+    event_id = envelope["event_id"]
+    digest = envelope["digest"]
+    child_event = envelope["child_event"]
+    if envelope["goal_id"]:
+        from tools.delegate_child_goals import validate_child_mail_target
+
+        validate_child_mail_target(conn, envelope["goal_id"], target)
+    if child_event:
+        previous = conn.execute(
+            "SELECT message_id, content_hash FROM delegation_mail WHERE kind='child_goal' AND event_key=? "
+            "AND json_extract(origin_json, '$.child_goal_event.project_id')=?",
+            (event_id, child_event["project_id"]),
+        ).fetchone()
+        if previous:
+            if previous[1] != digest:
+                raise ValueError("event_id already names a different Child Goal event")
+            return {"message_id": previous[0], "sender_id": envelope["self_id"], "recipient_id": target, "status": "queued"}
+    conn.execute(
+        "INSERT OR IGNORE INTO delegation_mail(message_id,root_session_id,sender_session_id,target_session_id,"
+        "event_key,content,content_hash,kind,origin_json,accepted_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+        (identity, envelope["root_id"], envelope["self_id"], target, event_id, envelope["content"],
+         digest, envelope["kind"], json.dumps(envelope["origin"]), time.time()),
+    )
+    if event_id is not None:
+        row = conn.execute(
+            "SELECT message_id,content_hash FROM delegation_mail WHERE sender_session_id=? AND target_session_id=? AND event_key=?",
+            (envelope["self_id"], target, event_id),
+        ).fetchone()
+        identity = row[0]
+        if row[1] != digest:
+            raise ValueError("event_id already names a different agent message")
+    return {"message_id": identity, "sender_id": envelope["self_id"], "recipient_id": target, "status": "queued"}
+
+
 class MailStore(ProjectStore):
     def __init__(self, actor):
         super().__init__(actor)
@@ -133,7 +170,7 @@ class MailStore(ProjectStore):
         from tools.delegate_projects import _origin
         return _origin()
 
-    def send(self, recipient, content, event_id=None, *, kind="message", wake=True, child_event=None):
+    def prepare_send(self, recipient, content, event_id=None, *, kind="message", wake=True, child_event=None, goal_project_id=None):
         if not isinstance(content, str) or not content.strip() or len(content) > 16000:
             raise ValueError("An agent message must contain 1 to 16000 characters")
         if event_id is not None and (not isinstance(event_id, str) or not event_id):
@@ -142,6 +179,9 @@ class MailStore(ProjectStore):
         identity = "agent-mail-" + uuid.uuid4().hex
         digest = hashlib.sha256(content.encode()).hexdigest()
         origin = self.routing_origin(target) if wake else {"wake": False}
+        for key in ("goal_project_id", "message_goal_project_id", "child_goal_event", "child_goal_mail",
+                    "mail_results", "mail_project_message_id", "project_mail_root"):
+            origin.pop(key, None)
         goal_id = None
         if wake and target in self.nodes and not origin.get("wake"):
             from hermes_runtime.adapters.hermes import enabled
@@ -160,63 +200,86 @@ class MailStore(ProjectStore):
         if kind == 'message':
             from hermes_runtime.adapters.goal_turn import dispatch_goal_id
 
-            if goal_id := dispatch_goal_id(self.actor):
+            if goal_id := goal_project_id or dispatch_goal_id(self.actor):
                 # Routing can rely on an inbox's last known transport. Only the
                 # sender's current accepted dispatch establishes Goal provenance.
                 origin = {**origin, 'message_goal_project_id': goal_id}
-        with _transaction() as conn:
-            if goal_id:
-                from tools.delegate_child_goals import validate_child_mail_target
+        elif goal_project_id:
+            goal_id = goal_project_id
+            origin = {**origin, 'message_goal_project_id': goal_id}
+        return {
+            "identity": identity, "root_id": self.root_id, "self_id": self.self_id, "target": target,
+            "event_id": event_id, "content": content, "digest": digest, "kind": kind,
+            "origin": origin, "goal_id": goal_id, "child_event": child_event,
+        }
 
-                validate_child_mail_target(conn, goal_id, target)
-            if child_event:
-                previous = conn.execute(
-                    "SELECT message_id, content_hash FROM delegation_mail WHERE kind='child_goal' AND event_key=? "
-                    "AND json_extract(origin_json, '$.child_goal_event.project_id')=?",
-                    (event_id, child_event["project_id"]),
-                ).fetchone()
-                if previous:
-                    if previous[1] != digest:
-                        raise ValueError("event_id already names a different Child Goal event")
-                    return {"message_id": previous[0], "sender_id": self.self_id, "recipient_id": target, "status": "queued"}
-            conn.execute("INSERT OR IGNORE INTO delegation_mail(message_id,root_session_id,sender_session_id,target_session_id,"
-                         "event_key,content,content_hash,kind,origin_json,accepted_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
-                         (identity, self.root_id, self.self_id, target, event_id, content, digest, kind, json.dumps(origin), time.time()))
-            if event_id is not None:
-                row = conn.execute("SELECT message_id,content_hash FROM delegation_mail WHERE sender_session_id=? AND target_session_id=? AND event_key=?",
-                                   (self.self_id, target, event_id)).fetchone()
-                identity = row[0]
-                if row[1] != digest:
-                    raise ValueError("event_id already names a different agent message")
-        return {"message_id": identity, "sender_id": self.self_id, "recipient_id": target, "status": "queued"}
+    def send(self, recipient, content, event_id=None, *, kind="message", wake=True, child_event=None, goal_project_id=None):
+        envelope = self.prepare_send(recipient, content, event_id, kind=kind, wake=wake,
+                                     child_event=child_event, goal_project_id=goal_project_id)
+        with _transaction() as conn:
+            return write_mail_row(conn, envelope)
 
     def acknowledge_recorded(self):
+        from tools.delegate_child_goals import _same_session
+
         with _transaction() as conn:
-            conn.execute("""UPDATE delegation_mail AS mail SET delivered_at=?,content=''
-                WHERE mail.delivered_at IS NULL AND mail.delivery_id IS NOT NULL AND (
-                  EXISTS(SELECT 1 FROM messages WHERE platform_message_id=mail.delivery_id AND role='user'
-                    AND display_kind IS NOT 'agent_message')
-                  OR EXISTS(SELECT 1 FROM messages WHERE role='user' AND display_kind='agent_message'
-                    AND (platform_message_id=mail.delivery_id OR json_extract(
-                      CASE WHEN json_valid(display_metadata) THEN display_metadata END,
+            candidates = conn.execute("""SELECT mail.message_id, mail.target_session_id, msg.session_id
+                FROM delegation_mail AS mail
+                JOIN messages AS msg ON msg.role='user' AND (
+                  (msg.platform_message_id=mail.delivery_id AND msg.display_kind IS NOT 'agent_message')
+                  OR (msg.display_kind='agent_message'
+                    AND (msg.platform_message_id=mail.delivery_id OR json_extract(
+                      CASE WHEN json_valid(msg.display_metadata) THEN msg.display_metadata END,
                       '$.agent_mail_delivery_id')=mail.delivery_id)
-                    AND EXISTS(SELECT 1 FROM json_each(CASE WHEN json_valid(display_metadata)
-                      THEN display_metadata END, '$.agent_message_ids')
-                      WHERE value=mail.message_id)))""", (time.time(),))
-            conn.execute("UPDATE async_delegations SET delivery_state='delivered',delivered_at=?,delivery_claim=NULL,delivery_claimed_at=NULL "
-                         "WHERE delegation_id IN (SELECT message_id FROM delegation_mail WHERE delivered_at IS NOT NULL)", (time.time(),))
+                    AND EXISTS(SELECT 1 FROM json_each(CASE WHEN json_valid(msg.display_metadata)
+                      THEN msg.display_metadata END, '$.agent_message_ids')
+                      WHERE value=mail.message_id)))
+                WHERE mail.delivered_at IS NULL AND mail.delivery_id IS NOT NULL""").fetchall()
+            matched = {mid for mid, target, sid in candidates if _same_session(conn, sid, target)}
+            unsynced = conn.execute(
+                "SELECT 1 FROM async_delegations WHERE delivery_state!='delivered' "
+                "AND delegation_id IN (SELECT message_id FROM delegation_mail WHERE delivered_at IS NOT NULL) LIMIT 1",
+            ).fetchone()
+            if not matched and not unsynced:
+                return
+            now = time.time()
+            if matched:
+                marks = ",".join("?" for _ in matched)
+                conn.execute(
+                    f"UPDATE delegation_mail SET delivered_at=?,content='' WHERE delivered_at IS NULL AND message_id IN ({marks})",
+                    (now, *matched),
+                )
+            conn.execute(
+                "UPDATE async_delegations SET delivery_state='delivered',delivered_at=?,delivery_claim=NULL,delivery_claimed_at=NULL "
+                "WHERE delivery_state!='delivered' AND delegation_id IN (SELECT message_id FROM delegation_mail WHERE delivered_at IS NOT NULL)",
+                (now,),
+            )
 
     def pending(self, sid=None, *, ordinary_only=False):
         sid = self.tip(sid or self.self_id)
         scope = getattr(self.actor, '_project_input_goal_id', None)
+        scope_parent = None
         with _transaction() as conn:
             rows = pending_mail_rows(conn)
+            if scope is not None:
+                parent_row = conn.execute(
+                    "SELECT json_extract(workspace_json, '$.goal_state.parent_goal_id') "
+                    "FROM delegated_projects WHERE subagent_id=?",
+                    (scope,),
+                ).fetchone()
+                project = self.nodes.get(sid)
+                if parent_row and parent_row[0] and project is not None:
+                    from tools.delegate_child_goals import _unique_open_child_goal
+
+                    if _unique_open_child_goal(conn, parent_row[0], project) == scope:
+                        scope_parent = parent_row[0]
         from hermes_runtime.adapters.goal_turn import goal_in_scope
 
         segment = getattr(self.actor, '_project_goal_segment', None)
         return [dict(row) for row in rows if self.tip(row["target_session_id"]) == sid
                 and (not ordinary_only or row["kind"] == "message")
                 and (scope is None or row['goal_project_id'] in (None, scope)
+                     or (row['kind'] == 'message' and scope_parent is not None and row['goal_project_id'] == scope_parent)
                      or segment is not None and goal_in_scope(self.actor, row['goal_project_id']))]
 
     def delivery(self, live_ids, *, first_id=None, request_id=None):

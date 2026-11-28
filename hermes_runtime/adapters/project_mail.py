@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import time
 from types import SimpleNamespace
 
 
@@ -26,17 +27,54 @@ async def dispatch_project_mail(runner, event, parent_session):
     return handled
 
 
+def _mail_dispatch_disposition(conn, row, project, mail_id):
+    """Return None to proceed with dispatch, or a bool early disposition."""
+    from tools.async_delegation import _MAX_DELIVERY_ATTEMPTS
+    from tools.delegate_child_goals import child_event_state, child_scope_for_mail
+    from tools.delegate_mail_store import pending_mail_rows
+    from tools.delegate_project_store import _goal_input_state
+
+    mail_origin = json.loads(row["origin_json"])
+    if not pending_mail_rows(conn, message_ids=[mail_id]):
+        state = (child_event_state(conn, row["origin_json"]) if row["kind"] == "child_goal"
+                 else _goal_input_state(conn, mail_origin.get("message_goal_project_id")))
+        return state != "paused"
+    msg_goal = mail_origin.get("message_goal_project_id")
+    scope = child_scope_for_mail(conn, msg_goal, project)
+    if scope != msg_goal:
+        scope_state = _goal_input_state(conn, scope)
+        if scope_state != "open":
+            return scope_state != "paused"
+    active = conn.execute(
+        "SELECT 1 FROM delegated_project_messages WHERE subagent_id=? AND state IN ('pending','running') "
+        "AND json_extract(options_json, '$.agent_mail_id')=? LIMIT 1",
+        (project["subagent_id"], mail_id),
+    ).fetchone()
+    if active:
+        return None
+    from tools.delegate_mail_work import mail_wake_attempts
+
+    prior = mail_wake_attempts(conn, project["subagent_id"], mail_id)
+    if prior < _MAX_DELIVERY_ATTEMPTS:
+        return None
+    conn.execute(
+        "UPDATE async_delegations SET delivery_state='dropped',delivery_claim=NULL,"
+        "delivery_claimed_at=NULL,updated_at=? WHERE delegation_id=?",
+        (time.time(), mail_id),
+    )
+    return True
+
+
 def _prepare(runner, event, parent_session):
     from hermes_runtime.adapters.state import resolve_home
-    from tools.delegate_child_goals import child_event_state
-    from tools.delegate_mail_store import MailStore, pending_mail_rows
+    from tools.delegate_mail_store import MailStore
     from tools.delegate_mail_work import ensure_mail_input
-    from tools.delegate_project_store import ProjectStore, _goal_input_state, _transaction
+    from tools.delegate_project_store import ProjectStore, _transaction
 
-    root = resolve_home(parent_session)
+    root = resolve_home(parent_session) or (resolve_home(event.get("project_mail_root")) if event.get("project_mail_root") else None)
     if root is None:
         return None, None, None
-    db = runner._session_db
+    db = getattr(runner._session_db, "_db", runner._session_db)
     if db is None:
         return False, None, None
     recovery_id = event.get("mail_project_message_id")
@@ -71,32 +109,28 @@ def _prepare(runner, event, parent_session):
             target = mail.parent(target)
         path.reverse()
 
-    with _transaction() as conn:
-        if not recovery_id and not pending_mail_rows(conn, message_ids=[mail_id]):
-            origin = json.loads(row["origin_json"])
-            state = (child_event_state(conn, row["origin_json"]) if row["kind"] == "child_goal"
-                     else _goal_input_state(conn, origin.get("message_goal_project_id")))
-            return state != "paused", None, None
     if recovery_id:
         depth = next((i for i, project in enumerate(path) if project["subagent_id"] == saved[0]), None)
         if depth is None:
             return True, None, None
     else:
-        # A scoped Child Goal still uses its existing orchestrator carrier so its
-        # evidence is reviewed by the actor who owns the stage.
-        scoped = json.loads(row["origin_json"]).get("message_goal_project_id")
-        depth = 0 if scoped else len(path) - 1
+        depth = len(path) - 1
     project = path[depth]
-    owner = root_actor if depth == 0 else SimpleNamespace(
-        session_id=project["parent_session_id"], _session_db=db, _delegate_depth=depth, _project_mail_origin=origin)
-    with ProjectStore(owner) as projects:
-        queued = recovery_id or ensure_mail_input(owner, projects, project, mail_id=mail_id)
+    if not recovery_id:
+        with _transaction() as conn:
+            early = _mail_dispatch_disposition(conn, row, project, mail_id)
+        if early is not None:
+            return early, None, None
+    parent = _project_owner(runner, event, root_actor, path[:depth])
+    if parent is None:
+        return False, None, None
+    with ProjectStore(parent) as projects:
+        queued = recovery_id or ensure_mail_input(parent, projects, project, mail_id=mail_id)
         if queued is None:
             # A running recipient will pick it up at its next safe boundary;
             # leave the transport retryable until its history or queue owns it.
             return False, None, None
-    parent = _project_owner(runner, event, root_actor, path[:depth])
-    return parent is not None, parent, project["subagent_id"]
+    return True, parent, project["subagent_id"]
 
 
 def _project_owner(runner, event, root_actor, ancestors):

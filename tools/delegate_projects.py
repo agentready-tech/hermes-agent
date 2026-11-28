@@ -1,5 +1,6 @@
 """Reusable project delegates built with the native child runner and completion delivery."""
 
+import contextvars
 import hashlib
 import json
 import logging
@@ -9,6 +10,7 @@ import uuid
 from tools.delegate_project_store import ProjectStore, _transaction, project_input_goal_id
 
 logger = logging.getLogger(__name__)
+_collect_project_results = contextvars.ContextVar("_collect_project_results", default=False)
 
 
 def _origin():
@@ -167,36 +169,64 @@ def _build_child(parent, store, project, message):
     return child, text
 
 
-def _run(parent, store, project, message, child, text):
+class _SyncJoin:
+    def __init__(self):
+        import threading
+        self._lock = threading.Lock()
+        self._open = True
+        self._results = []
+
+    def claim_or_detach(self, result):
+        with self._lock:
+            if not self._open:
+                return True
+            self._results.append(result)
+            return False
+
+    def unclaim(self, result):
+        with self._lock:
+            for index in range(len(self._results) - 1, -1, -1):
+                if self._results[index] is result:
+                    del self._results[index]
+                    return
+
+    def close(self):
+        with self._lock:
+            self._open = False
+            return list(self._results)
+
+
+def _run(parent, store, project, message, child, text, *, sync_join=None):
+    from tools.delegate_mail_work import prepare_result_mail
     from tools.delegate_tool import _run_child_lifecycle
     try:
         result = _run_child_lifecycle(task_index=0, goal=text, child=child, parent_agent=parent,
                                    **child._delegate_owner_kwargs)
         result.update(subagent_id=project["subagent_id"], session_id=child.session_id,
                       project=project["project_key"], message_id=message["message_id"])
-        store.settle(project, message, result)
-        from tools.delegate_mail_work import result_mail
-        result_mail(parent, project, message, result)
+        envelope = prepare_result_mail(parent, project, message, result)
+        store.settle(project, message, result, sync_join=sync_join, result_envelope=envelope)
         return result
     except Exception as exc:
         logger.debug("Persistent project execution failed", exc_info=True)
         result = {"status": "failed", "error": f"{type(exc).__name__}: {exc}", "summary": None,
                   "subagent_id": project["subagent_id"], "session_id": project["session_id"]}
         try:
-            store.settle(project, message, result)
+            envelope = prepare_result_mail(parent, project, message, result)
+            store.settle(project, message, result, sync_join=sync_join, result_envelope=envelope)
         except Exception:
             store.release(message)
             raise
         return result
 
 
-def recover_projects(parent, project_ids=None):
+def recover_projects(parent, project_ids=None, *, collect_results=None):
     """Drain saved project inputs; a dead worker never owns the durable project identity."""
     with ProjectStore(parent) as store:
-        return _recover_projects(parent, store, project_ids)
+        return _recover_projects(parent, store, project_ids, collect_results=collect_results)
 
 
-def _recover_projects(parent, store, project_ids=None):
+def _recover_projects(parent, store, project_ids=None, *, collect_results=None):
     from hermes_runtime.adapters.goal_turn import current_segment
     from tools.delegate_tool import _get_max_concurrent_children, is_spawn_paused
     if is_spawn_paused():
@@ -213,8 +243,16 @@ def _recover_projects(parent, store, project_ids=None):
         projects = [project for project in projects if project["subagent_id"] in scope]
     if not projects:
         return []
+    if collect_results is None:
+        collect_results = _collect_project_results.get()
+    sync_join = _SyncJoin() if collect_results and not getattr(parent, "_project_mail_origin", None) else None
     executor = DaemonThreadPoolExecutor(max_workers=_get_max_concurrent_children())
-    futures = [executor.submit(propagate_context_to_thread(_recover_project_scoped), parent, project) for project in projects]
+    token = _collect_project_results.set(False)
+    try:
+        futures = [executor.submit(propagate_context_to_thread(_recover_project_scoped), parent, project, sync_join)
+                   for project in projects]
+    finally:
+        _collect_project_results.reset(token)
     pending = set(futures)
     interrupted = False
     mail_ready = False
@@ -228,20 +266,27 @@ def _recover_projects(parent, store, project_ids=None):
                 mail_ready = True
                 break
             _, pending = wait(pending, timeout=0.1)
-        return [result for future in futures if future.done() and not future.cancelled() for result in future.result()]
+        joined = sync_join.close() if sync_join is not None else []
+        done_results = [result for future in futures if future.done() and not future.cancelled() for result in future.result()]
+        if interrupted or mail_ready:
+            seen = {id(item) for item in done_results}
+            done_results.extend(item for item in joined if id(item) not in seen)
+        return done_results
     finally:
+        if sync_join is not None:
+            sync_join.close()
         executor.shutdown(wait=not (interrupted or mail_ready), cancel_futures=interrupted)
 
 
-def _recover_project_scoped(parent, project):
+def _recover_project_scoped(parent, project, sync_join=None):
     with ProjectStore(parent) as store:
-        return _recover_project(parent, store, project)
+        return _recover_project(parent, store, project, sync_join=sync_join)
 
 
-def _recover_project(parent, store, project):
+def _recover_project(parent, store, project, *, sync_join=None):
     from tools.async_delegation import dispatch_async_delegation
     from tools.delegate_tool import _get_max_concurrent_children
-    from tools.delegate_mail_work import MailboxDeferred, recover_result_mail
+    from tools.delegate_mail_work import MailboxDeferred, prepare_result_mail, recover_result_mail
     recover_result_mail(parent, store, project)
     outcomes = []
     for receipt in store.receipts(project["subagent_id"]):
@@ -251,10 +296,9 @@ def _recover_project(parent, store, project):
     while not getattr(parent, "_interrupt_requested", False) and (message := _claim_project_input(parent, store, project)) is not None:
         result = store.committed_result(project, message)
         if result:
-            store.settle(project, message, result)
+            envelope = prepare_result_mail(parent, project, message, result)
+            store.settle(project, message, result, sync_join=sync_join, result_envelope=envelope)
             _publish_completed(store, project, message, result)
-            from tools.delegate_mail_work import result_mail
-            result_mail(parent, project, message, result)
             outcomes.append(result)
             continue
         try:
@@ -290,7 +334,7 @@ def _recover_project(parent, store, project):
                 store.release(message)
             outcomes.append(handle)
             break
-        result = _run(parent, store, project, message, child, text)
+        result = _run(parent, store, project, message, child, text, sync_join=sync_join)
         outcomes.append(result)
     return outcomes
 
@@ -430,7 +474,11 @@ def _project_action(parent, store, action, tasks, subagent_id, message, query, e
         entries.append({"subagent_id": project["subagent_id"], "session_id": project["session_id"], "message_id": mid})
     else:
         raise ValueError("Unknown project action")
-    results = recover_projects(parent)
+    token = _collect_project_results.set(True)
+    try:
+        results = recover_projects(parent)
+    finally:
+        _collect_project_results.reset(token)
     for entry in entries:
         receipt = store.message(entry["message_id"])
         entry["status"] = receipt["state"]

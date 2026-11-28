@@ -1,6 +1,7 @@
 """Persistent project identity and inbox; native sessions remain the history authority."""
 
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -8,6 +9,8 @@ import time
 import uuid
 
 from tools.async_delegation import _connect, _owner_liveness
+
+logger = logging.getLogger(__name__)
 
 
 def _transaction():
@@ -306,22 +309,46 @@ class ProjectStore:
                 return row
             return None
 
-    def settle(self, project, message, result):
+    def settle(self, project, message, result, *, sync_join=None, result_envelope=None):
         from tools.delegate_child_goals import record_orchestration_result, record_worker_evidence
 
         canonical = result.get("status") == "completed" and self.committed_result(project, message) is not None
-        with _transaction() as conn:
-            goal_id = project_input_goal_id(message)
-            if goal_id and conn.execute("SELECT 1 FROM delegated_project_messages WHERE message_id=? AND claim_token=?",
-                                        (message["message_id"], message["claim_token"])).fetchone():
-                record_worker_evidence(conn, project, message, result, goal_id)
-                record_orchestration_result(conn, project, message, result, goal_id)
-            changed = conn.execute("UPDATE delegated_project_messages SET state=?,result_json=?,completed_at=?,owner_pid=NULL,claim_token=NULL,published=?,content=CASE WHEN ? THEN '' ELSE content END,options_json=CASE WHEN ? THEN '{}' ELSE options_json END WHERE message_id=? AND claim_token=?",
-                (result.get("status", "failed"), json.dumps(result, ensure_ascii=False), time.time(),
-                 int(not json.loads(message["origin_json"]).get("wake")), canonical, canonical, message["message_id"], message["claim_token"])).rowcount
-            if changed:
-                conn.execute("UPDATE delegated_projects SET session_id=?,updated_at=? WHERE subagent_id=?",
-                             (result.get("session_id") or project["session_id"], time.time(), project["subagent_id"]))
+        wake_mail = False
+        claimed_join = False
+        try:
+            with _transaction() as conn:
+                goal_id = project_input_goal_id(message)
+                if goal_id and conn.execute("SELECT 1 FROM delegated_project_messages WHERE message_id=? AND claim_token=?",
+                                            (message["message_id"], message["claim_token"])).fetchone():
+                    record_worker_evidence(conn, project, message, result, goal_id)
+                    record_orchestration_result(conn, project, message, result, goal_id)
+                changed = conn.execute("UPDATE delegated_project_messages SET state=?,result_json=?,completed_at=?,owner_pid=NULL,claim_token=NULL,published=?,content=CASE WHEN ? THEN '' ELSE content END,options_json=CASE WHEN ? THEN '{}' ELSE options_json END WHERE message_id=? AND claim_token=?",
+                    (result.get("status", "failed"), json.dumps(result, ensure_ascii=False), time.time(),
+                     int(not json.loads(message["origin_json"]).get("wake") or result.get("goal_continuing") is True),
+                     canonical, canonical, message["message_id"], message["claim_token"])).rowcount
+                if changed:
+                    conn.execute("UPDATE delegated_projects SET session_id=?,updated_at=? WHERE subagent_id=?",
+                                 (result.get("session_id") or project["session_id"], time.time(), project["subagent_id"]))
+                    if sync_join is None:
+                        detached = True
+                    else:
+                        detached = sync_join.claim_or_detach(result)
+                        claimed_join = not detached
+                    if result_envelope is not None:
+                        from tools.delegate_mail_work import write_result_mail
+
+                        wake_mail = write_result_mail(conn, message, result, result_envelope, detached=detached)
+        except Exception:
+            if claimed_join:
+                sync_join.unclaim(result)
+            raise
+        if wake_mail:
+            try:
+                from tools.delegate_mail import publish_pending_mail
+
+                publish_pending_mail()
+            except Exception:
+                logger.warning("Deferred publishing settled child result mail", exc_info=True)
         if changed and self._display_progress:
             from tools.delegate_tool_progress import _safe_progress
             _safe_progress(self._display_progress, 'subagent.changed')
