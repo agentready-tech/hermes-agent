@@ -485,9 +485,9 @@ def _pending_panel_go_selection(session, config, current_provider):
     return None
 
 
-def _panel_go_route_matches(agent, model, provider):
+def _panel_go_route_matches(agent, model, provider, config):
     from hermes_cli.models import normalize_opencode_base_url, opencode_model_api_mode
-    from providers.opencode_go import BASE_URL, PROVIDER, profile_go_key
+    from providers.opencode_go import BASE_URL, PROVIDER, profile_go_key, selected_panel_managed_route
 
     if (getattr(agent, "model", None), getattr(agent, "provider", None)) != (model, provider):
         return False
@@ -495,9 +495,21 @@ def _panel_go_route_matches(agent, model, provider):
         key = profile_go_key()
         mode = opencode_model_api_mode(PROVIDER, model)
         url = normalize_opencode_base_url(PROVIDER, mode, BASE_URL)
-        return (getattr(agent, "_panel_go", False) is True and agent.api_mode == mode
-                and str(agent.base_url).rstrip("/") == url and bool(key) and agent.api_key == key)
-    return True
+        if getattr(agent, "_panel_go", False) is not True:
+            return False
+    elif provider == "custom":
+        from hermes_cli.config import get_env_value_prefer_dotenv
+
+        route = selected_panel_managed_route(config)
+        if route is None:
+            return False
+        url = route["base_url"]
+        mode = route.get("api_mode") or "chat_completions"
+        key = get_env_value_prefer_dotenv(route["key_env"])
+    else:
+        return True
+    return (agent.api_mode == mode and str(agent.base_url).rstrip("/") == url
+            and bool(key) and agent.api_key == key)
 
 
 def _record_panel_go_selection(session, config, previous_provider):
@@ -505,7 +517,7 @@ def _record_panel_go_selection(session, config, previous_provider):
     if pending is None:
         return False
     model, provider, revision = pending
-    if not _panel_go_route_matches(session.get("agent"), model, provider):
+    if not _panel_go_route_matches(session.get("agent"), model, provider, config):
         return False
     session["panel_go_selection"] = (revision, provider)
     session["config_model_seen"] = (model, provider)
@@ -529,7 +541,7 @@ def _apply_panel_go_at_turn_boundary(sid, session):
     model, provider, _ = pending
     session.pop("pending_model_switch", None)
     if not _record_panel_go_selection(session, config, previous):
-        _require_panel_go_switch(sid, session, model, provider)
+        _require_panel_go_switch(sid, session, model, provider, config)
         _record_panel_go_selection(session, config, previous)
     return True
 
@@ -538,18 +550,20 @@ def _refresh_panel_go_key(sid, session):
     from providers.opencode_go import PROVIDER, is_panel_go_route
 
     agent = session.get("agent")
-    if getattr(agent, "provider", None) == PROVIDER and is_panel_go_route(_load_cfg()):
-        if not _panel_go_route_matches(agent, agent.model, PROVIDER):
-            _require_panel_go_switch(sid, session, agent.model, PROVIDER)
+    if getattr(agent, "provider", None) != PROVIDER:
+        return
+    config = _load_cfg()
+    if is_panel_go_route(config) and not _panel_go_route_matches(agent, agent.model, PROVIDER, config):
+        _require_panel_go_switch(sid, session, agent.model, PROVIDER, config)
 
 
-def _require_panel_go_switch(sid, session, model, provider):
+def _require_panel_go_switch(sid, session, model, provider, config):
     try:
         _apply_model_switch(sid, session, f"{model} --provider {provider}", confirm_expensive_model=True,
                             pin_session_override=False, persist_override=False, count_switch=False)
     except Exception:  # health: allow BLE001 -- the turn must surface a fixed message, never provider errors
         raise ValueError(_PANEL_GO_APPLY_ERROR) from None
-    if not _panel_go_route_matches(session.get("agent"), model, provider):
+    if not _panel_go_route_matches(session.get("agent"), model, provider, config):
         raise ValueError(_PANEL_GO_APPLY_ERROR)
 
 

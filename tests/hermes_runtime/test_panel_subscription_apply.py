@@ -504,7 +504,9 @@ async def test_go_standalone_switch_key_rotation_and_local_overrides_without_poo
                "base_url": "https://panel.fixture.invalid/app/api/agents/A/inference/v1", "api_mode": "chat_completions"}
     (home / "config.yaml").write_text(json.dumps({"model": managed, "autonomous": {"panel": {
         "url": "https://panel.fixture.invalid", "environment_id": "A"}},
-        "providers": {PROVIDER: {"base_url": "https://foreign.invalid/v1", "api_key": "foreign-fixture"}}}))
+        "providers": {PROVIDER: {"base_url": "https://foreign.invalid/v1", "api_key": "foreign-fixture"}},
+        "model_aliases": {"fixture-local": {"base_url": "http://127.0.0.1:1/v1",
+                                            "api_key": "local-fixture-key", "model": managed["default"]}}}))
     (home / ".env").write_text(f"{KEY_ENV}=own-fixture-key\nAGENTSEE_INFERENCE_KEY=managed-fixture-key\n")
     monkeypatch.setattr(server, "_hermes_home", home)
     monkeypatch.setattr(server, "_get_db", lambda: db)
@@ -558,9 +560,10 @@ async def test_go_standalone_switch_key_rotation_and_local_overrides_without_poo
             assert "result" in reply
             _join_turn_thread(own)
 
-        def local_model(model, scope):
+        def local_model(model, scope, provider=PROVIDER):
+            provider_flag = f" --provider {provider}" if provider else ""
             reply = server.handle_request({"id": 3, "method": "config.set", "params": {
-                "session_id": sid, "key": "model", "value": f"{model} --provider {PROVIDER} --{scope}",
+                "session_id": sid, "key": "model", "value": f"{model}{provider_flag} --{scope}",
                 "confirm_expensive_model": True,
             }})
             assert "result" in reply
@@ -626,7 +629,21 @@ async def test_go_standalone_switch_key_rotation_and_local_overrides_without_poo
 
                 await subscriptions.select(PROVIDER, "gpt-5.5", False)
                 assert (agent.model, agent.api_mode, agent.base_url) == ("gpt-5.5", "codex_responses", BASE_URL)
-                await subscriptions.select("managed", None, False)
+                if cli_endpoint:
+                    local_model("fixture-local", "session", provider=None)
+                    submit()
+                    assert observed[-1] == ("custom", managed["default"], "chat_completions",
+                                            "http://127.0.0.1:1/v1", "local-fixture-key")
+                    own["running"] = True
+                    assert await subscriptions.select("managed", None, False) == {"saved": True, "deferred": True}
+                    own["running"] = False
+                    submit()
+                    assert observed[-1] == ("custom", managed["default"], managed["api_mode"],
+                                            managed["base_url"], "managed-fixture-key")
+                    assert str(agent.client.base_url).rstrip("/") == managed["base_url"]
+                    assert agent.client.api_key == "managed-fixture-key"
+                else:
+                    assert await subscriptions.select("managed", None, False) == {"saved": True, "deferred": False}
                 assert subscriptions._config()["model"] == managed
                 assert (agent.provider, agent.model, agent.base_url, agent.api_key) == (
                     "custom", "managed-fixture", managed["base_url"], "managed-fixture-key")

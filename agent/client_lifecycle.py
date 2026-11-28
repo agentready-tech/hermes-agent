@@ -758,6 +758,13 @@ class ClientLifecycleMixin:
 
         Covers registry api-key providers and named custom providers with ``key_env``.
         """
+        if getattr(self, "_panel_go", False) is True:
+            from hermes_cli.models import normalize_opencode_base_url
+            from providers.opencode_go import BASE_URL, PROVIDER, profile_go_key
+
+            base_url = normalize_opencode_base_url(PROVIDER, self.api_mode, BASE_URL)
+            key = profile_go_key()
+            return (key, base_url, base_url) if key else None
         try:
             from agent.credential_pool import get_env_prefer_dotenv
             from hermes_cli.auth import PROVIDER_REGISTRY
@@ -1089,6 +1096,9 @@ class ClientLifecycleMixin:
         """
         self._client_kwargs.pop("ssl_verify", None)
         self._client_kwargs.pop("ssl_ca_cert", None)
+        if getattr(self, "_panel_go", False) is True:
+            self._apply_client_headers_for_base_url(self.base_url)
+            return
         try:
             from hermes_cli.config import (
                 apply_custom_provider_tls_to_client_kwargs, get_compatible_custom_providers, load_config_readonly,

@@ -1738,45 +1738,40 @@ def _build_switch_result(st: _Switch) -> ModelSwitchResult:
 
 
 def _switch_panel_go(model: str, requested: str, current: str, is_global: bool) -> ModelSwitchResult | None:
-    from providers.opencode_go import PROVIDER, is_panel_go_route, panel_managed_inference
+    from providers.opencode_go import PROVIDER, is_panel_go_route, selected_panel_managed_route
 
-    returning = current == PROVIDER and requested == "custom"
-    if requested != PROVIDER and not returning:
+    if requested not in (PROVIDER, "custom"):
         return None
     from hermes_cli.runtime_provider import load_config, resolve_runtime_provider
     from hermes_cli.auth import AuthError
     from hermes_cli.models import normalize_opencode_model_id
 
     config = load_config()
-    options = {}
-    if returning:
-        managed = panel_managed_inference(config)
-        route = config.get("model")
-        if not managed or not isinstance(route, dict) or managed.get("default") != model:
-            return None
-        expected = {"provider": "custom", "key_env": "AGENTSEE_INFERENCE_KEY",
-                    "base_url": managed.get("base_url"), "default": model}
-        if not expected["base_url"] or any(route.get(k) != v or managed.get(k) != v for k, v in expected.items()):
+    if requested == "custom":
+        route = selected_panel_managed_route(config)
+        if route is None or route["default"] != model:
             return None
         from hermes_cli.config import get_env_value_prefer_dotenv
 
-        key = get_env_value_prefer_dotenv(expected["key_env"])
+        key = get_env_value_prefer_dotenv(route["key_env"])
         if not key:
             return ModelSwitchResult(False, error_message="The Panel managed inference credential is unavailable.")
-        options = {"explicit_base_url": expected["base_url"], "explicit_api_key": key}
-    elif is_panel_go_route(config):
-        model = normalize_opencode_model_id(PROVIDER, model)
-    else:
+        return ModelSwitchResult(
+            True, new_model=model, target_provider=requested, provider_changed=current != requested,
+            api_key=key, base_url=route["base_url"], api_mode=route.get("api_mode") or "chat_completions",
+            is_global=is_global,
+        )
+    if not is_panel_go_route(config):
         return None
-
+    model = normalize_opencode_model_id(PROVIDER, model)
     try:
-        runtime = resolve_runtime_provider(requested=requested, target_model=model, **options)
+        runtime = resolve_runtime_provider(requested=requested, target_model=model)
     except (AuthError, ValueError):
         return ModelSwitchResult(False, error_message="The selected Panel inference source is unavailable.")
     return ModelSwitchResult(
         True, new_model=model, target_provider=requested, provider_changed=current != requested,
         api_key=runtime["api_key"], base_url=runtime["base_url"],
-        api_mode=(route.get("api_mode") if returning else None) or runtime["api_mode"], is_global=is_global)
+        api_mode=runtime["api_mode"], is_global=is_global)
 
 
 def switch_model(

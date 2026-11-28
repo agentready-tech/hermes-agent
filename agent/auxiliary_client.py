@@ -170,7 +170,7 @@ def _create_openai_client(*, api_key: str, base_url: str, panel_go: bool = False
     if _aux_probe_active():
         # Availability probe: resolved credentials/base_url are the answer.
         return _AuxProbeClientStub(api_key=api_key, base_url=base_url)
-    kwargs = {**_openai_http_client_kwargs(base_url, panel_go=panel_go), **kwargs}
+    kwargs = {**_openai_http_client_kwargs(base_url, **({"panel_go": True} if panel_go else {})), **kwargs}
     _apply_required_codex_headers(kwargs, access_token=api_key, base_url=base_url)
     # Hermes owns auxiliary retry + provider/model fallback policy (the same-provider transient retry in
     # call_llm plus the except-chain fallback). The OpenAI SDK's own default (max_retries=2 → up to 3
@@ -4747,7 +4747,7 @@ def _to_async_client(sync_client, model: str, is_vision: bool = False):
     if headers:
         async_kwargs["default_headers"] = headers
     _apply_required_codex_headers(async_kwargs, access_token=sync_client.api_key, base_url=sync_base_url)
-    async_kwargs = {**_openai_http_client_kwargs(sync_base_url, async_mode=True, panel_go=panel_go), **async_kwargs}
+    async_kwargs = {**_openai_http_client_kwargs(sync_base_url, async_mode=True, **({"panel_go": True} if panel_go else {})), **async_kwargs}
     async_kwargs.setdefault("max_retries", 0)
     client = AsyncOpenAI(**async_kwargs)
     if panel_go:

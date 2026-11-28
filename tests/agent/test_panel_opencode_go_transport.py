@@ -39,7 +39,8 @@ def transport(monkeypatch, tmp_path):
 
     def reply(request):
         requests.append(request)
-        model = json.loads(request.content)["model"]
+        body = json.loads(request.content)
+        model = body["model"]
         if request.url.path.endswith("/messages"):
             events = [
                 {"type": "message_start", "message": {
@@ -55,10 +56,17 @@ def transport(monkeypatch, tmp_path):
             ]
             stream = "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events)
             return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=stream)
-        return httpx.Response(200, json={
-            "id": "chat_fixture", "object": "chat.completion", "created": 1, "model": model,
-            "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}],
-        })
+        streaming = body.get("stream")
+        payload = {
+            "id": "chat_fixture", "object": "chat.completion.chunk" if streaming else "chat.completion",
+            "created": 1, "model": model,
+            "choices": [{"index": 0, "finish_reason": "stop",
+                         "delta" if streaming else "message": {"role": "assistant", "content": "ok"}}],
+        }
+        if streaming:
+            return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                                  content=f"data: {json.dumps(payload)}\n\ndata: [DONE]\n\n")
+        return httpx.Response(200, json=payload)
 
     def http_client(*_args, **_kwargs):
         return httpx.Client(transport=httpx.MockTransport(reply))
@@ -185,3 +193,19 @@ def test_messages_request_client_keeps_panel_headers_after_config_changes(transp
     assert request.headers["x-api-key"] == _PROFILE_KEY
     assert "authorization" not in request.headers
     assert "x-foreign" not in request.headers
+
+@pytest.mark.parametrize("rotate", [False, True], ids=["existing-key", "rotated-key"])
+def test_main_panel_go_turn_ignores_ambient_base_url(transport, tmp_path, rotate):
+    agent = _go_agent(_CHAT_MODEL)
+    key = _PROFILE_KEY
+    try:
+        if rotate:
+            key = "rotated-panel-fixture"
+            (tmp_path / ".env").write_text(f"{KEY_ENV}={key}\n")
+        assert agent.run_conversation("Fixture question")["final_response"] == "ok"
+    finally:
+        agent.close()
+
+    [request] = transport
+    assert str(request.url) == f"{BASE_URL}/chat/completions"
+    assert request.headers["authorization"] == f"Bearer {key}"

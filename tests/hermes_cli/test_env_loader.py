@@ -669,3 +669,41 @@ def test_standalone_startup_and_reload_keep_the_go_key_profile_local(tmp_path, m
     assert "result" in reply
     assert os.environ["AGE15_RELOAD_FIXTURE"] == "after"
     assert "OPENCODE_GO_API_KEY" not in os.environ
+
+
+@pytest.mark.parametrize("config", [None, ""], ids=["missing", "empty"])
+@pytest.mark.parametrize("standalone", [True, False], ids=["tui", "cli"])
+def test_cold_agent_import_keeps_standalone_go_key_private(tmp_path, config, standalone):
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    if config is not None:
+        (tmp_path / "config.yaml").write_text(config)
+    (tmp_path / ".env").write_text("OPENCODE_GO_API_KEY=local-fixture\n")
+    cli_home = tmp_path / "ordinary"
+    cli_home.mkdir()
+    (cli_home / ".env").write_text("OPENCODE_GO_API_KEY=ordinary-fixture\n")
+    env = {**os.environ, "HERMES_HOME": str(tmp_path)}
+    env.pop("OPENCODE_GO_API_KEY", None)
+    subprocess.run([sys.executable, "-c", """
+import os
+import sys
+
+standalone = sys.argv[1] == "tui"
+if standalone:
+    import tui_gateway.server
+assert "run_agent" not in sys.modules
+import run_agent
+assert ("OPENCODE_GO_API_KEY" not in os.environ) == standalone
+
+from hermes_cli.config import reload_env
+reload_env()
+assert ("OPENCODE_GO_API_KEY" not in os.environ) == standalone
+
+if standalone:
+    from hermes_cli.env_loader import load_hermes_dotenv
+    load_hermes_dotenv(hermes_home=sys.argv[2], load_external_secrets=False)
+    assert "OPENCODE_GO_API_KEY" in os.environ
+""", "tui" if standalone else "cli", str(cli_home)], cwd=Path(__file__).resolve().parents[2],
+        env=env, capture_output=True, check=True, timeout=60)

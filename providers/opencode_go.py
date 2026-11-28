@@ -43,6 +43,18 @@ def managed_panel_route(config: dict) -> dict | None:
     return None
 
 
+def selected_panel_managed_route(config: dict) -> dict | None:
+    """The saved managed binding, once it is also the profile's selected route."""
+    selected = config.get("model")
+    managed = managed_panel_route(config) if panel_managed_inference(config) else None
+    if managed is not None and isinstance(selected, dict) and all(
+        managed.get(field) == selected.get(field)
+        for field in ("provider", "default", "base_url", "key_env", "api_mode")
+    ):
+        return managed
+    return None
+
+
 def panel_go_turn_key(runtime: dict) -> str | None:
     """Return the live route's credential, or None when the turn does not own a Panel Go route."""
     if runtime.get("source") != RUNTIME_SOURCE or runtime.get("provider") != PROVIDER:

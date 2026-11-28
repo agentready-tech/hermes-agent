@@ -75,6 +75,7 @@ _SECRET_SOURCE_CACHE_LOCK = threading.RLock()
 _DOTENV_PUBLISHED: dict[str, tuple[str | None, str, int]] = {}
 _DOTENV_PASSES = itertools.count()
 _DOTENV_LOCK = threading.RLock()
+_STANDALONE_DOTENV_HOMES: set[Path] = set()
 
 # Per-process credentials a parent mints and injects into the child's environment (the Desktop shell /
 # a link-style launcher spawns `hermes dashboard` with a fresh HERMES_DASHBOARD_SESSION_TOKEN and keeps
@@ -462,12 +463,18 @@ def _profile_only_dotenv_keys(home: Path, *, protect_missing_config: bool = Fals
     from hermes_yaml import YAMLError
     from providers.opencode_go import KEY_ENV, panel_settings
 
+    # Import-time dotenv loads and manual reloads share the launch profile's policy.
+    home = home.resolve()
+    with _DOTENV_LOCK:
+        if protect_missing_config:
+            _STANDALONE_DOTENV_HOMES.add(home)
+        protect_unknown = home in _STANDALONE_DOTENV_HOMES
     try:
         config = load_yaml_file_readonly(home / "config.yaml")
-        if config is None:  # An empty YAML document is a valid ordinary CLI config.
+        if config is None and not protect_unknown:
             config = {}
     except FileNotFoundError:
-        config = None if protect_missing_config else {}
+        config = None if protect_unknown else {}
     except (OSError, ValueError, YAMLError):
         config = None
     # An unreadable or invalid config cannot establish that the slot is safe to export.
