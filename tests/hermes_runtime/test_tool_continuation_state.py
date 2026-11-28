@@ -219,19 +219,14 @@ def test_terminal_recheck_preserves_the_promoted_api_carrier(operation_home, mon
     assert candidate["api_content"] == verdict.final_response
 
 
-def test_decision_payload_contains_verified_state_not_just_receipt_prose(operation_home, monkeypatch):
-    from agent.continuation_guard import build_continuation_nudge
-    from hermes_cli.config import atomic_config_write
+def test_native_continuation_evidence_ignores_promises_in_receipt(operation_home):
+    from agent.tool_continuation import continuation_evidence
     from hermes_runtime.adapters.tool_operations import ToolOperationStore
 
-    atomic_config_write(operation_home / "config.yaml", {"agent": {"continuation_guard": {"enabled": True}}})
     store = ToolOperationStore(operation_home)
     identity = admit(store)
     agent = owner({"status": "running", "operation_id": identity, "message": "A return is guaranteed."})
-    judge = Mock(return_value=None)
-    monkeypatch.setattr("agent.continuation_guard._next_action", judge)
-    assert build_continuation_nudge(agent, [], "Waiting.", user_message="Do the work") is None
-    evidence = judge.call_args.args[1]["tool_continuations"][0]
+    [evidence] = continuation_evidence(agent)
     assert evidence["state"] == "running"
     assert not evidence["return_guaranteed"]
     assert "message" not in evidence

@@ -4,6 +4,7 @@ import tempfile
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import httpx
 import pytest
 from openai.types.chat import ChatCompletion
 
@@ -43,17 +44,65 @@ def reply(text=None, *, call_id=None):
         usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15})
 
 
-@pytest.mark.parametrize("judge", ["stop", "error", "disabled"])
-def test_incoming_before_dispatch_rechecks_unstarted_work_without_a_wakeup(managed_agent, monkeypatch, judge):
-    from hermes_cli.config import atomic_config_write
-    from hermes_runtime.adapters.turns import forward_to_active_turn
+@pytest.mark.parametrize(("judge", "with_tool", "managed"), [
+    pytest.param("openrouter_decisions", False, True, id="legacy-dialogue"),
+    pytest.param("openrouter_decisions", True, True, id="legacy-one-shot-tool"),
+    pytest.param("openrouter_decisions", False, False, id="ordinary-cli"),
+    pytest.param("goal_judge", False, False, id="legacy-auxiliary-judge"),
+    pytest.param(None, False, True, id="new-dialogue"),
+])
+def test_turn_ignores_removed_continuation_guard(managed_agent, monkeypatch, judge, with_tool, managed):
+    from hermes_cli.config import atomic_config_write, load_config
+    from hermes_runtime.adapters import hermes
 
     agent, db, home = managed_agent
-    atomic_config_write(home / "config.yaml", {"agent": {"continuation_guard": {
-        "enabled": judge != "disabled", "judge": "openrouter_decisions", "max_continuations": 3,
-    }}})
-    reviewer = Mock(return_value="stop", side_effect=TimeoutError("judge unavailable") if judge == "error" else None)
-    monkeypatch.setattr("agent.continuation_decisions.judge_continuation", reviewer)
+    if not managed:
+        monkeypatch.setattr(hermes, "_home", None)
+        agent.session_id = "ordinary-cli"
+        agent.platform = "cli"
+        db.create_session(agent.session_id, source="cli")
+
+    config = {"auxiliary": {"title_generation": {"enabled": False}}}
+    if judge:
+        config["agent"] = {"continuation_guard": {
+            "enabled": True, "judge": judge, "model": "fixture/decisions",
+        }}
+    config_path = home / "config.yaml"
+    atomic_config_write(config_path, config)
+    saved_config = config_path.read_bytes()
+    monkeypatch.setenv("OPENROUTER_API_KEY", "fixture-only")
+    decisions = Mock(return_value=httpx.Response(
+        200, request=httpx.Request("POST", "https://fixture.invalid/api/alpha/decisions"),
+        json={"answers": {"verdict": {"type": "choice", "choice": "stop"}}},
+    ))
+    auxiliary = Mock(return_value=reply('{"verdict":"stop"}'))
+    monkeypatch.setattr(httpx.Client, "post", decisions)
+    monkeypatch.setattr("agent.auxiliary_client.call_llm", auxiliary)
+
+    final = "The requested check is complete." if with_tool else "Hello."
+    replies = [reply(call_id="read"), reply(final)] if with_tool else [reply(final)]
+    model = Mock(side_effect=replies)
+    tool = Mock(return_value='{"result":"checked"}')
+    monkeypatch.setattr(agent, "_interruptible_api_call", model)
+    monkeypatch.setattr(agent, "_interruptible_streaming_api_call", model)
+    monkeypatch.setattr("model_tools.handle_function_call", tool)
+
+    result = agent.run_conversation("Check the current status." if with_tool else "Hello.")
+
+    assert result["completed"] and result["final_response"] == final
+    assert db.get_messages_as_conversation(agent.session_id)[-1]["content"] == final
+    assert model.call_count == len(replies)
+    assert tool.call_count == int(with_tool)
+    assert (auxiliary.call_count, decisions.call_count) == (0, 0)
+    assert config_path.read_bytes() == saved_config
+    if not judge:
+        assert "continuation_guard" not in load_config()["agent"]
+
+
+def test_incoming_before_dispatch_rechecks_unstarted_work_without_a_wakeup(managed_agent, monkeypatch):
+    from hermes_runtime.adapters.turns import forward_to_active_turn
+
+    agent, db, _ = managed_agent
     requests, executed = [], []
 
     def model(payload, *args, **kwargs):

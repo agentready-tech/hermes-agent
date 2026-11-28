@@ -155,10 +155,9 @@ The receipt itself never registers a wakeup. Before allowing a stop, the native
 gate checks the owning conversation's operation and durable inbox. A live deferred
 operation or an undelivered completion event can establish a return path.
 Without that evidence, the model gets one reassessment of the batch under the
-latest user instructions, bounded by `agent.continuation_guard.max_continuations`.
-If it makes no progress or exhausts the limit, the final answer includes an explicit
-incomplete-work notice. This check also applies when the optional semantic judge
-is disabled or unavailable, and never retries an uncertain external action itself.
+latest user instructions. The turn budget and the existing profile value
+`agent.continuation_guard.max_continuations` cap these native rechecks.
+Unresolved receipts stay in the execution log for reconciliation.
 
 ### Agent-Level Tools
 

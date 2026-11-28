@@ -2,8 +2,47 @@
 
 import logging
 import sqlite3
+from typing import Any
 
 logger = logging.getLogger(__name__)
+
+
+def continuation_limit() -> int:
+    """Keep the native recheck cap configured by existing profiles."""
+    from hermes_cli.config import load_config
+
+    settings = (load_config().get("agent") or {}).get("continuation_guard")
+    if not isinstance(settings, dict):
+        return 3
+    try:
+        return max(0, int(settings.get("max_continuations", 3)))
+    except (TypeError, ValueError):
+        return 3
+
+
+def can_reassess_turn(agent: Any) -> bool:
+    from agent.delegation_context import is_delegated_child_process_context
+    from agent.estop import is_engaged
+    from hermes_cli.goals import load_goal
+
+    if (
+        getattr(agent, "_interrupt_requested", False)
+        or getattr(agent, "side_agent", False)
+        or getattr(agent, "_persist_disabled", False)
+        or getattr(agent, "_run_budget_wrapup_injected", False)
+        or getattr(agent, "_tool_guardrail_halt_decision", None)
+        or getattr(agent, "platform", "") in {"cron", "subagent"}
+        or is_delegated_child_process_context()
+        or is_engaged()
+    ):
+        return False
+    budget = getattr(agent, "iteration_budget", None)
+    if budget is not None and budget.remaining <= 0:
+        return False
+    sid = getattr(agent, "session_id", None)
+    goal = load_goal(sid) if sid else None
+    # An active goal already has its own reviewer; a paused goal must stay paused.
+    return goal is None or goal.status not in {"active", "paused"}
 
 
 def continuation_evidence(agent):
@@ -43,17 +82,15 @@ def review_tool_continuation(agent) -> tuple[str | None, bool]:
     missing = [item for item in evidence if not item["return_guaranteed"]]
     if not missing:
         return None, False
-    from agent.continuation_guard import _config, _eligible
-
     names = ", ".join(dict.fromkeys(item["tool"] for item in missing))
-    if not _eligible(agent):
+    if not can_reassess_turn(agent):
         budget = getattr(agent, "iteration_budget", None)
         if budget is not None and budget.remaining <= 0 and not getattr(agent, "_interrupt_requested", False):
             logger.warning("Unconfirmed tool continuation at budget limit (session=%s tools=%s)", agent.session_id, names)
             return None, True
         return None, False
     if (getattr(agent, "_managed_tool_recheck_requested", False)
-            or getattr(agent, "_continuation_guard_nudges", 0) >= _config().max_continuations):
+            or getattr(agent, "_continuation_nudges", 0) >= continuation_limit()):
         logger.warning("Tool continuation remains unresolved (session=%s tools=%s)", agent.session_id, names)
         return None, True
     agent._managed_tool_recheck_requested = True
