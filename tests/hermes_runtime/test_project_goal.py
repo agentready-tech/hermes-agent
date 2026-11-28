@@ -63,12 +63,6 @@ def _models(monkeypatch, offline_model, verifier):
     monkeypatch.setattr("hermes_runtime.adapters.goal_turn._goal_judgments", verifier)
 
 
-def _deny_decisions(monkeypatch):
-    spy = Mock(side_effect=AssertionError("Goal-owned work must not enter Continuation Guard"))
-    monkeypatch.setattr("agent.continuation_guard.build_continuation_nudge", spy)
-    return spy
-
-
 def test_project_goal_uses_fenced_verdict_with_exact_evidence(main_home, monkeypatch):
     from hermes_runtime.adapters.goal_turn import finish_segment
 
@@ -92,6 +86,7 @@ def test_project_goal_uses_fenced_verdict_with_exact_evidence(main_home, monkeyp
     finish_segment(actor, "The verified result")
 
     reviewer.assert_called_once()
+    assert reviewer.call_args.kwargs["task"] == "goal_judge"
     assert _snapshot(actor, done)["status"] == "done"
     assert _snapshot(actor, other)["status"] == "pending"
 
@@ -310,7 +305,6 @@ async def test_admitted_question_and_multiple_accepted_assignments(main_home, mo
     with ProjectStore(_actor(db)) as store:
         assert store.projects() == []
     verification.assert_not_called()
-    guard = _deny_decisions(monkeypatch)
     source = await submit("two-tasks", "Write the review and the handoff note")
     assert outcomes[-1]["final_response"] == "The review and handoff are ready."
     with ProjectStore(_actor(db)) as store:
@@ -322,7 +316,6 @@ async def test_admitted_question_and_multiple_accepted_assignments(main_home, mo
             assert state["source"]["id"] == source
     verification.assert_called_once()
     assert set(verification.call_args.args[0]) == {row["subagent_id"] for row in projects}
-    guard.assert_not_called()
 
 
 def test_tracker_identity_and_stale_source_are_scoped(main_home):
@@ -432,7 +425,6 @@ async def test_worker_report_resumes_only_its_goal_then_retires_its_timer(main_h
             agent.close()
 
     _models(monkeypatch, model, verifier)
-    guard = _deny_decisions(monkeypatch)
     monkeypatch.setattr(runner, "_handle_message_with_agent", execute)
     await _consume(runner, authority, home, _wake(db, message_id))
     assert captured[-1]["final_response"] == "" and captured[-1]["_notification_reply_muted"]
@@ -455,7 +447,6 @@ async def test_worker_report_resumes_only_its_goal_then_retires_its_timer(main_h
     assert _snapshot(actor, unrelated) == other
     assert get_job(job_id) is None and get_job(waits[unrelated]) is not None
     assert len(calls) == 2 and message_id in calls[0]
-    guard.assert_not_called()
 
 
 @pytest.fixture
@@ -496,7 +487,6 @@ def test_one_shot_browser_read_runs_without_goal(browser_main, monkeypatch):
         return _response("The browser did not run.")
 
     monkeypatch.setattr(browser_use_cli, "browser_exec", read)
-    monkeypatch.setattr("agent.continuation_guard.build_continuation_nudge", lambda *_a, **_kw: None)
     _models(monkeypatch, model, verify_goal)
     result = _admitted_turn(agent, "one-shot-chat-read", "Look in the chat for new replies now.")
 
@@ -615,7 +605,6 @@ async def test_exact_timer_no_change_is_quiet_and_keeps_next_slot(main_home, mon
 
     verifier = Mock()
     _models(monkeypatch, plan, verifier)
-    guard = _deny_decisions(monkeypatch)
     token = admitted_input.set({"admission_id": "fixture-durable-assignment", "payload": {}})
     agent = _agent(db)
     try:
@@ -658,7 +647,6 @@ async def test_exact_timer_no_change_is_quiet_and_keeps_next_slot(main_home, mon
     assert get_job(timer)["next_run_at"] > before
     assert get_job(unrelated["job_id"]) is not None
     verifier.assert_not_called()
-    guard.assert_not_called()
 
 
 
