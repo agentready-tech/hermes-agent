@@ -249,6 +249,29 @@ async def test_role_goals_resume_the_same_worker_after_restart(main_home, monkey
     }])
     db.append_message(child_owner.session_id, "tool", "Unrelated historical output", tool_name="terminal", tool_call_id=old_tool_id)
 
+    async def consume_worker_result():
+        def pending_result():
+            row = db._read_one(
+                """SELECT m.message_id FROM delegation_mail m
+                   JOIN async_delegations a ON a.delegation_id=m.message_id
+                   WHERE m.kind='result' AND m.delivered_at IS NULL
+                     AND m.target_session_id=? AND a.delivery_state='pending'
+                   ORDER BY m.rowid LIMIT 1""",
+                (child_owner.session_id,),
+            )
+            return row[0] if row else None
+
+        mail_id = await async_wait_until(pending_result, what="worker result mail to orchestrator")
+        await consume(mail_id)
+        await async_wait_until(
+            lambda: db._read_one("SELECT delivered_at FROM delegation_mail WHERE message_id=?", (mail_id,))[0] is not None
+            and not db._read_one(
+                "SELECT 1 FROM delegated_project_messages WHERE subagent_id=? AND state IN ('pending','running')",
+                (ids["coordinator"],),
+            ),
+            what="the orchestrator reconciles the completed check",
+        )
+
     job_id = ids["timer"]
     _isolated_tick(monkeypatch, job_id)
     first = latest_execution(job_id)["id"]
@@ -261,9 +284,7 @@ async def test_role_goals_resume_the_same_worker_after_restart(main_home, monkey
     first_event = f"{job_id}:{first}"
     await consume(first_event)
     await async_wait_until(lambda: len(checks) == 2, what="the saved worker handles the timer")
-    await async_wait_until(lambda: not db._read_one(
-        "SELECT 1 FROM delegated_project_messages WHERE subagent_id=? AND state IN ('pending','running')",
-        (ids["coordinator"],)), what="the orchestrator reconciles the completed check")
+    await consume_worker_result()
     assert admit_cron(get_job(job_id), execution_id=first)[0]
     assert checks == [ids["executor_session"]] * 2
     assert calls == ["open", "spawn", "ack"]
@@ -276,6 +297,9 @@ async def test_role_goals_resume_the_same_worker_after_restart(main_home, monkey
         receipt = mail_action(child_owner, "message", ids["executor_session"], "A matching slot is available", "slot-open")
         assert mail_action(child_owner, "message", ids["executor_session"], "A matching slot is available", "slot-open") == receipt
         await consume(receipt["message_id"])
+
+    await async_wait_until(lambda: len(checks) == 3, what="the saved worker handles the second check")
+    await consume_worker_result()
 
     def aggregate_input():
         row = db._read_one(
@@ -670,3 +694,544 @@ def test_synchronous_orchestrator_uses_child_event_route_and_ignores_retired_res
         _publish_completed(store, coordinator, store.message(message["message_id"]), result)
     assert db._read_one("SELECT delivered_at FROM delegation_mail WHERE message_id=?", (stale,))[0] is None
     assert _pending_event(db, message["message_id"])["summary"] == summary
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_and_two_workers_exchange_scoped_mail_and_parallel_work_without_waking_main(
+    main_home, monkeypatch,
+):
+    from queue import Queue
+    from threading import Barrier, Event
+
+    from gateway.session_contract import SessionRef
+    from gateway.session_controls import AuthorityConnection
+    from hermes_runtime.adapters.state import main_gateway_origin
+    from hermes_state_runtime import list_session_admissions
+    from tools.approval_context import reset_current_session_key, set_current_session_key
+    from tools.process_registry import process_registry
+
+    home, db = main_home
+    _offline_delegation_config(home)
+    monkeypatch.setattr("agent.prompt_builder._probe_remote_backend", lambda *_: "Linux Docker fixture")
+    monkeypatch.setenv("HERMES_GATEWAY_SESSION", "1")
+    monkeypatch.setattr(process_registry, "completion_queue", Queue())
+    runner, authority = await gateway_owner(home, db, monkeypatch, "two-workers")
+    monkeypatch.setattr(authority, "_schedule", lambda ref: asyncio.create_task(authority._drain(ref)))
+    connection = AuthorityConnection(authority, SimpleNamespace(write=lambda _frame: True), {
+        "user_id": "fixture-panel", "provider": "local", "profile_id": str(home),
+        "instance_id": "two-workers", "native_bootstrap": True,
+    })
+    assert "error" not in await connection.dispatch({"id": 1, "method": "session.resume",
+        "params": {"session_id": HOME_SESSION_ID, "display_projection": True}})
+
+    ids, outputs, main_calls = {}, [], []
+    orch_exited_turn1 = Event()
+    both_parallel = Barrier(2, timeout=15)
+    worker_a_running = Event()
+    orch_sent_live_followup = Event()
+    orch_turn = [0]
+    worker_b_rounds = [0]
+
+    def verify(goals):
+        verdicts = {}
+        for pid, candidate in goals.items():
+            values = _report_values(candidate["evidence"])
+            if pid == ids.get("stage_a"):
+                refs = tuple(ref for ref, text in values.items() if "FINAL_A_WITH_DETAIL" in text)
+            elif pid == ids.get("stage_b"):
+                refs = tuple(ref for ref, text in values.items() if "FINAL_B_DONE" in text)
+            elif pid == ids.get("main"):
+                refs = tuple(ref for ref, text in values.items() if "ALL_DONE_A_AND_B" in text)
+            else:
+                refs = ()
+            verdicts[pid] = _GoalJudgment(evidence=refs) if refs else _GoalJudgment(
+                missing_evidence="Final worker confirmation", next_step=None,
+            )
+        return verdicts
+
+    def _main_turn(text, last_tool):
+        main_calls.append(len(main_calls) + 1)
+        if len(main_calls) == 1:
+            return _as_goal("open", goal="Coordinate two workers", verification="Both workers confirmed")
+        if len(main_calls) == 2:
+            ids["main"] = last_tool["project_id"]
+            return _spawn("orchestrator", "Coordinate worker A and worker B", background=True)
+        if len(main_calls) == 3:
+            ids["coordinator"] = last_tool["projects"][0]["subagent_id"]
+            return _response("Принято.")
+        assert "ALL_DONE_A_AND_B" in text
+        return _response("ALL_DONE_A_AND_B")
+
+    def _orchestrator_turn(agent, text, last_tool):
+        if "stage_a" not in ids:
+            if last_tool.get("project_id"):
+                ids["stage_a"] = last_tool["project_id"]
+                return _spawn("worker-a", "Prepare initial draft A")
+            return _as_goal("open", goal="Stage A", verification="A done", slot=1)
+        if "worker_a" not in ids:
+            ids["worker_a"] = last_tool["projects"][0]["subagent_id"]
+            return _as_goal("open", goal="Stage B", verification="B done", slot=2)
+        if "stage_b" not in ids:
+            ids["stage_b"] = last_tool["project_id"]
+            return _spawn("worker-b", "Prepare stage B and ask coordinator if needed")
+        if "worker_b" not in ids:
+            ids["worker_b"] = last_tool["projects"][0]["subagent_id"]
+            assert "NEED_HINT_B" in text
+            return _response(args={"action": "message", "subagent_id": ids["worker_b"],
+                                  "message": "USE_POLICY_B", "event_id": "hint-b"})
+        if orch_turn[0] == 0:
+            orch_turn[0] = 1
+            orch_exited_turn1.set()
+            return _response("Orchestrator waiting for B after early yield.")
+        if orch_turn[0] == 1:
+            return _orchestrator_followup_turn(agent)
+        with ProjectStore(agent) as store:
+            from tools.delegate_project_goal import read_goal
+
+            done = all(read_goal(store, ids[s])["status"] == "done" for s in ("stage_a", "stage_b"))
+        return _response("ALL_DONE_A_AND_B" if done else "Waiting for remaining stage.")
+
+    def _orchestrator_followup_turn(agent):
+        # Resumed from B's detached result mail: segment.selected_id is None, so
+        # dispatch_goal_id returns parent_goal_id (no explicit project_goal select).
+        assert agent._project_goal_segment.selected_id is None
+        if "sent_a" not in ids:
+            ids["sent_a"] = True
+            return _response(args={"action": "message", "subagent_id": ids["worker_a"],
+                                  "message": "FINALIZE_A", "event_id": "go-a"})
+        if "sent_b" not in ids:
+            ids["sent_b"] = True
+            return _response(args={"action": "message", "subagent_id": ids["worker_b"],
+                                  "message": "FINALIZE_B", "event_id": "go-b"})
+        if "sent_live_a" not in ids:
+            assert worker_a_running.wait(timeout=15), "Idle worker A did not wake while orchestrator is busy"
+            ids["sent_live_a"] = True
+            return _response(args={"action": "message", "subagent_id": ids["worker_a"],
+                                  "message": "EXTRA_DETAIL_A", "event_id": "live-a"})
+        orch_sent_live_followup.set()
+        orch_turn[0] = 2
+        return _response("Orchestrator dispatched parallel followups.")
+
+    def _worker_turn(agent, text):
+        key = db._read_one("SELECT project_key FROM delegated_projects WHERE subagent_id=?",
+                           (agent._persistent_project_id,))[0]
+        if key == "worker-a":
+            if "FINALIZE_A" not in text:
+                return _response("DRAFT_A_INITIAL")
+            worker_a_running.set()
+            if "EXTRA_DETAIL_A" not in text:
+                both_parallel.wait()
+                assert orch_sent_live_followup.wait(timeout=15)
+                return _response(args={"action": "wait", "timeout_seconds": 5})
+            return _response("FINAL_A_WITH_DETAIL")
+        worker_b_rounds[0] += 1
+        if "FINALIZE_B" in text:
+            both_parallel.wait()
+            return _response("FINAL_B_DONE")
+        if worker_b_rounds[0] == 1:
+            return _response(args={"action": "message", "subagent_id": "parent",
+                                  "message": "NEED_HINT_B", "event_id": "ask-b"})
+        if "USE_POLICY_B" not in text:
+            return _response(args={"action": "wait", "timeout_seconds": 5})
+        assert orch_exited_turn1.wait(timeout=15)
+        return _response("B_STEP_1_AFTER_POLICY")
+
+    def model(agent, payload, *_args, **_kwargs):
+        messages = payload["messages"]
+        text = json.dumps(messages)
+        last_tool = next((json.loads(m["content"]) for m in reversed(messages) if m["role"] == "tool"), {})
+        if agent.session_id == HOME_SESSION_ID:
+            return _main_turn(text, last_tool)
+        if agent._delegate_role == "orchestrator":
+            return _orchestrator_turn(agent, text, last_tool)
+        return _worker_turn(agent, text)
+
+    async def execute(event, *_args):
+        token = set_current_session_key(main_gateway_origin()["session_key"])
+        agent = _agent(db)
+        try:
+            result = await asyncio.to_thread(agent.run_conversation, event.text)
+            outputs.append(result["final_response"])
+            return result["final_response"]
+        finally:
+            agent.close()
+            reset_current_session_key(token)
+
+    _models(monkeypatch, model, verify)
+    monkeypatch.setattr(runner, "_handle_message_with_agent", execute)
+    runner._running = True
+    watcher = asyncio.create_task(runner._async_delegation_watcher(interval=0.02))
+    try:
+        assert "error" not in await connection.dispatch({"id": 2, "method": "prompt.submit", "params": {
+            "session_id": HOME_SESSION_ID, "submission_id": "two-workers-goal",
+            "text": "Coordinate worker A and worker B"}})
+        await async_wait_until(
+            lambda: "main" in ids and _snapshot(_actor(db), ids["main"])["status"] == "done"
+            and len([out for out in outputs if out]) == 2,
+            timeout=25, what="two parallel workers finish via orchestrator",
+        )
+        await authority._drain(SessionRef(str(home), HOME_SESSION_ID))
+    finally:
+        runner._running = False
+        watcher.cancel()
+        await asyncio.gather(watcher, return_exceptions=True)
+        from tests.hermes_runtime.test_project_goal_mail import _await_runner_tasks
+
+        await _await_runner_tasks(runner, db)
+
+    assert [out for out in outputs if out] == ["Принято.", "ALL_DONE_A_AND_B"]
+    assert main_calls == [1, 2, 3, 4]
+    admissions = list_session_admissions(db, session_id=HOME_SESSION_ID, pending_only=False)
+    # Exactly 2 main admissions: initial user prompt + final orchestrator completion.
+    assert len(admissions) == 2
+    assert db._read_one("SELECT COUNT(*) FROM delegation_mail WHERE delivered_at IS NULL")[0] == 0
+    assert db._read_one("SELECT COUNT(*) FROM delegated_project_messages WHERE subagent_id=?",
+                        (ids["worker_a"],))[0] == 2
+    assert db._read_one("SELECT COUNT(*) FROM delegated_project_messages WHERE subagent_id=?",
+                        (ids["worker_b"],))[0] == 2
+
+
+def test_parent_goal_message_isolation_and_project_owner_failure_does_not_orphan_pending(main_home, monkeypatch):
+    from hermes_runtime.adapters.project_mail import _prepare
+    from tools.delegate_mail import mail_action
+    from tools.delegate_mail_store import MailStore
+    from tools.delegate_mail_work import ensure_mail_input
+
+    _, db = main_home
+    main = _actor(db)
+    parent_a = _open(main, "Parent A", slot=1)
+    parent_b = _open(main, "Parent B", slot=2)
+    with ProjectStore(main) as store:
+        coordinator = store.create("coordinator", "Coordinate", "")
+    db.create_session(coordinator["session_id"], source="delegate", parent_session_id=HOME_SESSION_ID,
+                      model_config={"_delegate_from": HOME_SESSION_ID})
+    orch_a = _child_actor(db, coordinator, parent_a)
+    orch_b = _child_actor(db, coordinator, parent_b)
+    stage_a1 = _open(orch_a, "Stage A1", slot=1)
+    stage_a2 = _open(orch_a, "Stage A2", slot=2)
+    stage_b1 = _open(orch_b, "Stage B1", slot=1)
+    with ProjectStore(orch_a) as store:
+        worker_1 = store.create("worker-1", "Run A1", "")
+        worker_2 = store.create("worker-2", "Run A2", "")
+        for worker in (worker_1, worker_2):
+            db.create_session(worker["session_id"], source="delegate", parent_session_id=coordinator["session_id"],
+                              model_config={"_delegate_from": coordinator["session_id"]})
+        store.enqueue(worker_1, "Start A1", {"goal_project_id": stage_a1})
+        assert store.settle(worker_1, store.claim(worker_1), {"status": "completed", "summary": "A1 init"})
+        store.enqueue(worker_2, "Start A2", {"goal_project_id": stage_a2})
+        assert store.settle(worker_2, store.claim(worker_2), {"status": "completed", "summary": "A2 init"})
+
+    # Unselected orchestrator sends with parent_goal_id; sibling child & other parent stay isolated.
+    orch_a._project_goal_segment.selected_id = None
+    orch_b._project_goal_segment.selected_id = None
+    from_parent_a = mail_action(orch_a, "message", worker_1["subagent_id"], "For A1 via parent A", "pa-1")["message_id"]
+    from_parent_b = mail_action(orch_b, "message", worker_1["subagent_id"], "Foreign parent B", "pb-1")["message_id"]
+    _goal(orch_a, "select", project_id=stage_a2)
+    # Sending scoped to stage_a2 to worker_1 (executor of stage_a1) is rejected.
+    with pytest.raises(ValueError, match="executor or orchestrator"):
+        mail_action(orch_a, "message", worker_1["subagent_id"], "Cross-stage leak", "x-stage")
+
+    active_worker_1 = SimpleNamespace(session_id=worker_1["session_id"], _session_db=db, _project_input_goal_id=stage_a1)
+    with MailStore(active_worker_1) as inbox:
+        assert [row["message_id"] for row in inbox.pending()] == [from_parent_a]
+    # Foreign parent B message is filtered out for stage_a1, and cannot wake stage_a1 via child_scope_for_mail.
+    assert from_parent_b != from_parent_a
+
+    # Resolving _project_owner failure must not leave an orphaned pending row blocking retries.
+    runner = SimpleNamespace(_session_db=db, _build_process_event_source=lambda _evt: None)
+    event = {"delegation_id": from_parent_a, "session_key": "agent:main:agentready:home"}
+    handled, resolved_parent, _ = _prepare(runner, event, HOME_SESSION_ID)
+    assert handled is False and resolved_parent is None
+    assert db._read_one("SELECT COUNT(*) FROM delegated_project_messages WHERE subagent_id=? AND state='pending'",
+                        (worker_1["subagent_id"],))[0] == 0
+
+    # Once owner resolves, retry succeeds and resolves worker_1's unique open child goal stage_a1.
+    owner_stub = SimpleNamespace(session_id=coordinator["session_id"], _session_db=db, _delegate_depth=1,
+                                 _project_mail_origin={"session_key": "agent:main:agentready:home",
+                                                       "project_mail_root": HOME_SESSION_ID})
+    monkeypatch.setattr("hermes_runtime.adapters.project_mail._project_owner", lambda *_a: owner_stub)
+    handled, resolved_parent, project_id = _prepare(runner, event, HOME_SESSION_ID)
+    assert handled is True and resolved_parent is owner_stub and project_id == worker_1["subagent_id"]
+    queued = db._read_one("SELECT origin_json FROM delegated_project_messages WHERE subagent_id=? AND state='pending'",
+                          (worker_1["subagent_id"],))
+    origin = json.loads(queued[0])
+    assert origin["goal_project_id"] == stage_a1
+    assert origin["project_mail_root"] == HOME_SESSION_ID
+
+    # If a worker has two open child goals under the same parent, child_scope_for_mail stays on parent_goal_id,
+    # and active worker_2 on stage_a2 does NOT receive the ambiguous parent_a message in MailStore.pending().
+    with ProjectStore(orch_a) as store:
+        other_stage = _open(orch_a, "Stage A3", slot=3)
+        store.enqueue(worker_2, "Also own A3", {"goal_project_id": other_stage})
+        assert store.settle(worker_2, store.claim(worker_2), {"status": "completed", "summary": "A3 init"})
+        orch_a._project_goal_segment.selected_id = None
+        ambiguous = mail_action(orch_a, "message", worker_2["subagent_id"], "Ambiguous", "ambig")["message_id"]
+        active_worker_2 = SimpleNamespace(session_id=worker_2["session_id"], _session_db=db, _project_input_goal_id=stage_a2)
+        with MailStore(active_worker_2) as inbox:
+            assert inbox.pending() == []
+        # Pausing one of the two stages must NOT make the other look uniquely owned.
+        store.pause(other_stage, True)
+        with MailStore(active_worker_2) as inbox:
+            assert inbox.pending() == []
+        store.pause(other_stage, False)
+        ensure_mail_input(orch_a, store, worker_2, mail_id=ambiguous)
+        claim = store.claim(worker_2)
+        assert json.loads(claim["origin_json"])["goal_project_id"] == parent_a
+
+    # Pausing worker_1's sole child stage blocks parent_a mail from waking worker_1 under parent_a.
+    with ProjectStore(orch_a) as store:
+        assert store.settle(worker_1, store.claim(worker_1), {"status": "completed", "summary": "Done A1"})
+        store.pause(stage_a1, True)
+        orch_a._project_goal_segment.selected_id = None
+        paused_mail = mail_action(orch_a, "message", worker_1["subagent_id"], "While paused", "paused-a1")["message_id"]
+        assert ensure_mail_input(orch_a, store, worker_1, mail_id=paused_mail) is None
+        paused_handled, paused_parent, _ = _prepare(
+            runner, {"delegation_id": paused_mail, "session_key": "agent:main:agentready:home"}, HOME_SESSION_ID,
+        )
+        assert paused_handled is False and paused_parent is None
+        store.pause(stage_a1, False)
+    # Also ensure stage_b1 stays untouched.
+    assert _snapshot(orch_b, stage_b1)["status"] == "ready"
+
+
+def _make_telegram_adapter():
+    from gateway.config import Platform, PlatformConfig
+    from gateway.platforms.base import BasePlatformAdapter, SendResult
+
+    class _Adapter(BasePlatformAdapter):
+        def __init__(self):
+            super().__init__(PlatformConfig(enabled=True, token="owned-fixture"), Platform.TELEGRAM)
+            self.deliveries = []
+
+        async def connect(self, *, is_reconnect=False):
+            return True
+
+        async def disconnect(self):
+            pass
+
+        async def send(self, chat_id, content, reply_to=None, metadata=None):
+            self.deliveries.append({"chat_id": chat_id, "content": content})
+            return SendResult(success=True, message_id=f"tg-{len(self.deliveries)}")
+
+        async def edit_message(self, chat_id, message_id, content, *, finalize=False):
+            return SendResult(success=True, message_id=message_id)
+
+        async def send_typing(self, chat_id, metadata=None):
+            pass
+
+        async def get_chat_info(self, chat_id):
+            return {"id": chat_id}
+
+    return _Adapter()
+
+
+async def _bind_telegram_bot_mode(home, db, monkeypatch, instance_id):
+    from datetime import datetime
+    from queue import Queue
+
+    from gateway.config import Platform
+    from gateway.session import SessionEntry
+    from hermes_runtime.sessions import HOME_SESSION_KEY
+    from tests.hermes_runtime.test_project_goal_mail import gateway_owner
+    from tools.process_registry import process_registry
+
+    _offline_delegation_config(home)
+    monkeypatch.setattr("agent.prompt_builder._probe_remote_backend", lambda *_: "Linux Docker fixture")
+    monkeypatch.setenv("HERMES_GATEWAY_SESSION", "1")
+    monkeypatch.setenv("TELEGRAM_ALLOWED_USERS", "tg-user-1")
+    monkeypatch.setattr(process_registry, "completion_queue", Queue())
+    runner, authority = await gateway_owner(home, db, monkeypatch, instance_id)
+    monkeypatch.setattr(authority, "_schedule", lambda ref: asyncio.create_task(authority._drain(ref)))
+    adapter = _make_telegram_adapter()
+    adapter.gateway_runner = runner
+    runner.adapters[Platform.TELEGRAM] = adapter
+    runner._wire_adapter_handlers(adapter)
+    source = adapter.build_source(chat_id="tg-chat-1", chat_type="dm", user_id="tg-user-1")
+    now = datetime.now()
+    entry = SessionEntry(HOME_SESSION_KEY, HOME_SESSION_ID, now, now, origin=source, platform=source.platform)
+    db._conn.execute(
+        "INSERT OR REPLACE INTO gateway_routing(scope,session_key,entry_json,updated_at) VALUES(?,?,?,?)",
+        (str(runner.config.sessions_dir.resolve()), HOME_SESSION_KEY, json.dumps(entry.to_dict()), now.timestamp()),
+    )
+    db._conn.commit()
+    return runner, authority, adapter, source
+
+
+@pytest.mark.asyncio
+async def test_telegram_bot_mode_receives_only_final_result_not_internal_subagent_mail(main_home, monkeypatch):
+    from gateway.platforms.event import MessageEvent
+    from tools.approval_context import reset_current_session_key, set_current_session_key
+    from gateway.session_contract import SessionRef
+    from hermes_runtime.adapters.goal_turn import _GoalJudgment
+    from hermes_runtime.adapters.state import main_gateway_origin
+    from hermes_state_runtime import list_session_admissions
+    from tests.waiting import async_wait_until
+
+    home, db = main_home
+    runner, authority, adapter, source = await _bind_telegram_bot_mode(home, db, monkeypatch, "tg-final-only")
+    assert main_gateway_origin()["platform"] == "telegram"
+    ids, main_calls, orch_turn = {}, [], [0]
+
+    def verify(goals):
+        verdicts = {}
+        for pid, data in goals.items():
+            target = "TELEGRAM_FINAL_VERIFIED" if pid == ids.get("main") else "INTERNAL_WORKER_DONE"
+            refs = tuple(ref for ref, text in _report_values(data["evidence"]).items() if target in text)
+            verdicts[pid] = _GoalJudgment(evidence=refs) if refs else _GoalJudgment(
+                missing_evidence="Await worker", next_step=None,
+            )
+        return verdicts
+
+    def model(agent, payload, *_args, **_kwargs):
+        messages = payload["messages"]
+        text = json.dumps(messages)
+        last_tool = next((json.loads(m["content"]) for m in reversed(messages) if m["role"] == "tool"), {})
+        if agent.session_id == HOME_SESSION_ID:
+            main_calls.append(len(main_calls) + 1)
+            if len(main_calls) == 1:
+                return _as_goal("open", goal="Deliver final report to Telegram", verification="Verified report")
+            if len(main_calls) == 2:
+                ids["main"] = last_tool["project_id"]
+                return _spawn("orchestrator", "Run stage and report back", background=True)
+            if len(main_calls) == 3:
+                return _response("Принято.")
+            assert "TELEGRAM_FINAL_VERIFIED" in text
+            return _response("TELEGRAM_FINAL_VERIFIED")
+        if agent._delegate_role == "orchestrator":
+            if "stage" not in ids:
+                if last_tool.get("project_id"):
+                    ids["stage"] = last_tool["project_id"]
+                    return _spawn("worker", "Start internal stage")
+                return _as_goal("open", goal="Internal stage", verification="Worker done", slot=1)
+            if "worker" not in ids:
+                ids["worker"] = last_tool["projects"][0]["subagent_id"]
+                return _response(args={"action": "message", "subagent_id": ids["worker"],
+                                      "message": "INTERNAL_SECRET_STEP", "event_id": "tg-step-2"})
+            if orch_turn[0] == 0:
+                orch_turn[0] = 1
+                return _response("INTERNAL_ORCH_INTERMEDIATE")
+            return _response("TELEGRAM_FINAL_VERIFIED")
+        return _response("INTERNAL_WORKER_DONE" if "INTERNAL_SECRET_STEP" in text else "INTERNAL_DRAFT")
+
+    async def execute(event, *_args):
+        token = set_current_session_key(main_gateway_origin()["session_key"])
+        agent = _agent(db)
+        try:
+            result = await asyncio.to_thread(agent.run_conversation, event.text)
+            return result["final_response"]
+        finally:
+            agent.close()
+            reset_current_session_key(token)
+
+    _models(monkeypatch, model, verify)
+    monkeypatch.setattr(runner, "_handle_message_with_agent", execute)
+    runner._running = True
+    watcher = asyncio.create_task(runner._async_delegation_watcher(interval=0.02))
+    try:
+        await adapter.handle_message(MessageEvent(text="Run delegated task", source=source, message_id="tg-in-1"))
+        await async_wait_until(lambda: len(adapter.deliveries) >= 2, timeout=25, what="Telegram final delivery")
+        await authority._drain(SessionRef(str(home), HOME_SESSION_ID))
+    finally:
+        runner._running = False
+        watcher.cancel()
+        await asyncio.gather(watcher, return_exceptions=True)
+        from tests.hermes_runtime.test_project_goal_mail import _await_runner_tasks
+
+        await _await_runner_tasks(runner, db)
+
+    delivered = [item["content"] for item in adapter.deliveries]
+    assert delivered == ["Принято.", "TELEGRAM_FINAL_VERIFIED"]
+    assert not any("INTERNAL_" in text or "Agent message" in text for text in delivered)
+    assert main_calls == [1, 2, 3, 4]
+    assert len(list_session_admissions(db, session_id=HOME_SESSION_ID, pending_only=False)) == 2
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_escalation_under_direct_routing_delivers_once(main_home, monkeypatch):
+    from gateway.platforms.event import MessageEvent
+    from tools.approval_context import reset_current_session_key, set_current_session_key
+    from gateway.session_contract import SessionRef
+    from hermes_runtime.adapters import goal_turn
+    from hermes_runtime.adapters.goal_turn import _GoalJudgment
+    from hermes_runtime.adapters.state import main_gateway_origin
+    from hermes_state_runtime import list_session_admissions
+    from tests.waiting import async_wait_until
+    from tools.delegate_mail import publish_pending_mail
+    from tools.delegate_project_recovery import publish_recovery_wakeups
+
+    home, db = main_home
+    runner, authority, adapter, source = await _bind_telegram_bot_mode(home, db, monkeypatch, "tg-escalation-once")
+    ids, main_calls, orch_turn = {}, [], [0]
+
+    def verify(goals):
+        return {pid: _GoalJudgment(missing_evidence="Needs user credentials", next_step=None) for pid in goals}
+
+    def model(agent, payload, *_args, **_kwargs):
+        messages = payload["messages"]
+        text = json.dumps(messages)
+        last_tool = next((json.loads(m["content"]) for m in reversed(messages) if m["role"] == "tool"), {})
+        if agent.session_id == HOME_SESSION_ID:
+            main_calls.append(len(main_calls) + 1)
+            if len(main_calls) == 1:
+                return _as_goal("open", goal="Deploy with credentials", verification="Deployed")
+            if len(main_calls) == 2:
+                ids["main"] = last_tool["project_id"]
+                return _spawn("orchestrator", "Coordinate deploy", background=True)
+            if len(main_calls) == 3:
+                return _response("Принято.")
+            assert "MISSING_API_TOKEN" in text
+            return _response("ESCALATION: MISSING_API_TOKEN")
+        if agent._delegate_role == "orchestrator":
+            if "stage" not in ids:
+                if last_tool.get("project_id"):
+                    ids["stage"] = last_tool["project_id"]
+                    return _spawn("worker", "Check deployment prerequisites")
+                return _as_goal("open", goal="Deploy stage", verification="Deployed", slot=1)
+            if "worker" not in ids:
+                ids["worker"] = last_tool["projects"][0]["subagent_id"]
+                return _response(args={"action": "message", "subagent_id": ids["worker"],
+                                      "message": "RUN_DEPLOY_CHECK", "event_id": "esc-check"})
+            if orch_turn[0] == 0:
+                orch_turn[0] = 1
+                return _response("Orchestrator waiting for deploy check.")
+            if "blocked_stage" not in ids:
+                ids["blocked_stage"] = True
+                return _as_goal("block", project_id=ids["stage"],
+                                blocker="MISSING_API_TOKEN", unblock="Provide API token")
+            return _response("Blocked on MISSING_API_TOKEN; user action needed.")
+        return _response("BLOCKER: MISSING_API_TOKEN" if "RUN_DEPLOY_CHECK" in text else "PREREQ_INITIAL")
+
+    async def execute(event, *_args):
+        token = set_current_session_key(main_gateway_origin()["session_key"])
+        agent = _agent(db)
+        try:
+            result = await asyncio.to_thread(agent.run_conversation, event.text)
+            return result["final_response"]
+        finally:
+            agent.close()
+            reset_current_session_key(token)
+
+    _models(monkeypatch, model, verify)
+    monkeypatch.setattr(runner, "_handle_message_with_agent", execute)
+    runner._running = True
+    watcher = asyncio.create_task(runner._async_delegation_watcher(interval=0.02))
+    try:
+        await adapter.handle_message(MessageEvent(text="Deploy service", source=source, message_id="tg-esc-1"))
+        await async_wait_until(lambda: len(adapter.deliveries) >= 2, timeout=25, what="escalation reaches Telegram")
+        await authority._drain(SessionRef(str(home), HOME_SESSION_ID))
+    finally:
+        runner._running = False
+        watcher.cancel()
+        await asyncio.gather(watcher, return_exceptions=True)
+        from tests.hermes_runtime.test_project_goal_mail import _await_runner_tasks
+
+        await _await_runner_tasks(runner, db)
+
+    assert [item["content"] for item in adapter.deliveries] == ["Принято.", "ESCALATION: MISSING_API_TOKEN"]
+    assert main_calls == [1, 2, 3, 4]
+    assert len(list_session_admissions(db, session_id=HOME_SESSION_ID, pending_only=False)) == 2
+    # Subsequent recovery sweeps MUST NOT duplicate the escalation.
+    goal_turn.recover()
+    assert publish_pending_mail() == 0
+    assert publish_recovery_wakeups() == 0
+    assert len(list_session_admissions(db, session_id=HOME_SESSION_ID, pending_only=False)) == 2

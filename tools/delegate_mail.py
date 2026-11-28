@@ -33,11 +33,36 @@ def mail_action(actor, action, recipient=None, message=None, event_id=None, time
             stopped.wait(min(remaining, 0.1))
 
 
+def _republish_subagent_mail(conn, row):
+    from hermes_runtime.adapters.hermes import enabled
+    from tools.delegate_child_goals import _same_session
+
+    if not enabled():
+        return False
+    target = row["target_session_id"]
+    if _same_session(conn, target, row["root_session_id"]):
+        return False
+    projects = conn.execute(
+        "SELECT subagent_id, session_id, paused, archived FROM delegated_projects",
+    ).fetchall()
+    recipient = next((p for p in projects if _same_session(conn, p[1], target)), None)
+    if recipient is None or recipient[2] or recipient[3]:
+        return False
+    return conn.execute(
+        """SELECT 1 FROM delegated_project_messages
+           WHERE subagent_id=? AND state IN ('pending', 'running')
+             AND json_extract(options_json, '$.agent_mail_id')=? LIMIT 1""",
+        (recipient[0], row["message_id"]),
+    ).fetchone() is None
+
+
 def publish_pending_mail():
+    from tools.async_delegation import return_completion_offer
     from tools.delegate_project_store import _transaction
     from tools.delegate_project_recovery import publish_wakeup
     with _transaction() as conn:
         rows = pending_mail_rows(conn)
+        republish_ids = {row["message_id"] for row in rows if _republish_subagent_mail(conn, row)}
     count = 0
     for row in rows:
         origin = json.loads(row['origin_json'])
@@ -45,11 +70,14 @@ def publish_pending_mail():
             identity = row['message_id']
             created = publish_wakeup(identity, row['root_session_id'], origin,
                 f"Coordination mail is waiting for agent {row['target_session_id']}. Resume existing project work and handle the saved "
-                "mailbox. This is an intermediate message, not a subagent finishing its task.", agent_message=True)
+                "mailbox. This is an intermediate message, not a subagent finishing its task.",
+                agent_message=True, republish=identity in republish_ids)
             count += bool(created)
             if created:
                 from tools.process_registry import process_registry
                 with _transaction() as conn:
                     raw_event = conn.execute("SELECT event_json FROM async_delegations WHERE delegation_id=?", (identity,)).fetchone()[0]
-                process_registry.completion_queue.put(json.loads(raw_event))
+                event = json.loads(raw_event)
+                return_completion_offer(event)
+                process_registry.completion_queue.put(event)
     return count

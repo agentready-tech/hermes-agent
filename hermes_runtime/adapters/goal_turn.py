@@ -673,9 +673,12 @@ def _consumed_wake(store, wake_id):
 def _recover_ready(store, project_id, goal):
     wake_id = goal.get("wake_id") if goal.get("wake_step") else None
     if goal.get("parent_goal_id"):
-        from tools.delegate_child_goals import consumed_child_wake
+        from tools.delegate_child_goals import consumed_child_wake, publish_child_reconcile
 
         consumed = wake_id and consumed_child_wake(store, wake_id)
+        if consumed and goal["revision"] > max(goal["checked_revision"], goal.get("wake_revision", 0)):
+            publish_child_reconcile(project_id, goal)
+            return
     else:
         consumed = wake_id and _consumed_wake(store, wake_id)
     if not wake_id or consumed:
@@ -738,8 +741,14 @@ def finish_segment(agent, response, *, verify=True):
                 except (ValueError, OSError, RuntimeError, sqlite3.Error):
                     logger.warning("Project Goal completion reconciliation deferred", exc_info=True)
                 verdict = None
+            consumed = segment.wake_ids.get(project_id)
+            if consumed is None and verdict is not None and goal.get("parent_goal_id") and goal.get("wake_id"):
+                from tools.delegate_child_goals import consumed_child_wake
+
+                if consumed_child_wake(store, goal["wake_id"]):
+                    consumed = goal["wake_id"]
             current = _write_transition(store, project_id, goal, reviewed=project_id in candidates, verdict=verdict,
-                                        consumed=segment.wake_ids.get(project_id))
+                                        consumed=consumed)
             try:
                 _publish(project_id, current)
             except (ValueError, OSError, RuntimeError, sqlite3.Error):
