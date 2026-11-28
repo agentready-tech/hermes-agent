@@ -278,15 +278,34 @@ async def _open_rfb(profile_home: Path, *, expected_generation: str | None = Non
     return reader, writer, None
 
 
-def _discard_relay(relay) -> None:
+def _kill_relay(relay) -> None:
+    if relay is not None:
+        with suppress(OSError):
+            relay.kill()
+
+
+def _discard_relay(relay, *, read_transport=None, write_transport=None) -> None:
     if relay is None:
         return
-    with suppress(OSError):
-        relay.kill()
-    for pipe in (relay.stdin, relay.stdout, relay.stderr):
-        if pipe is not None:
-            with suppress(OSError):
-                pipe.close()
+    try:
+        for pipe, transport in ((relay.stdout, read_transport), (relay.stdin, write_transport), (relay.stderr, None)):
+            # Only the transport may close a pipe once asyncio owns its descriptor.
+            with suppress(OSError, RuntimeError):
+                if transport is not None:
+                    transport.close()
+                elif pipe is not None:
+                    pipe.close()
+    finally:
+        _kill_relay(relay)
+
+
+async def _close_rfb(writer, relay) -> None:
+    try:
+        writer.close()
+    finally:
+        _kill_relay(relay)
+    with suppress(OSError):  # Xvnc may have closed the pipe before we did.
+        await writer.wait_closed()
 
 
 async def _open_owned_relay(owned_open):
@@ -322,6 +341,20 @@ class _RelayPipeProtocol(asyncio.StreamReaderProtocol):
         super().connection_made(transport)
 
 
+class _RelayWriter(asyncio.StreamWriter):
+    """A relay has distinct read and write transports. Close both as one RFB stream."""
+
+    def __init__(self, transport, protocol, loop, read_transport):
+        super().__init__(transport, protocol, None, loop)
+        self._read_transport = read_transport
+
+    def close(self):
+        try:
+            self._read_transport.close()
+        finally:
+            super().close()
+
+
 async def _relay_io(relay):
     loop = asyncio.get_running_loop()
     reader = asyncio.StreamReader()
@@ -331,14 +364,11 @@ async def _relay_io(relay):
     write_reader = asyncio.StreamReader()
     write_protocol = _RelayPipeProtocol(write_reader)
     try:
-        await loop.connect_read_pipe(lambda: read_protocol, relay.stdout)
-        transport, _ = await loop.connect_write_pipe(lambda: write_protocol, relay.stdin)
-        return reader, asyncio.StreamWriter(transport, write_protocol, None, loop), relay
+        read_transport, _ = await loop.connect_read_pipe(lambda: read_protocol, relay.stdout)
+        write_transport, _ = await loop.connect_write_pipe(lambda: write_protocol, relay.stdin)
+        return reader, _RelayWriter(write_transport, write_protocol, loop, read_transport), relay
     except BaseException:
-        for protocol in (read_protocol, write_protocol):
-            if protocol.transport is not None:
-                protocol.transport.close()
-        _discard_relay(relay)
+        _discard_relay(relay, read_transport=read_protocol.transport, write_transport=write_protocol.transport)
         raise
 
 
@@ -375,8 +405,7 @@ async def _open_browser_rfb(info):
         return reader,writer,relay
     except BaseException as error:
         if writer is not None:
-            writer.close()
-            _discard_relay(relay)
+            await _close_rfb(writer, relay)
         if isinstance(error,(ValueError,RuntimeError,TimeoutError)):
             raise OSError("browser_window_unavailable") from None
         raise
@@ -437,8 +466,11 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
                                      {"expected_generation": generation} if generation else {})))
     except OSError as exc:
         with streams.lock:streams.opening -= 1
-        if info.get("surface")=="browser-window":await _finish_browser_view(info,lambda action:_commit_finish(action,failed=True))
-        _forget_stream()
+        try:
+            if not is_desktop:
+                await _finish_browser_view(info, lambda action: _commit_finish(action, failed=True))
+        finally:
+            _forget_stream()
         _log.warning("display ws: cannot reach RFB endpoint for %s: %s", profile_home, exc)
         await ws.close(code=_CLOSE_DESKTOP_GONE, reason=("browser-window-unavailable"
                        if info.get("surface")=="browser-window" else "Bot Desktop is not running"))
@@ -518,6 +550,7 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
                 if not chunk:
                     if info.get("surface")=="browser-window" and relay is not None:
                         import subprocess
+                        writer.close()
                         try:code=await asyncio.to_thread(relay.wait,timeout=2)
                         except subprocess.TimeoutExpired:code=None
                         reason=_WINDOW_CHANGE_REASONS.get(code,"browser-window-unavailable")
@@ -621,13 +654,7 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
             if unsubscribe is not None:
                 unsubscribe()
             try:
-                writer.close()
-                if relay is not None:
-                    relay.kill()
-                try:
-                    await writer.wait_closed()
-                except OSError:  # Xvnc already gone (ECONNRESET / EPIPE on the FIN)
-                    pass
+                await _close_rfb(writer, relay)
                 epoch = disconnect_epoch["value"]
                 if epoch is None:
                     epoch = last_held_epoch["value"]

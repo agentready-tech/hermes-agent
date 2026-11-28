@@ -467,3 +467,71 @@ async def test_cancel_during_relay_io_closes_partially_connected_pipes(spawn_rfb
     finally:
         for transport in transports:
             transport.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.platforms("posix")
+async def test_rejected_browser_handshake_releases_selector_fd_for_next_pipe(tmp_path, monkeypatch):
+    import selectors
+    import subprocess
+    import sys
+
+    from tools.bot_desktop import browser_window
+
+    loop = asyncio.get_running_loop()
+    selector = loop._selector
+    assert isinstance(selector, selectors.BaseSelector)
+
+    relay = await asyncio.to_thread(
+        subprocess.Popen,
+        [sys.executable, "-u", "-c", "import sys; print('invalid JSON'); sys.stdin.buffer.read()"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    )
+    previous_fd = relay.stdout.fileno()
+    monkeypatch.setattr(browser_window, "open_stream", lambda *_: (relay, {}))
+
+    async def finish_view(*_args, **_kwargs):
+        pass
+
+    monkeypatch.setattr(display, "_finish_browser_view", finish_view)
+    closes = []
+
+    class RejectedViewer(_Ws):
+        async def close(self, code=1000, reason=""):
+            closes.append((code, reason))
+
+    replacement_transport = None
+    try:
+        await asyncio.wait_for(display._bridge(RejectedViewer(1006), {
+            "hermes_home": str(tmp_path), "viewer_id": "bad-handshake",
+            "surface": "browser-window", "lease_epoch": 1, "window_nonce": "fixture",
+        }), 10)
+        assert closes == [(display._CLOSE_DESKTOP_GONE, "browser-window-unavailable")]
+        assert previous_fd not in selector.get_map()
+        assert relay.stdin.closed and relay.stdout.closed
+        read_fd, write_fd = os.pipe()
+        if write_fd == previous_fd:
+            new_write = os.dup(write_fd)
+            os.close(write_fd)
+            write_fd = new_write
+        if read_fd != previous_fd:
+            os.dup2(read_fd, previous_fd)
+            os.close(read_fd)
+        with os.fdopen(previous_fd, "rb", buffering=0) as fresh_read, os.fdopen(write_fd, "wb", buffering=0) as fresh_write:
+            reader = asyncio.StreamReader()
+            replacement_transport, _ = await loop.connect_read_pipe(
+                lambda: asyncio.StreamReaderProtocol(reader), fresh_read)
+            try:
+                fresh_write.write(b"next pipe\n")
+                assert await asyncio.wait_for(reader.readline(), 2) == b"next pipe\n"
+            finally:
+                replacement_transport.close()
+            assert await asyncio.wait_for(reader.read(), 2) == b""
+    finally:
+        if replacement_transport is not None:
+            replacement_transport.close()
+        if relay.poll() is None:
+            relay.kill()
+        await asyncio.to_thread(relay.wait, timeout=5)
+        relay.stdin.close()
+        relay.stdout.close()

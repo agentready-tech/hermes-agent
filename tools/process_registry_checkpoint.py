@@ -13,6 +13,17 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("tools.process_registry")
 
+_OWNERSHIP_FIELDS = ("owner_task_id", "task_id", "session_key", "parent_session_id", "handoff_note", "owner_version")
+
+
+def _checkpoint_owner(record):
+    return record.get("owner_task_id") or record.get("task_id")
+
+
+def _checkpoint_owner_version(record):
+    version = record.get("owner_version", 0)
+    return version if type(version) is int and version >= 0 else 0
+
 
 def _read_checkpoint(path):
     for _ in range(2):
@@ -64,13 +75,16 @@ class ProcessCheckpointMixin:
         committed = None
         try:
             with self._checkpoint_transaction() as path:
-                if self._running.get(session.id) is not session or session.exited or session.owner_task_id != from_owner:
+                if self._running.get(session.id) is not session or session.exited:
                     return None
                 on_disk, recovered, unresolved = self._checkpoint_state_locked(path)
-                ownership = dict(owner_task_id=to_owner, task_id=to_task_id, session_key=to_session_key, handoff_note=note)
+                stored = on_disk.get(session.id)
+                if session.owner_task_id != from_owner or (stored is not None and _checkpoint_owner(stored) != from_owner):
+                    return None
+                ownership = dict(owner_task_id=to_owner, task_id=to_task_id, session_key=to_session_key,
+                                 handoff_note=note, owner_version=session.owner_version + 1)
                 self._store_checkpoint_locked(path, on_disk, unresolved, handoff=(session.id, ownership))
-                for field, value in ownership.items():
-                    setattr(session, field, value)
+                self._apply_ownership_locked(session, ownership)
                 committed = session
         except (OSError, RuntimeError, ValueError) as e:
             logger.debug("Failed to checkpoint process handoff: %s", e, exc_info=True)
@@ -99,18 +113,28 @@ class ProcessCheckpointMixin:
             entries.append(entry)
         known = {*self._running, *self._finished}
         entries.extend(entry for entry in unresolved if entry["session_id"] not in known)
-        entries.extend(self._foreign_handoffs(on_disk, known))
+        entries.extend(self._foreign_handoffs(path.parent, on_disk, known))
         atomic_json_write(path, entries)
 
-    def _foreign_handoffs(self, on_disk, known) -> list[dict[str, Any]]:
-        """Preserve other workers' output-log handoffs until their exit is collected."""
+    def _foreign_handoffs(self, home, on_disk, known) -> list[dict[str, Any]]:
+        """Keep the receipts for other workers' recoverable jobs."""
         from pathlib import Path
         from tools.process_registry_output_log import _exit_path, adoptable_log
 
-        return [entry for entry in on_disk if entry["session_id"] not in known
-                and (log := adoptable_log(entry.get("output_log"))) and Path(log).exists()
-                and (_exit_path(log).exists() or self._detached_host_fate(
-                    entry.get("pid"), entry.get("host_start_time")) == "running")]
+        retained = []
+        for session_id, entry in on_disk.items():
+            if session_id in known:
+                continue
+            if (entry.get("pid_scope") == "sandbox" and Path(session_id).name == session_id
+                    and (home / "kubernetes-sandbox" / f"job-{session_id}.json").is_file()):
+                # A worker can checkpoint before it has adopted this job.
+                retained.append(entry)
+                continue
+            log = adoptable_log(entry.get("output_log"))
+            if log and Path(log).exists() and (_exit_path(log).exists() or self._detached_host_fate(
+                    entry.get("pid"), entry.get("host_start_time")) == "running"):
+                retained.append(entry)
+        return retained
 
     def recover_from_checkpoint(self) -> int:
         """Adopt live processes from the owning profile's checkpoint."""
@@ -126,8 +150,9 @@ class ProcessCheckpointMixin:
             raise OSError("Process checkpoint is unreadable")
         if not isinstance(entries, list):
             entries = []
-        on_disk = [entry for entry in entries
-                   if isinstance(entry, dict) and isinstance(entry.get("session_id"), str)]
+        on_disk = {entry["session_id"]: entry for entry in entries
+                   if isinstance(entry, dict) and isinstance(entry.get("session_id"), str)}
+        self._sync_checkpoint_owners_locked(on_disk)
         if path not in self._recovery_pending:
             return on_disk, [], []
         sessions, unresolved = self._load_recovered_sessions(on_disk)
@@ -135,13 +160,34 @@ class ProcessCheckpointMixin:
         self._recovery_pending.discard(path)
         return on_disk, recovered, unresolved
 
+    def _apply_ownership_locked(self, session, ownership):
+        for field, value in ownership.items():
+            setattr(session, field, value)
+        for watcher in self.pending_watchers:
+            if watcher.get("session_id") == session.id:
+                watcher.update(session_key=session.session_key, parent_session_id=session.parent_session_id)
+
+    def _sync_checkpoint_owners_locked(self, on_disk):
+        for session_id, record in on_disk.items():
+            session = self._running.get(session_id)
+            owner = _checkpoint_owner(record)
+            if session is None or not owner:
+                continue
+            version = _checkpoint_owner_version(record)
+            if version > session.owner_version or (
+                version == session.owner_version == 0 and owner != session.owner_task_id
+            ):
+                ownership = {field: record[field] for field in _OWNERSHIP_FIELDS if field in record}
+                ownership.update(owner_task_id=owner, owner_version=version)
+                self._apply_ownership_locked(session, ownership)
+
     def _load_recovered_sessions(self, on_disk):
         from tools.process_registry import (
             ProcessSession, _CHECKPOINT_FIELDS, _CHECKPOINT_DEFAULTS, _stop_systemd_unit,
         )
         from tools.process_registry_output_log import adoptable_log
 
-        entries = {entry["session_id"]: entry for entry in on_disk}
+        entries = dict(on_disk)
         sessions = list(self._recover_kubernetes_jobs(entries))
         unresolved_scope_entries: list[dict[str, Any]] = []
         for entry in entries.values():
@@ -187,6 +233,7 @@ class ProcessCheckpointMixin:
             fields.update(
                 command=entry.get("command", "unknown"),
                 owner_task_id=entry.get("owner_task_id", "") or entry.get("task_id", ""),
+                owner_version=_checkpoint_owner_version(entry),
                 started_at=entry.get("started_at", time.time()))
             # detached: no Popen handle, but can report status + kill; a worker spawn's output log
             # (and recorded exit) outlives its spawner, so tail it from the start.
@@ -238,11 +285,11 @@ class ProcessCheckpointMixin:
             old = entries.pop(job.id, {})
             metadata = dict(job.session)
             if old.get("pid_scope") == "sandbox":
-                for field in ("task_id", "owner_task_id", "session_key", "handoff_note", "persist_on_release",
-                              "watcher_interval", "notify_on_complete", "parent_session_id",
+                for field in (*_OWNERSHIP_FIELDS, "persist_on_release", "watcher_interval", "notify_on_complete",
                               "watch_patterns", "heartbeat_seconds", "completion_output_chars",
                               *(f"watcher_{key}" for key in _WATCHER_ROUTE_KEYS)):
                     if field in old:
                         metadata[field] = old[field]
+                metadata["owner_version"] = _checkpoint_owner_version(old)
             yield ProcessSession(id=job.id, detached=True, pid_scope="sandbox",
                                  sandbox_job=job, sandbox_lifecycle=lifecycle, **metadata)
