@@ -59,6 +59,12 @@ def retain_for_turn(lifecycle, identity, fd):
         scope.retain(lifecycle, identity, fd)
 
 
+async def run_pin_cleanup(fn, *args):
+    """Complete pin bookkeeping independently of workers blocked on admission."""
+    context = copy_context()
+    return await asyncio.get_running_loop().run_in_executor(_pin_releases, context.run, fn, *args)
+
+
 @asynccontextmanager
 async def async_pin(manager, *, release_inline=False):
     """Run admission off-loop. Inline exit is for managers that only unlock or close."""
@@ -76,8 +82,6 @@ async def async_pin(manager, *, release_inline=False):
                 if release_inline:
                     context.run(manager.__exit__, None, None, None)
                 else:
-                    # Acquirers can occupy every worker in the default executor.
-                    await asyncio.get_running_loop().run_in_executor(
-                        _pin_releases, context.run, manager.__exit__, None, None, None)
+                    await run_pin_cleanup(context.run, manager.__exit__, None, None, None)
 
         await asyncio.shield(asyncio.create_task(release()))

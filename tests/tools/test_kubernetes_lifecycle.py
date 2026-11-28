@@ -1072,7 +1072,8 @@ def test_spawn_without_supervisor_settles_while_turn_pin_is_held(
 
 
 @pytest.mark.asyncio
-async def test_rfb_activity_survives_temporary_pod_get_failure(managed_sandbox, monkeypatch):
+@pytest.mark.parametrize("cancel_after_write", [False, True], ids=["api-failure", "cancel-after-write"])
+async def test_rfb_activity_survives_temporary_pod_get_failure(managed_sandbox, monkeypatch, cancel_after_write):
     import asyncio
 
     from hermes_cli.web_routers import display
@@ -1083,7 +1084,6 @@ async def test_rfb_activity_survives_temporary_pod_get_failure(managed_sandbox, 
     with lifecycle.active() as (identity, _):
         pass
     get_pod = lifecycle._pod
-    sent = []
     now[0] += 301
     lease.acquire("viewer", profile_key=home)
     marked_input = b"\x04\x01\0\0\0\0\0A"
@@ -1103,9 +1103,14 @@ async def test_rfb_activity_survives_temporary_pod_get_failure(managed_sandbox, 
 
         close = nothing
 
+    def write(frame):
+        os.write(pipe_in, frame)
+        if cancel_after_write and frame == marked_input:
+            bridge.cancel()
+
     async def open_rfb(*_a, **_kw):
         return asyncio.StreamReader(), SimpleNamespace(
-            write=sent.append, drain=nothing, close=lambda: None, wait_closed=nothing,
+            write=write, drain=nothing, close=lambda: None, wait_closed=nothing,
         ), None
 
     def unavailable():
@@ -1114,15 +1119,26 @@ async def test_rfb_activity_survives_temporary_pod_get_failure(managed_sandbox, 
     monkeypatch.setattr(display, "_open_rfb", open_rfb)
     monkeypatch.setattr(runtime, "managed_sandbox_lifecycle", lambda: lifecycle)
     monkeypatch.setattr(lifecycle, "_pod", unavailable)
-    await asyncio.wait_for(display._bridge(Viewer(), {
+    pipe_out, pipe_in = os.pipe()
+    bridge = asyncio.create_task(display._bridge(Viewer(), {
         "hermes_home": home, "viewer_id": "viewer",
         "sandbox_generation": f'{identity["uid"]}|{identity["container_id"]}',
-    }), 10)
+    }))
+    try:
+        if cancel_after_write:
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(bridge, 10)
+        else:
+            await asyncio.wait_for(bridge, 10)
+        os.set_blocking(pipe_out, False)
+        assert os.read(pipe_out, 4096) == handshake + marked_input
+    finally:
+        os.close(pipe_in)
+        os.close(pipe_out)
     monkeypatch.setattr(lifecycle, "_pod", get_pod)
     deleted = []
     monkeypatch.setattr("tools.environments.kubernetes_lifecycle.subprocess.run", lambda *_a, **_kw:
                         deleted.append(True) or SimpleNamespace(returncode=0, stderr=""))
-    assert b"".join(sent) == handshake + marked_input
     assert not lifecycle.stop_if_idle()
     assert not deleted
     assert lifecycle._read_idle().last_used_at == now[0]

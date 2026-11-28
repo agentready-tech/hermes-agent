@@ -359,3 +359,111 @@ async def test_cancel_during_initial_lease_read_closes_rfb_and_forgets_stream(tm
     finally:
         unblock.set()
         display._viewer_streams.pop(key, None)
+
+
+@pytest.fixture
+def spawn_rfb_relay():
+    import subprocess
+    import sys
+
+    relays = []
+
+    def spawn():
+        relay = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        relays.append(relay)
+        return relay
+
+    try:
+        yield spawn
+    finally:
+        for relay in relays:
+            relay.kill()
+            relay.wait(timeout=5)
+            relay.stdin.close()
+            relay.stdout.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("browser_window", [False, True], ids=["desktop", "browser-window"])
+async def test_cancel_while_rfb_open_worker_owns_a_relay(spawn_rfb_relay, tmp_path, monkeypatch, browser_window):
+    from threading import Event
+
+    from hermes_constants import hermes_home_key
+    from tests.waiting import async_wait_until
+    from tools.bot_desktop import browser_window as browser_runtime, runtime
+
+    loop = asyncio.get_running_loop()
+    opened, unblock = asyncio.Event(), Event()
+    stream_key = (hermes_home_key(str(tmp_path)), "opening-worker")
+    relays = []
+
+    def open_stream(**kwargs):
+        relay = spawn_rfb_relay()
+        relays.append(relay)
+        loop.call_soon_threadsafe(opened.set)
+        assert unblock.wait(5)
+        return relay
+
+    info = {
+        "hermes_home": str(tmp_path), "viewer_id": stream_key[1], "sandbox_generation": "uid|container",
+    }
+    if browser_window:
+        info.update(surface="browser-window", lease_epoch=1, window_nonce="fixture")
+        monkeypatch.setattr(runtime, "screen_generation", lambda: info["sandbox_generation"])
+        monkeypatch.setattr(browser_runtime, "open_stream", lambda *_: (open_stream(), {}))
+    else:
+        monkeypatch.setattr(runtime, "open_rfb_stream", open_stream)
+    bridge = asyncio.create_task(display._bridge(_Ws(1006), info))
+    try:
+        await asyncio.wait_for(opened.wait(), 10)
+        bridge.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await bridge
+        assert stream_key not in display._viewer_streams
+    finally:
+        unblock.set()
+    relay, = relays
+    await async_wait_until(
+        lambda: relay.poll() is not None and relay.stdin.closed and relay.stdout.closed,
+        timeout=3, what="cancelled relay exited and closed its pipes",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.platforms("posix")
+async def test_cancel_during_relay_io_closes_partially_connected_pipes(spawn_rfb_relay, monkeypatch):
+    from tests.waiting import async_wait_until
+
+    loop = asyncio.get_running_loop()
+    live_rfb_relay = spawn_rfb_relay()
+    connecting = asyncio.Event()
+    read_pipe, write_pipe = loop.connect_read_pipe, loop.connect_write_pipe
+    transports = []
+
+    async def collect_read(*args):
+        result = await read_pipe(*args)
+        transports.append(result[0])
+        return result
+
+    async def pause_write(*args):
+        result = await write_pipe(*args)
+        transports.append(result[0])
+        connecting.set()
+        await asyncio.Future()
+
+    monkeypatch.setattr(loop, "connect_read_pipe", collect_read)
+    monkeypatch.setattr(loop, "connect_write_pipe", pause_write)
+    opening = asyncio.create_task(display._relay_io(live_rfb_relay))
+    try:
+        await asyncio.wait_for(connecting.wait(), 5)
+        opening.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await opening
+        assert len(transports) == 2 and all(transport.is_closing() for transport in transports)
+        await async_wait_until(lambda: live_rfb_relay.poll() is not None, timeout=2, what="partial relay exited")
+        assert live_rfb_relay.stdin.closed and live_rfb_relay.stdout.closed
+    finally:
+        for transport in transports:
+            transport.close()

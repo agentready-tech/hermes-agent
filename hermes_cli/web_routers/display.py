@@ -19,6 +19,7 @@ client frame, including expiry, so a stale holder cannot keep typing after contr
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 from dataclasses import dataclass, field
 import logging
 import threading
@@ -30,7 +31,7 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from hermes_cli.web_server_chat import _ws_request_is_allowed
 from tools.bot_desktop.rfb_filter import RfbClientFilter, _CLIENT_CUT_TEXT
-from tools.environments.kubernetes_pins import async_pin
+from tools.environments.kubernetes_pins import async_pin, run_pin_cleanup
 
 _log = logging.getLogger(__name__)
 router = APIRouter()
@@ -107,13 +108,15 @@ class _DesktopInputFilter(RfbClientFilter):
             yield output[cursor:], None
 
 
-async def _write_authorized_input(writer, data, path, allowed):
+async def _write_authorized_input(writer, data, path, allowed, *, on_written=None):
     from tools.bot_desktop import lease
 
     async with async_pin(lease._locked(path), release_inline=True):
         if not allowed(lease._read(path)):
             return False
         writer.write(data)
+        if on_written is not None:
+            on_written()
         return True
 
 
@@ -133,6 +136,41 @@ def _pin_screen_input(profile_home, generation):
                 yield lifecycle, admission
 
     return pin()
+
+
+async def _deliver_pinned_input(profile_home, generation, writer, data, path, allowed, on_input):
+    sent = abandoned = False
+
+    def mark_sent():
+        nonlocal sent
+        sent = True
+        on_input()
+
+    async def send():
+        async with async_pin(_pin_screen_input(profile_home, generation), release_inline=True) as (lifecycle, admission):
+            if not await _write_authorized_input(writer, data, path,
+                                                 lambda grant: not abandoned and allowed(grant), on_written=mark_sent):
+                return
+            recorded = await run_pin_cleanup(lifecycle.record_activity, *admission)
+            try:
+                if not abandoned:
+                    await asyncio.wait_for(writer.drain(), timeout=5)
+            finally:
+                if recorded:
+                    await run_pin_cleanup(lifecycle._finish, admission[0])
+
+    delivery = asyncio.create_task(send())
+    try:
+        await asyncio.shield(delivery)
+    except asyncio.CancelledError:
+        abandoned = True
+        if not sent:
+            delivery.cancel()
+        completion = asyncio.gather(delivery, return_exceptions=True)
+        if sent:
+            # The task owns the generation pin until the delivered input is recorded.
+            await asyncio.shield(completion)
+        raise
 
 
 def connected_viewer_generation(viewer_id: str) -> Optional[int]:
@@ -223,14 +261,14 @@ async def _open_rfb(profile_home: Path, *, expected_generation: str | None = Non
         with _session_profile_runtime_scope({"profile_home": str(profile_home)}, hydrate_secrets=False):
             if expected_generation is not None:
                 try:
-                    return _bd_runtime.open_rfb_stream(expected_generation=expected_generation)
+                    return _bd_runtime.open_rfb_stream(expected_generation=expected_generation), None
                 except RuntimeError:
                     raise OSError("sandbox screen generation changed") from None
             if _bd_runtime.sandbox_screen_running():
-                return _bd_runtime.open_rfb_stream()
-        return None
+                return _bd_runtime.open_rfb_stream(), None
+        return None, None
 
-    relay = await asyncio.to_thread(owned_open)
+    relay, _ = await _open_owned_relay(owned_open)
     if relay is not None:
         return await _relay_io(relay)
     sock = profile_home / "bot-desktop" / "rfb.sock"
@@ -240,15 +278,68 @@ async def _open_rfb(profile_home: Path, *, expected_generation: str | None = Non
     return reader, writer, None
 
 
+def _discard_relay(relay) -> None:
+    if relay is None:
+        return
+    with suppress(OSError):
+        relay.kill()
+    for pipe in (relay.stdin, relay.stdout, relay.stderr):
+        if pipe is not None:
+            with suppress(OSError):
+                pipe.close()
+
+
+async def _open_owned_relay(owned_open):
+    """If cancellation wins the handover, the worker or the awaiter disposes of the relay."""
+    guard = threading.Lock()
+    relay = None
+    abandoned = False
+
+    def open_and_register():
+        nonlocal relay
+        opened, geometry = owned_open()
+        with guard:
+            if not abandoned:
+                relay = opened
+                return opened, geometry
+        _discard_relay(opened)
+        return None, None
+
+    try:
+        return await asyncio.to_thread(open_and_register)
+    except asyncio.CancelledError:
+        with guard:
+            abandoned = True
+        _discard_relay(relay)
+        raise
+
+
+class _RelayPipeProtocol(asyncio.StreamReaderProtocol):
+    transport: asyncio.BaseTransport | None = None
+
+    def connection_made(self, transport):
+        self.transport = transport
+        super().connection_made(transport)
+
+
 async def _relay_io(relay):
     loop = asyncio.get_running_loop()
     reader = asyncio.StreamReader()
-    await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), relay.stdout)
     # StreamReaderProtocol (not the bare FlowControlMixin) so ``writer.wait_closed()`` in the bridge's teardown has
     # a close waiter to await; on the bare mixin it raises NotImplementedError.
-    w_transport, w_protocol = await loop.connect_write_pipe(lambda: asyncio.StreamReaderProtocol(asyncio.StreamReader()), relay.stdin)
-    writer = asyncio.StreamWriter(w_transport, w_protocol, None, loop)
-    return reader, writer, relay
+    read_protocol = _RelayPipeProtocol(reader)
+    write_reader = asyncio.StreamReader()
+    write_protocol = _RelayPipeProtocol(write_reader)
+    try:
+        await loop.connect_read_pipe(lambda: read_protocol, relay.stdout)
+        transport, _ = await loop.connect_write_pipe(lambda: write_protocol, relay.stdin)
+        return reader, asyncio.StreamWriter(transport, write_protocol, None, loop), relay
+    except BaseException:
+        for protocol in (read_protocol, write_protocol):
+            if protocol.transport is not None:
+                protocol.transport.close()
+        _discard_relay(relay)
+        raise
 
 
 async def _finish_browser_view(info, commit):
@@ -272,7 +363,7 @@ async def _open_browser_rfb(info):
             return browser_window.open_stream(info["viewer_id"],info["lease_epoch"],info["window_nonce"])
     relay=None;writer=None
     try:
-        relay,geometry=await asyncio.to_thread(owned_open)
+        relay,geometry=await _open_owned_relay(owned_open)
         reader,writer,_=await _relay_io(relay)
         raw=await asyncio.wait_for(reader.readline(),timeout=15)
         import json
@@ -283,8 +374,9 @@ async def _open_browser_rfb(info):
             raise OSError("browser_window_unavailable")
         return reader,writer,relay
     except BaseException as error:
-        if writer is not None:writer.close()
-        if relay is not None:relay.kill()
+        if writer is not None:
+            writer.close()
+            _discard_relay(relay)
         if isinstance(error,(ValueError,RuntimeError,TimeoutError)):
             raise OSError("browser_window_unavailable") from None
         raise
@@ -449,16 +541,11 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
                     await writer.drain()
                 return
             try:
-                async with async_pin(_pin_screen_input(profile_home, generation), release_inline=True) as (lifecycle, admission):
-                    if not await _write_authorized_input(writer, data, path, same_grant):
-                        return
+                def note_input():
+                    nonlocal last_user_input
                     last_user_input = loop.time()
-                    recorded = await asyncio.to_thread(lifecycle.record_activity, *admission)
-                    try:
-                        await asyncio.wait_for(writer.drain(), timeout=5)
-                    finally:
-                        if recorded:
-                            await asyncio.to_thread(lifecycle._finish, admission[0])
+
+                await _deliver_pinned_input(profile_home, generation, writer, data, path, same_grant, note_input)
             except (OSError, RuntimeError):
                 await ws.close(code=_CLOSE_DESKTOP_GONE, reason="sandbox screen generation changed")
 
