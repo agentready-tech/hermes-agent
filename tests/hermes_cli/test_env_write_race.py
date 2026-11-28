@@ -120,3 +120,17 @@ def test_concurrent_remove_and_save_do_not_lose_keys(race_env_home):
     keys = _env_keys(env_path)
     assert keys == {"BASE_KEY", "RACE_B"}, (
         f"remove/save race produced a torn .env: {keys}")
+
+
+def test_profile_only_key_and_native_writer_share_env_lock(race_env_home, monkeypatch):
+    from providers.opencode_go import KEY_ENV
+    import os
+
+    monkeypatch.setenv(KEY_ENV, "ambient-fixture")
+    _race_two_writers(
+        lambda: config_mod.save_env_value(KEY_ENV, "profile-fixture", profile_only=True),
+        lambda: config_mod.save_env_value("RACE_B", "b"),
+    )
+    assert config_mod.load_env() == {"BASE_KEY": "base", KEY_ENV: "profile-fixture", "RACE_B": "b"}
+    assert os.environ[KEY_ENV] == "ambient-fixture"
+    assert race_env_home.stat().st_mode & 0o777 == 0o600

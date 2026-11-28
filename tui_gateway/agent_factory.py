@@ -576,6 +576,10 @@ def _resolve_agent_model_runtime(model_override, provider_override) -> tuple[str
         resolution.runtime["_fallback_notice"] = pre_agent_fallback_notice(
             primary_provider, model, resolution.runtime.get("provider"), resolution.selected_model)
         return resolution.selected_model, resolution.runtime
+    from providers.opencode_go import RUNTIME_SOURCE as PANEL_GO_RUNTIME
+
+    if resolution.runtime.get("source") == PANEL_GO_RUNTIME:
+        return model, resolution.runtime
     if resolution.runtime.get("source") == "local-runtime":
         # Live supervisor beat any persisted loopback URL for this identity.
         overrides.pop("base_url", None)

@@ -954,38 +954,6 @@ def _routed_client_kwargs(agent, fallback_model, _provider_timeout) -> Optional[
     )
 
 
-def _apply_openai_header_policy(agent, client_kwargs: dict[str, Any]) -> None:
-    """Mutate ``client_kwargs`` (== ``agent._client_kwargs``) with header/TLS policy, in order:
-    OpenRouter Claude beta header → model.default_headers → custom-provider TLS/extra_headers."""
-    # Fine-grained tool streaming for Claude on OpenRouter: without the beta header
-    # Anthropic buffers the whole tool call and OpenRouter's proxy times out.
-    from agent.anthropic_adapter import _TOOL_STREAMING_BETA
-
-    _effective_base = str(client_kwargs.get("base_url", "")).lower()
-    if base_url_host_matches(_effective_base, "openrouter.ai") and "claude" in (agent.model or "").lower():
-        headers = client_kwargs.get("default_headers") or {}
-        existing_beta = headers.get("x-anthropic-beta", "")
-        if _TOOL_STREAMING_BETA not in existing_beta:
-            headers["x-anthropic-beta"] = ",".join(filter(None, (existing_beta, _TOOL_STREAMING_BETA)))
-            client_kwargs["default_headers"] = headers
-    # model.default_headers override provider/SDK defaults (WAFs rejecting SDK headers).
-    agent._apply_user_default_headers()
-    try:
-        from hermes_cli.config import (
-            apply_custom_provider_extra_headers_to_client_kwargs,
-            apply_custom_provider_tls_to_client_kwargs, get_compatible_custom_providers,
-            load_config,
-        )
-        _cp_entries = get_compatible_custom_providers(load_config())
-        _cp_base_url = str(client_kwargs.get("base_url") or agent.base_url or "")
-        apply_custom_provider_tls_to_client_kwargs(client_kwargs, _cp_base_url, _cp_entries)
-        # Per-provider extra_headers applied last so the most specific config level wins.
-        # SECURITY: values may carry credentials — never log them.
-        apply_custom_provider_extra_headers_to_client_kwargs(client_kwargs, _cp_base_url, _cp_entries)
-    except Exception:
-        logger.debug("custom-provider TLS resolution skipped", exc_info=True)
-
-
 def _init_openai_client(agent, api_key, base_url, fallback_model, _provider_timeout):
     if api_key and base_url:
         client_kwargs = _explicit_client_kwargs(agent, api_key, base_url, _provider_timeout)
@@ -1008,7 +976,9 @@ def _init_openai_client(agent, api_key, base_url, fallback_model, _provider_time
             raise
 
     agent._client_kwargs = client_kwargs  # also reused when rebuilding after interrupt
-    _apply_openai_header_policy(agent, client_kwargs)
+    from agent.client_lifecycle import apply_openai_header_policy
+
+    apply_openai_header_policy(agent, client_kwargs)
     agent.api_key = client_kwargs.get("api_key", "")
     agent.base_url = client_kwargs.get("base_url", agent.base_url)
     try:

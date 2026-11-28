@@ -1037,6 +1037,25 @@ def _openrouter_fallback(requested_provider, explicit_api_key, explicit_base_url
                                             explicit_base_url=explicit_base_url), requested_provider)
 
 
+def panel_go_runtime(requested_provider: str, target_model: str | None) -> dict[str, Any] | None:
+    """Panel's Go route reads its own env slot before any custom or pooled route."""
+    from providers.opencode_go import BASE_URL, KEY_ENV, PROVIDER, RUNTIME_SOURCE, is_panel_go_route
+
+    if requested_provider != PROVIDER:
+        return None
+    config = load_config()
+    if not is_panel_go_route(config):
+        return None
+    from agent.secret_scope import load_env_file
+
+    key = load_env_file(_config_mod.get_env_path()).get(KEY_ENV)
+    if not key:
+        raise AuthError("Connect OpenCode Go in Panel.", provider=PROVIDER, code="missing_api_key")
+    runtime = _explicit_api_key_provider(
+        PROVIDER, PROVIDER_REGISTRY[PROVIDER], PROVIDER, config["model"], key, BASE_URL, target_model)
+    return {**runtime, "source": RUNTIME_SOURCE}
+
+
 def resolve_runtime_provider(*, requested: Optional[str] = None, explicit_api_key: Optional[str] = None,
                              explicit_base_url: Optional[str] = None, target_model: Optional[str] = None) -> dict[str, Any]:
     """Resolve runtime provider credentials for agent execution. Ladder (order is behavior — each
@@ -1062,6 +1081,8 @@ def resolve_runtime_provider(*, requested: Optional[str] = None, explicit_api_ke
             raise AgyError("unavailable")
         from hermes_runtime.standalone.agy_runtime import runtime
         return runtime(target_model)
+    if panel_go := panel_go_runtime(requested_provider, target_model):
+        return panel_go
     _raise_if_provider_disabled(requested_provider)
     # Same alias expansion the auxiliary client applies, so ``provider: openai`` means one thing on
     # every path (background review, curator, MoA slots, delegation) instead of "Unknown provider".

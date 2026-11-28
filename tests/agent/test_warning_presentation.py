@@ -143,7 +143,7 @@ def test_missing_key_banner_is_classified_without_hiding_initialization(tmp_path
     agent._create_openai_client = lambda *a, **k: client
     monkeypatch.setattr(agent_init, "_explicit_client_kwargs",
                         lambda *a: {"api_key": "dummy-key", "base_url": agent.base_url})
-    monkeypatch.setattr(agent_init, "_apply_openai_header_policy", lambda *a: None)
+    monkeypatch.setattr("agent.client_lifecycle.apply_openai_header_policy", lambda *a: None)
     agent_init._init_openai_client(agent, "dummy-key", agent.base_url, None, 30)
     output = capsys.readouterr().out
     assert ("API key appears invalid or missing" in output) is (suppress is not True)

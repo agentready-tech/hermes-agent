@@ -15,8 +15,11 @@ from urllib.parse import urlsplit
 from hermes_runtime.standalone.panel_agy_login import GeminiSubscriptions, VIEWER
 from providers.agy_policy import AgyError, PROVIDER as AGY_PROVIDER, is_agy, valid_model_id
 
+from providers.opencode_go import CAPABILITY as GO_CAPABILITY, KEY_ENV as GO_KEY_ENV, PROVIDER as GO_PROVIDER
+from providers.opencode_go import valid_api_key, valid_model_id as valid_go_model_id
+
 CLAUDE = "claude-subscription-directsdk-experimental"
-PROVIDERS = {"claude": CLAUDE, "openai": "openai-codex", "gemini": AGY_PROVIDER}
+PROVIDERS = {"claude": CLAUDE, "openai": "openai-codex", "gemini": AGY_PROVIDER, GO_PROVIDER: GO_PROVIDER}
 
 
 # WebSocket DEBUG logging includes frames and handshake diagnostics.
@@ -26,6 +29,40 @@ _PROTECTED_WIRE.disabled = True
 
 class SubscriptionError(ValueError):
     """An intentionally public message; upstream exception text is never forwarded."""
+
+
+class GoSubscriptionError(SubscriptionError):
+    def __init__(self, code: int, reason: str, message: str):
+        super().__init__(message)
+        self.code = code
+        self.reason = reason
+
+
+def _go_invalid_params():
+    return GoSubscriptionError(-32602, "invalid_params", "Проверьте параметры подключения OpenCode Go.")
+
+
+def _go_unavailable():
+    return GoSubscriptionError(403, "go_unsupported", "OpenCode Go недоступен в этом окружении.")
+
+
+_GO_FIELDS = {
+    "subscriptions.connect": {"provider", "apiKey"},
+    "subscriptions.models": {"provider"},
+    "subscriptions.select": {"provider", "model", "managedFallback"},
+    "subscriptions.disconnect": {"provider"},
+}
+
+
+def _validate_go_request(method, params):
+    if method not in _GO_FIELDS or params.keys() - _GO_FIELDS[method]:
+        raise _go_invalid_params()
+    if method == "subscriptions.connect" and not valid_api_key(params.get("apiKey")):
+        raise GoSubscriptionError(-32602, "invalid_key", "Проверьте API-ключ OpenCode Go.")
+    if method == "subscriptions.select" and (
+        params.get("managedFallback") is not False or not valid_go_model_id(params.get("model"))
+    ):
+        raise _go_invalid_params()
 
 
 _APPLY_ERROR = "Настройка сохранена, но текущий диалог не переключён. Повторите применение."
@@ -50,10 +87,14 @@ class Subscriptions:
         from websockets.asyncio.client import connect
         async with connect(remote_url, additional_headers={"Authorization": f"Bearer {credential}"},
                 max_size=16384, open_timeout=15, close_timeout=5, proxy=None, logger=_PROTECTED_WIRE) as remote:
+            go_opted_in = False
             async for raw in remote:
                 request = json.loads(raw)
                 try:
-                    result = await self.handle(request.get("method"), request.get("params") or {}, viewer=viewer)
+                    method, params = request.get("method"), request.get("params", {})
+                    result = await self.handle(method, params, viewer=viewer, go_opted_in=go_opted_in)
+                    if method == "subscriptions.status":
+                        go_opted_in = params.get("capability") == GO_CAPABILITY
                     response = {"jsonrpc": "2.0", "id": request["id"], "result": result}
                 except AgyError as error:
                     message = {
@@ -64,6 +105,10 @@ class Subscriptions:
                     }.get(error.code, "Gemini недоступен в этом окружении.")
                     response = {"jsonrpc": "2.0", "id": request["id"], "error": {"code": 403, "message": message,
                                 "data": {"reason": error.code}}}
+                except GoSubscriptionError as error:
+                    response = {"jsonrpc": "2.0", "id": request["id"], "error": {
+                        "code": error.code, "message": str(error), "data": {"reason": error.reason},
+                    }}
                 except SubscriptionError as error:
                     response = {"jsonrpc": "2.0", "id": request["id"], "error": {"code": 400, "message": str(error)}}
                 except Exception:  # health: allow BLE001 -- public RPC boundary must redact every upstream exception, including token-bearing URLs; never log raw auth failures
@@ -89,7 +134,49 @@ class Subscriptions:
     def _request(self, path, payload=None, method=None):
         return self.auth.authenticated_request(path, payload, method=method)
 
-    def status(self, viewer=None):
+    def _go_key(self):
+        from agent.secret_scope import load_env_file
+
+        return load_env_file(self.home / ".env").get(GO_KEY_ENV)
+
+    def _go_profile(self):
+        from hermes_runtime.workspace.transport import profile_scope
+        from providers import get_provider_profile
+
+        with profile_scope(self.home):
+            profile = get_provider_profile(GO_PROVIDER)
+        if profile is None:
+            raise _go_unavailable()
+        return profile
+
+    def _connect_go(self, api_key):
+        from hermes_cli.config import save_env_value
+        from hermes_runtime.workspace.transport import profile_scope
+
+        status = self._go_profile().check_subscription_key(api_key)
+        if status == 401:
+            raise GoSubscriptionError(401, "invalid_key", "Проверьте API-ключ OpenCode Go.")
+        if status == 403:
+            raise GoSubscriptionError(403, "go_entitlement_required", "У этого ключа нет доступа к подписке OpenCode Go.")
+        if status != 200:
+            raise GoSubscriptionError(503, "go_unavailable", "Не удалось проверить ключ OpenCode Go. Попробуйте ещё раз.")
+        try:
+            with profile_scope(self.home):
+                save_env_value(GO_KEY_ENV, api_key, profile_only=True)
+        except (OSError, ValueError):
+            raise GoSubscriptionError(503, "go_save_failed", "Не удалось сохранить ключ OpenCode Go.") from None
+        return {"connected": True}
+
+    def _go_models(self):
+        key = self._go_key()
+        if not key:
+            raise GoSubscriptionError(403, "go_key_required", "Сначала подключите OpenCode Go.")
+        try:
+            return self._go_profile().subscription_models(key)
+        except (OSError, ValueError):
+            raise GoSubscriptionError(503, "go_catalog_unavailable", "Не удалось загрузить модели OpenCode Go.") from None
+
+    def status(self, viewer=None, *, go_opted_in=False):
         config = self._config()
         managed = self._managed_route(config)
         model = config.get("model", {})
@@ -103,11 +190,19 @@ class Subscriptions:
         gemini = self.gemini.card() if isinstance(viewer, str) and VIEWER.fullmatch(viewer) else None
         # Native account cards may carry token previews, emails and local file paths. None
         # belongs in Panel's response, store or logs.
-        return {"selected": selected, "model": model.get("default", ""),
-            "managedFallback": selected != "gemini" and managed is not None and any(row.get("base_url") == managed.get("base_url")
-                for row in config.get("fallback_providers", []) if isinstance(row, dict)),
-            "providers": [{"id": "claude", "available": bool(claude.get("available")), "connected": bool(claude.get("logged_in"))},
-                {"id": "openai", "available": True, "connected": bool(openai.get("logged_in"))}, *([gemini] if gemini else [])]}
+        providers = [
+            {"id": "claude", "available": bool(claude.get("available")), "connected": bool(claude.get("logged_in"))},
+            {"id": "openai", "available": True, "connected": bool(openai.get("logged_in"))},
+        ]
+        if gemini:
+            providers.append(gemini)
+        if go_opted_in:
+            providers.append({"id": GO_PROVIDER, "capability": GO_CAPABILITY, "available": True, "connected": bool(self._go_key())})
+        show_route = go_opted_in or selected != GO_PROVIDER
+        return {"selected": selected if show_route else "", "model": model.get("default", "") if show_route else "",
+            "managedFallback": selected not in {"gemini", GO_PROVIDER} and managed is not None and any(
+                row.get("base_url") == managed.get("base_url") for row in config.get("fallback_providers", []) if isinstance(row, dict)),
+            "providers": providers}
 
     def _managed_route(self, config):
         saved = config.get("autonomous", {}).get("panel", {}).get("managed_inference")
@@ -195,6 +290,8 @@ class Subscriptions:
         return {"submitted": True}
 
     def models(self, provider):
+        if provider == GO_PROVIDER:
+            return {"models": self._go_models()}
         from hermes_cli.models import cached_provider_model_ids
         from hermes_runtime.workspace.transport import profile_scope
         with profile_scope(self.home):
@@ -216,7 +313,13 @@ class Subscriptions:
             agy_authority, agy_generation, catalog = await asyncio.to_thread(self.gemini.model_catalog)
             if not any(name == model for name, _ in catalog):
                 raise AgyError("unsupported_model")
-        status = await asyncio.to_thread(self.status) if provider not in {"managed", "gemini"} else None
+        if provider == GO_PROVIDER:
+            if managed_fallback is not False or not valid_go_model_id(model):
+                raise _go_invalid_params()
+            catalog = await asyncio.to_thread(self._go_models)
+            if not any(row["id"] == model for row in catalog):
+                raise GoSubscriptionError(400, "model_not_in_go_catalog", "Эта модель недоступна в каталоге OpenCode Go.")
+        status = await asyncio.to_thread(self.status) if provider not in {"managed", "gemini", GO_PROVIDER} else None
         route, revision, ticket = await asyncio.to_thread(self._save_selection, provider, model, managed_fallback,
                                                            status, agy_authority, agy_generation)
         return await self._apply_selection(provider, route, revision, ticket)
@@ -227,14 +330,18 @@ class Subscriptions:
         with self.lock, config_write_lock(self.home / "config.yaml"):
             config = self._config()
             managed = copy.deepcopy(self._managed_route(config))
-            if managed is None and (provider in {"managed", "gemini"} or managed_fallback):
+            if managed is None and (provider in {"managed", "gemini", GO_PROVIDER} or managed_fallback):
                 raise SubscriptionError("Подписки доступны для сотрудников с базовым инференсом agentsee.")
             if provider != "managed":
-                if provider != "gemini" and not next(row["connected"] for row in status["providers"] if row["id"] == provider):
+                if provider not in {"gemini", GO_PROVIDER} and not next(
+                    row["connected"] for row in status["providers"] if row["id"] == provider
+                ):
                     raise SubscriptionError("Сначала подключите выбранную подписку.")
                 if not isinstance(model, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._/\[\]:-]{0,159}", model):
                     raise SubscriptionError("Укажите корректный ID модели.")
                 route = {"provider": PROVIDERS[provider], "default": model}
+                if provider == GO_PROVIDER:
+                    route["key_env"] = GO_KEY_ENV
             else:
                 route = managed
             panel = config.setdefault("autonomous", {}).setdefault("panel", {})
@@ -276,7 +383,7 @@ class Subscriptions:
         # sessions defer it until the next turn. Credentials are resolved by Hermes itself.
         from websockets.asyncio.client import connect
         target, options = await asyncio.to_thread(self.auth.rpc_connection)
-        async with connect(target, proxy=None, max_size=32 * 1024 * 1024, **options) as socket:
+        async with connect(target, proxy=None, max_size=32 * 1024 * 1024, logger=_PROTECTED_WIRE, **options) as socket:
             async def call(identity, method, params):
                 await socket.send(json.dumps({"jsonrpc": "2.0", "id": identity, "method": method, "params": params}))
                 async with asyncio.timeout(45):
@@ -307,12 +414,31 @@ class Subscriptions:
                         "session_key": resume["session_id"], "provider": ticket.provider, "model": ticket.model}
             if result.get("panel_selection") != expected or result.get("value") != ticket.model or result.get("confirm_required"):
                 raise SubscriptionError(_APPLY_ERROR)
+        if provider == GO_PROVIDER and result.get("deferred") is not True and (
+            result.get("value") != route["default"] or result.get("confirm_required")
+        ):
+            raise SubscriptionError(_APPLY_ERROR)
         return {"saved": True, "deferred": bool(result.get("deferred")), **({"revision": revision} if provider == "gemini" else {})}
 
     def disconnect(self, provider):
-        if self.status()["selected"] == provider:
-            raise SubscriptionError("Сначала выберите другой источник инференса и сохраните настройку.")
-        if provider == "openai":
+        status = self.status(go_opted_in=True) if provider == GO_PROVIDER else self.status()
+        if status["selected"] == provider:
+            message = "Сначала выберите другой источник инференса и сохраните настройку."
+            if provider == GO_PROVIDER:
+                raise GoSubscriptionError(400, "active_source", message)
+            raise SubscriptionError(message)
+        if provider == GO_PROVIDER:
+            from hermes_cli.credential_lifecycle import remove_provider_env_credential
+            from hermes_runtime.workspace.transport import profile_scope
+
+            try:
+                with profile_scope(self.home):
+                    remove_provider_env_credential(GO_KEY_ENV, profile_only=True)
+                if self._go_key() is not None:
+                    raise ValueError("OpenCode Go credential was not removed")
+            except (OSError, ValueError):
+                raise GoSubscriptionError(503, "go_disconnect_failed", "Не удалось отключить OpenCode Go.") from None
+        elif provider == "openai":
             self._request("/api/providers/oauth/openai-codex", method="DELETE")
         else:
             import subprocess
@@ -330,12 +456,28 @@ class Subscriptions:
                 raise SubscriptionError("Claude не подтвердил выход. Повторите попытку.")
         return {"disconnected": True}
 
-    async def handle(self, method, params, *, viewer=None):
+    async def handle(self, method, params, *, viewer=None, go_opted_in=False):
         async with self.operations:
-            return await self._handle(method, params, viewer)
+            return await self._handle(method, params, viewer, go_opted_in)
 
-    async def _handle(self, method, params, viewer):
+    async def _handle(self, method, params, viewer, go_opted_in):
+        if not isinstance(params, dict):
+            raise _go_invalid_params()
+        if method == "subscriptions.status":
+            if not params:
+                return await asyncio.to_thread(self.status, viewer)
+            if params != {"capability": GO_CAPABILITY}:
+                raise _go_invalid_params()
+            return await asyncio.to_thread(self.status, viewer, go_opted_in=True)
         provider = params.get("provider")
+        if provider == GO_PROVIDER:
+            if not go_opted_in:
+                raise _go_unavailable()
+            _validate_go_request(method, params)
+            if method == "subscriptions.connect":
+                return await asyncio.to_thread(self._connect_go, params["apiKey"])
+        elif method == "subscriptions.connect" or "apiKey" in params or "capability" in params:
+            raise _go_invalid_params()
         if method != "subscriptions.status" and provider not in {"managed", *PROVIDERS}:
             raise SubscriptionError("Неизвестный провайдер.")
         if provider == "gemini":
@@ -349,8 +491,7 @@ class Subscriptions:
                 raise AgyError("unavailable")
         if method == "subscriptions.select":
             return await self.select(provider, params.get("model"), params.get("managedFallback") is True)
-        handlers = {"subscriptions.status": lambda: self.status(viewer),
-            "subscriptions.models": lambda: self.models(provider),
+        handlers = {"subscriptions.models": lambda: self.models(provider),
             "subscriptions.login.start": lambda: self.start(provider),
             "subscriptions.login.poll": lambda: self.poll(provider, params.get("sessionId")),
             "subscriptions.login.cancel": lambda: self.cancel(provider, params.get("sessionId")),

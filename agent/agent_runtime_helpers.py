@@ -2123,7 +2123,7 @@ def _resolve_switch_destination(agent, new_model, new_provider, base_url, api_mo
     return api_mode, base_url, destination_capabilities
 
 
-def _build_switched_client(agent, new_provider, api_key, base_url, api_mode, new_norm) -> None:
+def _build_switched_client(agent, new_provider, api_key, base_url, api_mode, new_norm, *, panel_go=False) -> None:
     """Build the client for the switched-to destination (MoA facade / native Anthropic / OpenAI wire)."""
     if new_norm == "moa":
         from agent.moa_loop import bind_moa_runtime
@@ -2170,27 +2170,14 @@ def _build_switched_client(agent, new_provider, api_key, base_url, api_mode, new
         return
     effective_base = base_url or agent.base_url
     agent._client_kwargs = {"api_key": api_key or agent.api_key, "base_url": effective_base}
-    try:
-        from hermes_cli.config import (
-            apply_custom_provider_tls_to_client_kwargs, get_compatible_custom_providers,
-            load_config_readonly,
-        )
-        # Read live config, not agent._custom_providers, so mid-session ssl_ca_cert / ssl_verify
-        # edits are honored.
-        # Read custom_providers from live config (not the init-time snapshot on ``agent._custom_providers``)
-        # so ssl_ca_cert / ssl_verify edits are honored when switching mid-session, matching the
-        # context-length reload below (#15779).
-        apply_custom_provider_tls_to_client_kwargs(
-            agent._client_kwargs, str(effective_base or ""),
-            get_compatible_custom_providers(load_config_readonly()),
-        )
-    except Exception:
-        logger.debug("custom-provider TLS resolution skipped on switch_model", exc_info=True)
+    if not panel_go:
+        from agent.client_lifecycle import apply_switched_custom_tls
+
+        apply_switched_custom_tls(agent, effective_base)
     timeout = get_provider_request_timeout(agent.provider, agent.model)
     if timeout is not None:
         agent._client_kwargs["timeout"] = timeout
-    # Reapply provider headers (OpenRouter HTTP-Referer/X-Title) lost when _client_kwargs was
-    # rebuilt; otherwise attribution shows "Unknown".
+    # Reapply attribution headers after replacing the client arguments.
     agent._apply_client_headers_for_base_url(effective_base)
     agent.client = agent._create_openai_client(dict(agent._client_kwargs), reason="switch_model", shared=True)
 
@@ -2224,7 +2211,14 @@ def _swap_switch_runtime(agent, new_model, new_provider, api_key, base_url, api_
         agent.api_key = api_key
     # Reload the credential pool on provider change: a pool with a mismatched provider makes
     # recover_with_credential_pool short-circuit. Reload failure is non-fatal.
-    if old_norm != new_norm or getattr(agent, "_credential_pool", None) is None:
+    from providers.opencode_go import uses_panel_go_credentials
+
+    panel_go = uses_panel_go_credentials(new_norm)
+    if panel_go:
+        # Resolver supplied the profile's only Go credential. Rotation must never use a pool.
+        agent._credential_pool = None
+        agent._credential_pool_entry_id = None
+    elif old_norm != new_norm or getattr(agent, "_credential_pool", None) is None:
         # A pool bound to the old provider is worse than none: the recovery guard rejects it.
         agent._credential_pool = None
         agent._credential_pool_entry_id = None
@@ -2236,7 +2230,7 @@ def _swap_switch_runtime(agent, new_model, new_provider, api_key, base_url, api_
                 "switch_model: credential pool reload failed for %s (%s); "
                 "continuing without pool rotation this turn", new_provider, _pool_exc,
             )
-    _build_switched_client(agent, new_provider, api_key, base_url, api_mode, new_norm)
+    _build_switched_client(agent, new_provider, api_key, base_url, api_mode, new_norm, panel_go=panel_go)
     sync_credential_pool_entry_id(agent)
 
 

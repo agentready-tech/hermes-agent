@@ -473,3 +473,22 @@ def test_installed_https_context_is_preserved(monkeypatch):
     ]
     assert len(https_handlers) == 1
     assert getattr(https_handlers[0], "_context", None) is context
+
+
+def test_credentialed_read_can_refuse_even_a_same_origin_redirect():
+    source = _server()
+    _RecordingHandler.requests = []
+    _RecordingHandler.redirect_status = 302
+    _RecordingHandler.redirect_to = "/sink"
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{source.server_port}/redirect", headers=_credential_headers(),
+    )
+    try:
+        with pytest.raises(urllib.error.HTTPError) as redirect:
+            open_credentialed_url(request, timeout=3, follow_redirects=False)
+        assert redirect.value.code == 302
+        redirect.value.close()
+        assert _RecordingHandler.requests == []
+    finally:
+        source.shutdown()
+        source.server_close()

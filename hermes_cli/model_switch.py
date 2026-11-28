@@ -1737,6 +1737,48 @@ def _build_switch_result(st: _Switch) -> ModelSwitchResult:
         model_info=model_info, is_global=st.is_global)
 
 
+def _switch_panel_go(model: str, requested: str, current: str, is_global: bool) -> ModelSwitchResult | None:
+    from providers.opencode_go import PROVIDER, is_panel_go_route, panel_managed_inference
+
+    returning = current == PROVIDER and requested == "custom"
+    if requested != PROVIDER and not returning:
+        return None
+    from hermes_cli.runtime_provider import load_config, resolve_runtime_provider
+    from hermes_cli.auth import AuthError
+    from hermes_cli.models import normalize_opencode_model_id
+
+    config = load_config()
+    options = {}
+    if returning:
+        managed = panel_managed_inference(config)
+        route = config.get("model")
+        if not managed or not isinstance(route, dict) or managed.get("default") != model:
+            return None
+        expected = {"provider": "custom", "key_env": "AGENTSEE_INFERENCE_KEY",
+                    "base_url": managed.get("base_url"), "default": model}
+        if not expected["base_url"] or any(route.get(k) != v or managed.get(k) != v for k, v in expected.items()):
+            return None
+        from hermes_cli.config import get_env_value_prefer_dotenv
+
+        key = get_env_value_prefer_dotenv(expected["key_env"])
+        if not key:
+            return ModelSwitchResult(False, error_message="The Panel managed inference credential is unavailable.")
+        options = {"explicit_base_url": expected["base_url"], "explicit_api_key": key}
+    elif is_panel_go_route(config):
+        model = normalize_opencode_model_id(PROVIDER, model)
+    else:
+        return None
+
+    try:
+        runtime = resolve_runtime_provider(requested=requested, target_model=model, **options)
+    except (AuthError, ValueError):
+        return ModelSwitchResult(False, error_message="The selected Panel inference source is unavailable.")
+    return ModelSwitchResult(
+        True, new_model=model, target_provider=requested, provider_changed=current != requested,
+        api_key=runtime["api_key"], base_url=runtime["base_url"],
+        api_mode=(route.get("api_mode") if returning else None) or runtime["api_mode"], is_global=is_global)
+
+
 def switch_model(
     raw_input: str, current_provider: str, current_model: str, current_base_url: str = "",
     current_api_key: str = "", is_global: bool = False, explicit_provider: str = "",
@@ -1747,6 +1789,8 @@ def switch_model(
     step returns a failure :class:`ModelSwitchResult` to stop the chain, or ``None`` to continue.
     ``user_providers`` / ``custom_providers`` are the config.yaml ``providers:`` dict and
     ``custom_providers:`` list."""
+    if panel_switch := _switch_panel_go(raw_input.strip(), explicit_provider, current_provider, is_global):
+        return panel_switch
     from providers.agy_policy import AgyError, PROVIDER, is_agy
     if is_agy(explicit_provider) or (not explicit_provider and is_agy(current_provider)):
         from hermes_cli.runtime_provider import resolve_runtime_provider

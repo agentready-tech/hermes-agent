@@ -456,30 +456,58 @@ def _sync_bot_capabilities(sid: str, session: dict) -> None:
         logger.warning("Bot capability sync failed for %s: %s", sid, e)
 
 
-def _sync_agent_model_with_config(sid: str, session: dict) -> None:
+_PANEL_GO_APPLY_ERROR = "Could not apply the selected inference source. Check the subscription in Panel and retry."
+
+
+def _panel_go_transition_target(session: dict) -> tuple[str, str] | None:
+    from hermes_runtime.sessions import HOME_SESSION_ID
+    from providers.opencode_go import PROVIDER, panel_managed_inference
+
+    if session.get("session_key") != HOME_SESSION_ID or (agent := session.get("agent")) is None:
+        return None
+    target = _config_model_target()
+    live = (getattr(agent, "model", ""), getattr(agent, "provider", ""))
+    if target != live and PROVIDER in (target[1], live[1]) and panel_managed_inference(_load_cfg()):
+        return target
+    return None
+
+
+def _config_selection_ticket(session, target, reserved):
+    from hermes_runtime.sessions import HOME_SESSION_ID
+
+    if not reserved and session.get("session_key") != HOME_SESSION_ID:
+        return None
+    from hermes_runtime.standalone.agy_selection import capture_native_selection
+
+    ticket = capture_native_selection(session.get("session_key"), target)
+    if (ticket is not None and ticket.provider != "gemini-antigravity"
+            and session.get("panel_transition_revision") == ticket.revision):
+        # One-shot return already adopted: a later explicit /model is authoritative.
+        return None
+    return ticket
+
+
+def _sync_agent_model_with_config(
+    sid: str, session: dict, *, panel_go_target: tuple[str, str] | None = None,
+) -> None:
     """Adopt a config.yaml model change at turn start (like gateways do per message). Sessions
     pinned with /model keep their choice; a failed switch keeps the current model."""
     agent = session.get("agent")
     if agent is None:
         return
-    target = _config_model_target()
+    target = panel_go_target or _config_model_target()
     from providers.agy_policy import AgyError, is_agy
     reserved = is_agy(target[1])
-    ticket = None
-    if reserved or session.get("session_key") == "agentready_home":
-        from hermes_runtime.standalone.agy_selection import capture_native_selection
-        ticket = capture_native_selection(session.get("session_key"), target)
-        if (ticket is not None and ticket.provider != "gemini-antigravity"
-                and session.get("panel_transition_revision") == ticket.revision):
-            # One-shot return already adopted: a later explicit /model is authoritative.
-            ticket = None
+    ticket = _config_selection_ticket(session, target, reserved)
     if reserved:
         from hermes_runtime.standalone.agy_runtime import runtime
         runtime(target[0])  # Even a seen or overridden config must not fall through on refusal.
     if not target[0]:
+        if panel_go_target is not None:
+            raise ValueError(_PANEL_GO_APPLY_ERROR)
         return
     seen = session.get("config_model_seen")
-    if target == seen and not reserved and ticket is None:
+    if target == seen and not reserved and ticket is None and panel_go_target is None:
         return
     superseded_pin = None
     if session.get("model_override"):
@@ -488,14 +516,16 @@ def _sync_agent_model_with_config(sid: str, session: dict) -> None:
             str(composer_profile.get("model") or "").strip(),
             str(composer_profile.get("provider") or "").strip(),
         ) if isinstance(composer_profile, dict) else None
-        if not reserved and ticket is None and (pinned_profile is None or pinned_profile == target):
+        if (not reserved and ticket is None and panel_go_target is None
+                and (pinned_profile is None or pinned_profile == target)):
             return
         # A later profile edit supersedes the canonical chat's explicit pick. Clearing both fields lets
         # the normal config-sync path switch now and prevents the old composer pick resurfacing on rebuild.
         superseded_pin = session.pop("model_override"), composer_profile
         session["composer_override_profile"] = None
-    # Record first so a broken config gets one attempt per edit, not per turn.
-    session["config_model_seen"] = target
+    # Ordinary config sync attempts once per edit. Panel Go must retry until the route is live.
+    if panel_go_target is None:
+        session["config_model_seen"] = target
     model, provider = target
     # Already on the configured model (resumed before first sync, or a config revert after
     # a failed switch): adopt without switching.
@@ -513,6 +543,8 @@ def _sync_agent_model_with_config(sid: str, session: dict) -> None:
         if ticket is not None and ticket.provider != "gemini-antigravity":
             session["panel_transition_revision"] = ticket.revision
     except Exception as e:
+        if panel_go_target is not None:
+            raise ValueError(_PANEL_GO_APPLY_ERROR) from None
         if reserved or ticket:
             if isinstance(e, AgyError):
                 raise
@@ -522,6 +554,11 @@ def _sync_agent_model_with_config(sid: str, session: dict) -> None:
         render_notification(
             lambda: _emit("error", sid, {"message": f"Could not switch to configured model {model}: {e}"}),
             platform="tui", user_config=getattr(session.get("agent"), "_notification_config", None))
+    else:
+        if panel_go_target is not None:
+            if (getattr(agent, "model", ""), getattr(agent, "provider", "")) != target:
+                raise ValueError(_PANEL_GO_APPLY_ERROR)
+            session["config_model_seen"] = target
 
 
 def _pending_switch_selection_warning(model: str, provider: str, agent: Any = None) -> str | None:

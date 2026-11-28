@@ -2155,10 +2155,12 @@ def cached_provider_model_ids(
     return []
 
 
-def clear_provider_models_cache(provider: Optional[str] = None) -> None:
+def clear_provider_models_cache(provider: Optional[str] = None, *, profile_only: bool = False) -> None:
     """Drop one provider's cache entry, or wipe the whole cache (``provider=None``). Used by
     ``/model --refresh`` and ``hermes model --refresh``."""
-    try:
+    from hermes_cli.models_cache_lock import clear_provider_models_file
+
+    if not profile_only:
         # Native Ollama tags are keyed by root URL, not provider slug — a targeted refresh can't
         # identify the root from the name alone, so clear this small in-process cache every time.
         _OLLAMA_LOCAL_MODELS_CACHE.clear()
@@ -2169,25 +2171,7 @@ def clear_provider_models_cache(provider: Optional[str] = None) -> None:
         # a stale signed-out probe past an explicit refresh.
         global _copilot_acp_session_memo
         _copilot_acp_session_memo = None
-        from hermes_cli.models_cache_lock import write_under_cache_lock
-        path = _provider_models_cache_path()
-
-        # Under the cache lock like every other writer: a locked writer that loaded the cache
-        # before this clear would otherwise save its snapshot after it, bringing the row back.
-        def clear_file() -> None:
-            if provider is None:
-                if path.exists():
-                    path.unlink()
-                return
-            cache = _load_provider_models_cache()
-            normalized = _normalized_cache_slug(provider)
-            if normalized in cache:
-                del cache[normalized]
-                _save_provider_models_cache(cache)
-
-        write_under_cache_lock(path, clear_file)
-    except Exception:
-        pass
+    clear_provider_models_file(provider, strict=profile_only)
 
 
 def _resolve_anthropic_pool_catalog_credentials() -> tuple[str, str]:
