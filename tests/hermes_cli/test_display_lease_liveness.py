@@ -111,9 +111,16 @@ class Bridge(unittest.TestCase):
 
     def run_clock(self, run):
         clock = Clock()
+
+        async def complete_io(fn, *args, **kwargs):
+            # Keep clock ticks deterministic. Contended flock I/O is exercised
+            # with the real worker in test_rfb_lease_flock_does_not_stall_the_event_loop.
+            return fn(*args, **kwargs)
+
         with (
             patch.object(lease.time, "time", lambda: clock.now),
             patch.object(display.asyncio, "sleep", clock.sleep),
+            patch.object(display.asyncio, "to_thread", complete_io),
         ):
             asyncio.run(run(clock))
 
@@ -244,31 +251,38 @@ class Bridge(unittest.TestCase):
         self.run_clock(run)
 
     def test_input_gate_rechecks_expiry_before_forwarding_frame(self):
-        from tools.bot_desktop import rfb_filter
-
-        captured = {}
-
-        class Filter(rfb_filter.RfbClientFilter):
-            def __init__(self, allow, **kwargs):
-                super().__init__(allow, **kwargs)
-                captured["allow"] = allow
-
         async def run(clock):
             lease.acquire("fixture-viewer", profile_key=self.home)
-            ws = Ws(1000)
-            task = asyncio.create_task(self.open(ws))
+            handshake = b"RFB 003.008\n\x01\x01"
+            key = b"\x04" + b"\0" * 7
+            update = b"\x03" + b"\0" * 9
+            messages = asyncio.Queue()
+            written = []
+
+            class SendingViewer(Ws):
+                async def receive(self):
+                    message = await messages.get()
+                    if message is None:
+                        return {"type": "websocket.disconnect", "code": 1000}
+                    return {"type": "websocket.receive", "bytes": message}
+
+            writer = Writer()
+            writer.write = written.append
+            task = asyncio.create_task(self.open(SendingViewer(1000), writer))
+            messages.put_nowait(handshake + key)
             await clock.flush()
-            self.assertTrue(captured["allow"]())
+            self.assertEqual(b"".join(written), handshake + key)
             current = lease.get(self.home)
             current.expires_at = clock.now - 1
             lease._write(Path(self.home) / "bot-desktop/lease.json", current)
-            self.assertFalse(captured["allow"]())
+            messages.put_nowait(key + update)
+            await clock.flush()
+            self.assertEqual(b"".join(written), handshake + key + update)
             self.assertEqual(self.raw()["holder"], "agent")
-            ws.finish.set()
+            messages.put_nowait(None)
             await task
 
-        with patch.object(rfb_filter, "RfbClientFilter", Filter):
-            self.run_clock(run)
+        self.run_clock(run)
 
     def test_reacquire_and_replacement_before_old_close_preserves_new_stream(self):
         async def run(clock):

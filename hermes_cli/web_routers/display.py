@@ -30,6 +30,7 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from hermes_cli.web_server_chat import _ws_request_is_allowed
 from tools.bot_desktop.rfb_filter import RfbClientFilter, _CLIENT_CUT_TEXT
+from tools.environments.kubernetes_pins import async_pin
 
 _log = logging.getLogger(__name__)
 router = APIRouter()
@@ -43,6 +44,7 @@ _CLOSE_BAD_TICKET = 4401
 _CLOSE_NOT_ALLOWED = 4403
 _CLOSE_PROTOCOL = 1003
 _WINDOW_CHANGE_REASONS = {45:"browser-window-geometry-changed",46:"browser-window-target-changed"}
+_USER_INPUT_TYPES = {4, 5, _CLIENT_CUT_TEXT, 255}
 _expiry_tasks: set[asyncio.Task] = set()
 # Viewer capabilities belong to one RPC transport; its latest RFB stream supersedes old
 # sockets in this single native API instance. The file lease remains control authority.
@@ -59,22 +61,78 @@ _viewer_streams: dict[tuple[str, str], _ViewerStreams] = {}
 
 
 class _DesktopInputFilter(RfbClientFilter):
-    """Count accepted clipboard input while preserving the sandbox helper's wire ABI."""
+    """Keep each accepted input's position in the existing parser's output."""
 
     def __init__(self, authorize, on_user_input):
         self._authorize = authorize
         self._message_type = None
+        self._message_size = 0
+        self._epoch = None
         super().__init__(self._admit_input, on_user_input=on_user_input)
 
     def _message_length(self):
         self._message_type = self._buf[0]
-        return super()._message_length()
+        self._message_size = super()._message_length()
+        return self._message_size
 
     def _admit_input(self):
         allowed = self._authorize()
-        if allowed and self._message_type == _CLIENT_CUT_TEXT:
+        if self._epoch is not None:
+            if allowed:
+                # The helper consumed this frame before consulting authorization.
+                offset = self._size - len(self._buf) - self._message_size - self._discarded
+                self._inputs.append((offset, self._message_size, self._epoch()))
+            else:
+                self._discarded += self._message_size
+        if allowed and self._message_type == _CLIENT_CUT_TEXT and self._on_user_input is not None:
             self._on_user_input()
         return allowed
+
+    def ordered(self, chunk, epoch):
+        self._epoch = epoch
+        self._size = len(self._buf) + len(chunk)
+        self._discarded = 0
+        self._inputs = []
+        try:
+            output = self.feed(chunk)
+        finally:
+            self._epoch = None
+        cursor = 0
+        for offset, size, accepted_epoch in self._inputs:
+            if offset > cursor:
+                yield output[cursor:offset], None
+            cursor = offset + size
+            yield output[offset:cursor], accepted_epoch
+        if cursor < len(output):
+            yield output[cursor:], None
+
+
+async def _write_authorized_input(writer, data, path, allowed):
+    from tools.bot_desktop import lease
+
+    async with async_pin(lease._locked(path)):
+        if not allowed(lease._read(path)):
+            return False
+        writer.write(data)
+        return True
+
+
+def _pin_screen_input(profile_home, generation):
+    from contextlib import contextmanager
+    from tools.bot_desktop import runtime
+    from tui_gateway.server import _session_profile_runtime_scope
+
+    @contextmanager
+    def pin():
+        with _session_profile_runtime_scope({"profile_home": profile_home}, hydrate_secrets=False):
+            lifecycle = runtime.managed_sandbox_lifecycle()
+            if lifecycle is None:
+                raise RuntimeError("The Kubernetes sandbox stream target changed")
+            uid, _, container = generation.partition("|")
+            with lifecycle.pin_live_stream(uid, container) as admission:
+                yield lifecycle, admission
+
+    return pin()
 
 
 def connected_viewer_generation(viewer_id: str) -> Optional[int]:
@@ -91,7 +149,7 @@ def _expire_disconnected_viewer(profile_home: str, viewer_id: str, epoch: int) -
     async def _expire() -> None:
         await asyncio.sleep(_lease.RECONNECT_GRACE_S)
         try:
-            _lease.expire(profile_home, viewer_id=viewer_id, expected_epoch=epoch)
+            await asyncio.to_thread(_lease.expire, profile_home, viewer_id=viewer_id, expected_epoch=epoch)
         except OSError:
             _log.warning("display lease expiry unavailable")
 
@@ -219,7 +277,7 @@ async def _open_browser_rfb(info):
         raw=await asyncio.wait_for(reader.readline(),timeout=15)
         import json
         ready=json.loads(raw) if len(raw)<=512 else {}
-        current=lease.get(info["hermes_home"])
+        current=await asyncio.to_thread(lease.get,info["hermes_home"])
         if (ready!={"ok":True,"geometry":geometry} or current.holder!=lease.HUMAN
                 or current.viewer_id!=info["viewer_id"] or current.epoch!=info["lease_epoch"]):
             raise OSError("browser_window_unavailable")
@@ -252,7 +310,6 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
     the lease."""
     from hermes_constants import hermes_home_key
     from tools.bot_desktop import lease as _lease
-    from tools.environments.kubernetes_pins import async_pin
 
     profile_home = str(info["hermes_home"])
     profile_key = hermes_home_key(profile_home)
@@ -305,27 +362,27 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
 
     loop = asyncio.get_running_loop()
     evicted = asyncio.Event()
-    current = _lease.get(profile_home)
+    path = _lease._path(profile_home)
+    current = await asyncio.to_thread(_lease.get, profile_home)
     held = {"ever": current.holder == _lease.HUMAN and current.viewer_id == viewer_id}
-    allowed = {"input": held["ever"]}
     last_held_epoch = {"value": current.epoch if held["ever"] else None}
     disconnect_epoch = {"value": None}
     viewer_closed = asyncio.Event()
 
-    def _refresh_allowed(lease=None) -> None:
-        if not _owns_stream():
-            allowed["input"] = False
-            return
-        if lease is None:
-            lease = _lease.get(profile_key=profile_home)
-        allowed["input"] = (lease.holder == _lease.HUMAN and lease.viewer_id == viewer_id
-                            and (info.get("surface")!="browser-window" or lease.epoch==info["lease_epoch"]))
-        if allowed["input"]:
+    def _input_allowed(lease) -> bool:
+        deadline = _lease._deadline(lease)
+        return (_owns_stream() and not viewer_closed.is_set() and lease.holder == _lease.HUMAN
+                and lease.viewer_id == viewer_id and deadline is not None and deadline > time.time()
+                and (is_desktop or lease.epoch == info["lease_epoch"]))
+
+    def _refresh_allowed(lease) -> bool:
+        authorized = _input_allowed(lease)
+        if authorized:
             last_held_epoch["value"] = lease.epoch
+        return authorized
 
     def _may_send_input() -> bool:
-        _refresh_allowed()
-        return allowed["input"] and not viewer_closed.is_set()
+        return _refresh_allowed(_lease._read(path))
 
     def _on_lease(key: str, lease) -> None:
         if key != profile_key:
@@ -342,16 +399,7 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
     unsubscribe = _lease.on_change(_on_lease)
 
     last_user_input = loop.time()
-    input_epoch = None
-
-    def touch_user_input() -> None:
-        nonlocal last_user_input, input_epoch
-        if generation:
-            input_epoch = last_held_epoch["value"]
-        else:
-            last_user_input = loop.time()
-
-    rfb_filter = _DesktopInputFilter(_may_send_input, on_user_input=touch_user_input)
+    rfb_filter = _DesktopInputFilter(_may_send_input, on_user_input=None)
 
     view_change = {"value":False}
     activity_file = Path(profile_home) / "bot-desktop" / "activity"
@@ -383,43 +431,33 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
             await ws.send_bytes(chunk)  # awaiting the send is the backpressure toward Xvnc
 
     async def deliver_user_input(data: bytes, epoch: int) -> None:
-        from contextlib import contextmanager
-        from tools.bot_desktop import runtime
-        from tui_gateway.server import _session_profile_runtime_scope
-
-        @contextmanager
-        def pin():
-            with _session_profile_runtime_scope({"profile_home": profile_home}, hydrate_secrets=False):
-                lifecycle = runtime.managed_sandbox_lifecycle()
-                if lifecycle is None:
-                    raise RuntimeError("The Kubernetes sandbox stream target changed")
-                uid, _, container = generation.partition("|")
-                with lifecycle.pin_live_stream(uid, container) as admission:
-                    yield lifecycle, admission
-
         nonlocal last_user_input
+
+        def same_grant(lease):
+            return lease.epoch == epoch and _input_allowed(lease)
+
+        counts_as_use = data[0] in _USER_INPUT_TYPES
+        if not generation or not counts_as_use:
+            if await _write_authorized_input(writer, data, path, same_grant):
+                if counts_as_use:
+                    last_user_input = loop.time()
+                await writer.drain()
+            return
         try:
-            async with async_pin(pin()) as (lifecycle, admission):
-                path = _lease._path(profile_home)
-                with _lease._locked(path):
-                    current = _lease._read(path)
-                    deadline = _lease._deadline(current)
-                    if (not _owns_stream() or viewer_closed.is_set() or current.holder != _lease.HUMAN
-                            or current.viewer_id != viewer_id or current.epoch != epoch or deadline is None
-                            or deadline <= time.time()):
-                        return
-                    writer.write(data)
+            async with async_pin(_pin_screen_input(profile_home, generation)) as (lifecycle, admission):
+                if not await _write_authorized_input(writer, data, path, same_grant):
+                    return
                 last_user_input = loop.time()
-                await asyncio.to_thread(lifecycle.record_activity, *admission)
+                recorded = await asyncio.to_thread(lifecycle.record_activity, *admission)
                 try:
                     await asyncio.wait_for(writer.drain(), timeout=5)
                 finally:
-                    await asyncio.to_thread(lifecycle._finish, admission[0])
+                    if recorded:
+                        await asyncio.to_thread(lifecycle._finish, admission[0])
         except (OSError, RuntimeError):
             await ws.close(code=_CLOSE_DESKTOP_GONE, reason="sandbox screen generation changed")
 
     async def ws_to_rfb() -> None:
-        nonlocal input_epoch
         while True:
             message = await ws.receive()
             if message.get("type") == "websocket.disconnect":
@@ -434,17 +472,19 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
             if data is None:
                 await ws.close(code=_CLOSE_PROTOCOL, reason="RFB is binary")
                 return
+            current = _lease._read(path)
+            if (deadline := _lease._deadline(current)) is not None and deadline <= time.time():
+                await asyncio.to_thread(_lease.expire, profile_home, expected_epoch=current.epoch)
             try:
-                input_epoch = None
-                allowed = rfb_filter.feed(data)
+                frames = list(rfb_filter.ordered(data, lambda: last_held_epoch["value"]))
             except ValueError as exc:
                 await ws.close(code=_CLOSE_PROTOCOL, reason=str(exc)[:100])
                 return
-            if allowed:
-                if input_epoch is not None:
-                    await deliver_user_input(allowed, input_epoch)
+            for frame, epoch in frames:
+                if epoch is not None:
+                    await deliver_user_input(frame, epoch)
                 else:
-                    writer.write(allowed)
+                    writer.write(frame)
                     await writer.drain()  # backpressure toward the browser
 
     async def watch_eviction() -> None:
@@ -453,10 +493,10 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
 
     async def renew_human_control() -> None:
         while _owns_stream():
-            current = _lease.get(profile_home)
+            current = await asyncio.to_thread(_lease.get, profile_home)
             if (current.holder == _lease.HUMAN and current.viewer_id == viewer_id
                     and (info.get("surface")!="browser-window" or current.epoch==info["lease_epoch"])):
-                _lease.renew(viewer_id, expected_epoch=current.epoch, profile_key=profile_home)
+                await asyncio.to_thread(_lease.renew, viewer_id, expected_epoch=current.epoch, profile_key=profile_home)
                 _refresh_allowed(current)
             await asyncio.sleep(_lease.RENEW_INTERVAL_S)
 
@@ -499,7 +539,7 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
         if epoch is not None and _owns_stream():
             if viewer_closed.is_set() and not view_change["value"]:
                 if info.get("surface")=="browser-window":await _finish_browser_view(info,_commit_finish)
-                else:_lease.release(viewer_id, profile_key=profile_home, expected_epoch=epoch)
+                else:await asyncio.to_thread(_lease.release, viewer_id, profile_key=profile_home, expected_epoch=epoch)
             else:
                 # Give a dropped viewer a short reconnect grace. Expiration is persisted
                 # even if no later agent action reads the lease; restart uses its deadline.

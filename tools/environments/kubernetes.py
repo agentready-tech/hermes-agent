@@ -161,7 +161,7 @@ class KubernetesEnvironment(BaseEnvironment):
         if user:
             argv.extend(["runuser", "-u", user, "--"])
         if self.lifecycle:
-            admitted = self.lifecycle.current_admission()
+            admitted = None if self._probe_only else self.lifecycle.current_admission()
             if admitted and not expected_uid:
                 expected_uid = admitted[0]["uid"]
                 expected_container = admitted[0]["container_id"]
@@ -176,12 +176,14 @@ class KubernetesEnvironment(BaseEnvironment):
         return argv
 
     def _before_execute(self) -> None:
+        if self._probe_only:
+            return
         if self.lifecycle and self.lifecycle.current_admission():
             if not self._snapshot_ready:
                 with self._identity_lock:
                     if not self._snapshot_ready:
                         self.init_session()
-        elif not self._probe_only:
+        else:
             self.activate()
 
     def execute(self, command: str, cwd: str = "", **kwargs) -> dict:
@@ -193,7 +195,7 @@ class KubernetesEnvironment(BaseEnvironment):
         values, unset = resolve_passthrough_env()
         record = f"{self.get_temp_dir()}/hermes-kube-{uuid.uuid4().hex}.json"
         payload = frame(cmd_string, record, values, unset, login, stdin_data)
-        admitted = self.lifecycle.current_admission() if self.lifecycle else None
+        admitted = self.lifecycle.current_admission() if self.lifecycle and not self._probe_only else None
         # Keep the underlying exec client pinned if the foreground waiter exits early.
         identity = admitted[0] if admitted else self.kubernetes_identity
         argv = self.exec_prefix(require_current=True) + ["python3", "-c", RUN]

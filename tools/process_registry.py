@@ -1137,10 +1137,9 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         env["PYTHONUNBUFFERED"] = "1"
         return env
 
-    def _track_started(self, session: ProcessSession, reader_target, reader_name: str, extra_args=()) -> None:
+    def _track_started(self, session: ProcessSession, reader_target, reader_name: str, extra_args=(), *, checkpoint=True) -> None:
         """Register before the reader can publish completion, even for an exited child."""
         from contextvars import copy_context
-
         # Reader completion must retain the producer's multiplex profile scope.
         reader = threading.Thread(target=copy_context().run, args=(reader_target, session, *extra_args),
                                   daemon=True, name=reader_name)
@@ -1151,7 +1150,8 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             # ghost entry if the interpreter cannot start another thread.
             reader.start()
             self._running[session.id] = session
-        self._write_checkpoint()
+        if checkpoint:
+            self._write_checkpoint()
 
     def _spawn_local_pty(self, session: ProcessSession, safe_command: str, env_vars: dict) -> ProcessSession:
         """PTY spawn for interactive CLI tools (Codex, Claude Code, REPLs).

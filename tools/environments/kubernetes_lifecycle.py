@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager, ExitStack, nullcontext
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from dataclasses import asdict, dataclass, replace
 import json
 import logging
@@ -45,6 +45,13 @@ def admitted_identity():
     if admission and admission.root.parent == get_hermes_home():
         return admission.current()[0]
     return None
+
+
+def detached_sandbox_context():
+    """Keep the owning profile when starting a service that outlives this operation."""
+    context = copy_context()
+    context.run(_admitted.set, None)
+    return context
 
 
 class _Operation:
@@ -264,7 +271,7 @@ class SandboxLifecycle:
     def _disarm(self, uid: str, container_id: str = "") -> None:
         from tools.bot_desktop import lease
 
-        lease.release(profile_key=str(self.home))
+        lease.release(profile_key=str(self.home), blocking=False)
         self._write_idle(IdleState(uid=uid, container_id=container_id))
         logger.info("Kubernetes sandbox generation reconciled (%s)", self.namespace)
 
@@ -329,13 +336,24 @@ class SandboxLifecycle:
         admission = _admitted.get()
         return admission.child_fd() if admission and admission.root == self.root else nullcontext(())
 
-    def record_activity(self, identity: dict, fd: int) -> None:
+    def record_activity(self, identity: dict, fd: int) -> bool:
         import fcntl
         from tools.environments.kubernetes_pins import retain_for_turn
 
         with self._lock("transition.lock", fcntl.LOCK_EX):
+            state = self._read_idle()
+            if (state.phase == "replacing" or (state.uid and state.uid != identity["uid"])
+                    or (state.container_id and state.container_id != identity["container_id"])):
+                return False
+            try:
+                current = self._ready_identity(self._pod())
+            except EnvironmentConnectionError:
+                return False
+            if (current["uid"], current["container_id"]) != (identity["uid"], identity["container_id"]):
+                return False
             self._arm(identity)
             retain_for_turn(self, identity, fd)
+            return True
 
     @contextmanager
     def pin_live_stream(self, uid: str, container_id: str):

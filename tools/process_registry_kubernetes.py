@@ -17,6 +17,8 @@ from tools.environments.base import EnvironmentConnectionError
 if TYPE_CHECKING:
     from tools.process_registry import ProcessSession
 
+_SUPERVISOR_REGISTRATION_SECONDS = 5
+
 # The supervisor registers itself before invoking the user's command. A reaper
 # checking an ambiguous spawn can close the same token under the same lock.
 _REMOTE = """
@@ -131,7 +133,7 @@ class SandboxJob:
             if not path.exists():
                 return
             state = lifecycle._read_idle()
-            if state.phase == "armed" and state.uid == self.uid:
+            if state.phase == "armed" and (state.uid, state.container_id) == (self.uid, self.container_id):
                 lifecycle._write_idle(replace(state, last_used_at=time.time()))
             path.unlink()
 
@@ -180,10 +182,16 @@ def launch(session, env, command, prefix, timeout):
         session.sandbox_job = job
         session.sandbox_lifecycle = lifecycle
         # The intent survives timeout, worker death and failure to capture the remote PID.
-        env.execute(shlex.join(["python3", "-c", _REMOTE, "launch", prefix, _REMOTE, command]),
-                    cwd=session.cwd or "", timeout=timeout, rewrite_compound_background=False)
+        result = env.execute(shlex.join(["python3", "-c", _REMOTE, "launch", prefix, _REMOTE, command]),
+                             cwd=session.cwd or "", timeout=timeout, rewrite_compound_background=False)
         try:
-            session.pid = job.probe(lifecycle, "poll")["pid"]
+            mode = "reconcile" if result.get("returncode") != 0 else "poll"
+            status = job.probe(lifecycle, mode)
+            session.pid = status["pid"]
+            if mode == "reconcile" and not status["pending"] and session.pid is None:
+                job.settle(lifecycle)
+                session.mark_exited(result.get("returncode") or -1, "failed_start", "failed_start")
+                session.output_buffer = "The Kubernetes background supervisor could not start"
         except (OSError, ValueError, KeyError, subprocess.SubprocessError, EnvironmentConnectionError):
             pass
     return job
@@ -198,11 +206,14 @@ class ProcessSandboxMixin:
                 session.mark_exited(-1, "failed_start", "failed_start")
                 session.output_buffer = "The Kubernetes background command could not be admitted"
                 return session
+        if session.exited:
+            return session
         self._track_started(session, self._kubernetes_job_poller, f"proc-poller-{session.id}")
         return session
 
     def _kubernetes_job_poller(self, session):
         job, lifecycle = session.sandbox_job, session.sandbox_lifecycle
+        registration_deadline = time.monotonic() + _SUPERVISOR_REGISTRATION_SECONDS
         offset = 0
         while not session.exited:
             time.sleep(2)
@@ -214,14 +225,20 @@ class ProcessSandboxMixin:
                 if not job.matches(lifecycle._ready_identity(pod)):
                     self._finish_exited(session, -1, reason="lost", source="backend_lost")
                     return
-                status = job.probe(lifecycle, "poll")
+                mode = ("reconcile" if session.pid is None
+                        and time.monotonic() >= registration_deadline else "poll")
+                status = job.probe(lifecycle, mode)
+                session.pid = status["pid"]
+                if session.pid is None and not status["pending"]:
+                    job.settle(lifecycle)
+                    self._finish_exited(session, status["code"], reason="failed_start", source="failed_start")
+                    return
                 raw = job.output(lifecycle, self._log_delta_command(shlex.quote(job.prefix + ".log"), offset))
                 header, _, delta = raw.partition("\n")
                 if header:
                     offset = int(header.split()[0])
                     if delta:
                         self._ingest_output(session, delta, unless_exited=True)
-                session.pid = status["pid"]
                 if not status["pending"] and not status["running"]:
                     job.settle(lifecycle)
                     self._finish_exited(session, status["code"])

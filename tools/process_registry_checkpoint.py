@@ -73,28 +73,28 @@ class ProcessCheckpointMixin:
         """On gateway startup, probe PIDs from the checkpoint file; returns how many
         were recovered as detached sessions."""
         from tools.process_registry import (
-            ProcessSession, _CHECKPOINT_FIELDS, _checkpoint_path,
-            _CHECKPOINT_DEFAULTS, _WATCHER_ROUTE_KEYS, _stop_systemd_unit,
+            ProcessSession, _CHECKPOINT_FIELDS, _checkpoint_path, _CHECKPOINT_DEFAULTS, _stop_systemd_unit,
         )
         from tools.process_registry_output_log import adoptable_log
 
-        recovered = self._recover_kubernetes_jobs()
-        checkpoint_path = _checkpoint_path()
-        if not checkpoint_path.exists():
-            return recovered
         try:
-            entries = json.loads(checkpoint_path.read_text(encoding="utf-8-sig"))
-        except Exception:
-            return recovered
+            entries = json.loads(_checkpoint_path().read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            entries = []
+        if not isinstance(entries, list):
+            entries = []
+        entries = {entry["session_id"]: entry for entry in entries
+                   if isinstance(entry, dict) and isinstance(entry.get("session_id"), str)}
+        sessions = list(self._recover_kubernetes_jobs(entries))
         unresolved_scope_entries: list[dict[str, Any]] = []
-        for entry in entries:
+        for entry in entries.values():
             pid, pid_scope = entry.get("pid"), entry.get("pid_scope", "host")
             if not pid:
                 continue
             # The registry is process-global, so every profile's checkpoint carries every live
             # process; a multiplexer recovering several homes must adopt each session once.
             with self._lock:
-                already_tracked = entry.get("session_id") in self._running
+                already_tracked = entry["session_id"] in self._running or entry["session_id"] in self._finished
             if already_tracked:
                 continue
             if pid_scope != "host":  # in-sandbox PIDs mean nothing once the env handle is gone
@@ -137,44 +137,56 @@ class ProcessCheckpointMixin:
             # (and recorded exit) outlives its spawner, so tail it from the start.
             fields["output_log"] = log
             session = ProcessSession(id=entry["session_id"], detached=True, **fields)
-            if session.output_log:
-                self._track_started(session, self._log_reader_loop, f"proc-log-reader-{session.id}")
-            else:
-                with self._lock:
-                    self._running[session.id] = session
-            recovered += 1
+            sessions.append(session)
             logger.info("Recovered detached process: %s (pid=%d)", session.command[:60], pid)
-            # Re-enqueue watcher so gateway can resume notifications
-            if session.watcher_interval > 0:
-                self.pending_watchers.append({
-                    "session_id": session.id,
-                    "check_interval": session.watcher_interval,
-                    "session_key": session.session_key,
-                    **{key: getattr(session, f"watcher_{key}") for key in _WATCHER_ROUTE_KEYS},
-                    "notify_on_complete": session.notify_on_complete,
-                    "parent_session_id": session.parent_session_id,
-                })
-        self._write_checkpoint(extra_entries=unresolved_scope_entries)
-        return recovered
+        return self._resume_checkpoint_sessions(sessions, unresolved_scope_entries)
 
-    def _recover_kubernetes_jobs(self) -> int:
+    def _resume_checkpoint_sessions(self, sessions, unresolved_scope_entries) -> int:
+        from tools.process_registry import _WATCHER_ROUTE_KEYS
+
+        recovered = []
+        with self._lock:
+            for session in sessions:
+                if session.id in self._running or session.id in self._finished:
+                    continue
+                self._running[session.id] = session
+                recovered.append(session)
+                if session.watcher_interval > 0:
+                    self.pending_watchers.append({
+                        "session_id": session.id,
+                        "check_interval": session.watcher_interval,
+                        "session_key": session.session_key,
+                        **{key: getattr(session, f"watcher_{key}") for key in _WATCHER_ROUTE_KEYS},
+                        "notify_on_complete": session.notify_on_complete,
+                        "parent_session_id": session.parent_session_id,
+                    })
+        self._write_checkpoint(extra_entries=unresolved_scope_entries)
+        for session in recovered:
+            if session.sandbox_job:
+                self._track_started(session, self._kubernetes_job_poller, f"proc-poller-{session.id}", checkpoint=False)
+            elif session.output_log:
+                self._track_started(session, self._log_reader_loop, f"proc-log-reader-{session.id}", checkpoint=False)
+        return len(recovered)
+
+    def _recover_kubernetes_jobs(self, entries):
         from hermes_constants import get_hermes_home
         from tools.environments.network_transport import on_demand_sandbox_lifecycle
-        from tools.process_registry import ProcessSession
+        from tools.process_registry import ProcessSession, _WATCHER_ROUTE_KEYS
         from tools.process_registry_kubernetes import jobs
 
         if not any((get_hermes_home() / "kubernetes-sandbox").glob("job-proc_*.json")):
-            return 0
+            return
         lifecycle = on_demand_sandbox_lifecycle()
         if lifecycle is None or not lifecycle.recreates_pod:
-            return 0
-        recovered = 0
+            return
         for job in jobs(lifecycle):
-            with self._lock:
-                if job.id in self._running or job.id in self._finished:
-                    continue
-            session = ProcessSession(id=job.id, detached=True, pid_scope="sandbox",
-                                     sandbox_job=job, sandbox_lifecycle=lifecycle, **job.session)
-            self._track_started(session, self._kubernetes_job_poller, f"proc-poller-{job.id}")
-            recovered += 1
-        return recovered
+            old = entries.pop(job.id, {})
+            metadata = dict(job.session)
+            if old.get("pid_scope") == "sandbox":
+                for field in ("watcher_interval", "notify_on_complete", "session_key", "parent_session_id",
+                              "watch_patterns", "heartbeat_seconds", "completion_output_chars",
+                              *(f"watcher_{key}" for key in _WATCHER_ROUTE_KEYS)):
+                    if field in old:
+                        metadata[field] = old[field]
+            yield ProcessSession(id=job.id, detached=True, pid_scope="sandbox",
+                                 sandbox_job=job, sandbox_lifecycle=lifecycle, **metadata)

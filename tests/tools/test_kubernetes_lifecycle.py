@@ -818,3 +818,254 @@ def test_bound_rfb_input_cannot_enter_replacing_generation(managed_sandbox, monk
     with pytest.raises(EnvironmentConnectionError, match="stream generation changed"):
         with lifecycle.pin_live_stream(identity["uid"], identity["container_id"]):
             pytest.fail("the old WebSocket must not dispatch input once replacement is reserved")
+
+
+@pytest.fixture
+def managed_environment(managed_sandbox, monkeypatch):
+    from tools.environments import kubernetes
+
+    lifecycle, _, _, _ = managed_sandbox
+    monkeypatch.setenv("HERMES_HOME", str(lifecycle.home))
+    monkeypatch.setattr(kubernetes, "locate_command", lambda _: SimpleNamespace(command=[lifecycle.executable]))
+    monkeypatch.setattr("tools.environments.kubernetes_lifecycle.SandboxLifecycle", lambda *_: lifecycle)
+
+    def environment(*, probe_only=False):
+        return kubernetes.KubernetesEnvironment(lifecycle.namespace, "sandbox-0", "sandbox",
+                                                 idle_seconds=300, probe_only=probe_only)
+    return environment
+
+
+def test_terminal_foreground_keeps_result_and_never_replays_after_idle_write_fails(
+        managed_sandbox, managed_environment, monkeypatch, caplog):
+    from tools import terminal_tool
+    from tools.environments.base import BaseEnvironment
+
+    lifecycle, _, _, _ = managed_sandbox
+    effects = []
+    command = "synthetic high-impact command"
+    env = managed_environment()
+
+    def execute(self, submitted, cwd, **kwargs):
+        effects.append(submitted)
+        return {"returncode": 0, "output": "effect committed"}
+
+    write = lifecycle._write_idle
+    failed = []
+
+    def fail_one_completion(state):
+        if effects and not failed:
+            failed.append(True)
+            raise OSError(command)
+        write(state)
+
+    monkeypatch.setattr(BaseEnvironment, "execute", execute)
+    monkeypatch.setattr(lifecycle, "_write_idle", fail_one_completion)
+    monkeypatch.setattr(terminal_tool, "finalize_foreground_result", lambda **kw: json.dumps(kw["result"]))
+    monkeypatch.setattr(terminal_tool.time, "sleep", lambda _: None)
+    plan = terminal_tool._ExecPlan({}, "kubernetes", "foreground", "", "/workspace", None, 10)
+    result = terminal_tool._run_foreground(
+        command, env, plan, task_id=None, session_id=None, session_key="round-two",
+        workdir=None, approval_note=None, clear_interrupt=False, metered=False,
+    )
+
+    assert failed
+    assert effects == [command]
+    assert json.loads(result) == {"returncode": 0, "output": "effect committed"}
+    assert command not in caplog.text
+
+
+def test_reaper_releases_transition_lock_if_desktop_lease_is_busy(managed_sandbox, monkeypatch):
+    import fcntl
+
+    lifecycle, state, pod, now = managed_sandbox
+    home = str(lifecycle.home)
+    with lifecycle.active():
+        pass
+    grant = lease.acquire("viewer", profile_key=home)
+    monkeypatch.setattr("tools.environments.kubernetes_lifecycle.subprocess.run",
+                        lambda *_a, **_kw: SimpleNamespace(returncode=0, stderr=""))
+    now[0] += 301
+    assert lifecycle.stop_if_idle()
+    state["pod"] = pod("replacement")
+
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        with lease._locked(lease._path(home)):
+            assert worker.submit(lifecycle.stop_if_idle).result(timeout=1) is False
+            assert lifecycle._read_idle().phase == "replacing"
+            with lifecycle._lock("transition.lock", fcntl.LOCK_EX | fcntl.LOCK_NB):
+                assert lifecycle._read_idle().uid != "replacement"
+    assert not lifecycle.stop_if_idle()
+    assert lifecycle._read_idle().phase == "disarmed"
+    assert lifecycle._read_idle().uid == "replacement"
+    current = lease.get(home)
+    assert current.holder == lease.AGENT and current.epoch > grant.epoch
+
+
+@pytest.mark.parametrize("replace_uid", [True, False], ids=["different-pod", "same-pod-new-container"])
+def test_late_stream_activity_cannot_overwrite_the_current_generation(managed_sandbox, replace_uid):
+    lifecycle, state, pod, now = managed_sandbox
+    with lifecycle.active() as (old, _):
+        pass
+    with lifecycle.pin_live_stream(old["uid"], old["container_id"]) as late:
+        state["pod"] = pod("replacement" if replace_uid else old["uid"])
+        state["pod"]["status"]["containerStatuses"][0]["containerID"] = "containerd://new-container"
+        now[0] += 10
+        with lifecycle.active():
+            pass
+        armed = lifecycle._read_idle()
+        assert armed.phase == "armed" and armed.container_id == "containerd://new-container"
+        now[0] += 15
+        assert not lifecycle.record_activity(*late)
+        assert lifecycle._read_idle() == armed
+
+
+@pytest.mark.asyncio
+async def test_mcp_server_start_reconnects_stdio_after_first_admission_ends(
+        managed_sandbox, managed_environment, monkeypatch):
+    import asyncio
+
+    from tools.mcp_sandbox_stdio import remote_parameters
+    from tools.mcp_tool import MCPServerTask
+
+    lifecycle, state, pod, now = managed_sandbox
+    reconnect = asyncio.Event()
+    commands = []
+
+    async def run(task, config):
+        commands.append(remote_parameters(managed_environment(probe_only=True), config, {})[0])
+        task._ready.set()
+        await reconnect.wait()
+        commands.append(remote_parameters(managed_environment(probe_only=True), config, {})[0])
+        assert lifecycle.current_admission() is None
+
+    monkeypatch.setattr(MCPServerTask, "run", run)
+    server = MCPServerTask("stdio-after-recycle")
+    with lifecycle.active() as (old, _):
+        await asyncio.wait_for(server.start({"command": "/usr/bin/server"}), 2)
+        assert f'{old["uid"]}|{old["container_id"]}' in commands[0]
+
+    monkeypatch.setattr("tools.environments.kubernetes_lifecycle.subprocess.run",
+                        lambda *_a, **_kw: SimpleNamespace(returncode=0, stderr=""))
+    now[0] += 301
+    assert lifecycle.stop_if_idle()
+    state["pod"] = pod("replacement")
+    assert not lifecycle.stop_if_idle()
+    reconnect.set()
+    await asyncio.wait_for(server._task, 2)
+    assert "replacement|containerd://replacement" in commands[1]
+    assert lifecycle._read_idle().phase == "disarmed"
+
+
+def test_turn_release_touches_the_latest_container_in_the_same_pod(managed_sandbox, monkeypatch):
+    from tools.environments.kubernetes_pins import sandbox_pin_scope
+
+    lifecycle, state, _, now = managed_sandbox
+    monkeypatch.setenv("HERMES_HOME", str(lifecycle.home))
+    with sandbox_pin_scope(independent=True):
+        with lifecycle.active() as (first, _):
+            pass
+        now[0] += 30
+        state["pod"]["status"]["containerStatuses"][0]["containerID"] = "containerd://new-container"
+        with lifecycle.active() as (second, _):
+            pass
+        assert second["uid"] == first["uid"] and second["container_id"] != first["container_id"]
+        now[0] += 301
+        assert not lifecycle.stop_if_idle()
+        assert lifecycle._read_idle().last_used_at < now[0]
+    assert lifecycle._read_idle().last_used_at == now[0]
+    assert lifecycle._read_idle().container_id == second["container_id"]
+    assert not lifecycle.stop_if_idle()
+
+
+def test_checkpoint_recovers_live_host_without_log_alongside_sandbox_job(
+        managed_sandbox, monkeypatch):
+    from dataclasses import asdict
+
+    from tools.process_registry import ProcessRegistry, ProcessSession, _checkpoint_path
+    from tools.process_registry_kubernetes import SandboxJob
+
+    lifecycle, _, _, now = managed_sandbox
+    monkeypatch.setenv("HERMES_HOME", str(lifecycle.home))
+    monkeypatch.setattr("tools.environments.network_transport.on_demand_sandbox_lifecycle", lambda: lifecycle)
+    writer = ProcessRegistry()
+    host = ProcessSession(id="proc_host", command="host child", pid=os.getpid(),
+                          started_at=now[0], task_id="host-task", pid_scope="host")
+    sandbox_id = "proc_123456789abc"
+    sandbox_session = ProcessSession(id=sandbox_id, command="sandbox child", pid=42,
+                                     pid_scope="sandbox", started_at=now[0], task_id="sandbox-task",
+                                     watcher_interval=17, watcher_chat_id="room",
+                                     notify_on_complete=True, watch_patterns=["complete"])
+    writer._running.update({host.id: host, sandbox_id: sandbox_session})
+    writer._write_checkpoint()
+    with lifecycle.active() as (identity, _):
+        job = SandboxJob(sandbox_id, identity["uid"], identity["container_id"],
+                         f"/tmp/hermes_bg_{sandbox_id}", dict(
+                             command=sandbox_session.command, task_id="sandbox-task", started_at=now[0]))
+        lifecycle._write_private_json(lifecycle.root / job.path, asdict(job))
+
+    recovered = ProcessRegistry()
+    checkpoint_at_poller_start = []
+    monkeypatch.setattr(recovered, "_kubernetes_job_poller", lambda _: checkpoint_at_poller_start.extend(
+        json.loads(_checkpoint_path().read_text())))
+    assert recovered.recover_from_checkpoint() == 2
+    recovered._running[sandbox_id]._reader_thread.join(timeout=2)
+    assert {entry["session_id"] for entry in checkpoint_at_poller_start} == {host.id, sandbox_id}
+    assert recovered.poll(host.id)["status"] == "running"
+    assert not recovered._running[host.id].output_log
+    assert recovered._running[sandbox_id].watch_patterns == ["complete"]
+    assert recovered.pending_watchers[0]["session_id"] == sandbox_id
+    assert recovered.pending_watchers[0]["chat_id"] == "room"
+    assert recovered.pending_watchers[0]["notify_on_complete"]
+    assert {entry["session_id"] for entry in json.loads(_checkpoint_path().read_text())} == {host.id, sandbox_id}
+
+
+@pytest.mark.parametrize("returncode", [71, 0], ids=["wrapper-failed", "registration-deadline"])
+def test_spawn_without_supervisor_settles_while_turn_pin_is_held(
+        managed_sandbox, managed_environment, monkeypatch, tmp_path, returncode):
+    import shlex
+    import subprocess
+
+    from tools.environments.kubernetes_pins import sandbox_pin_scope
+    from tools.process_registry import ProcessRegistry
+    from tools.process_registry_kubernetes import SandboxJob, _REMOTE
+
+    lifecycle, _, _, now = managed_sandbox
+    env = managed_environment()
+    registry = ProcessRegistry()
+    modes = []
+    token = tmp_path / "remote-token"
+
+    def probe(job, lifecycle, mode):
+        modes.append(mode)
+        return json.loads(subprocess.check_output([sys.executable, "-c", _REMOTE, mode, str(token)],
+                                                  timeout=2))
+
+    poller_started, continue_poller = Event(), Event()
+
+    def sleep(_):
+        poller_started.set()
+        continue_poller.wait(2)
+
+    monkeypatch.setattr("tools.process_registry_kubernetes.time", SimpleNamespace(
+        monotonic=lambda: now[0], sleep=sleep))
+    monkeypatch.setattr(env, "execute", lambda *_, **_kw: {"returncode": returncode})
+    monkeypatch.setattr(SandboxJob, "probe", probe)
+    monkeypatch.setattr(SandboxJob, "output", lambda *_: "")
+
+    with sandbox_pin_scope(independent=True):
+        session = registry.spawn_via_env(env, "fixture background", cwd="/workspace")
+        if not returncode:
+            assert poller_started.wait(2)
+        now[0] += 301
+        assert not lifecycle.stop_if_idle()
+        continue_poller.set()
+        if session._reader_thread is not None:
+            session._reader_thread.join(3)
+        assert session.exited and session.completion_reason == "failed_start"
+        assert session.exit_code == (returncode or -1)
+        assert modes == (["reconcile"] if returncode else ["poll", "reconcile"])
+        assert not (lifecycle.root / session.sandbox_job.path).exists()
+        effect = tmp_path / "late-effect"
+        subprocess.run([sys.executable, "-c", _REMOTE, "supervise", str(token),
+                        "touch " + shlex.quote(str(effect))], check=True, timeout=2)
+        assert not effect.exists()

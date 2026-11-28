@@ -23,7 +23,7 @@ class SandboxPinScope:
     def retain(self, lifecycle, identity, fd):
         if self.home != lifecycle.home.resolve():
             return
-        key = (lifecycle.workload, identity["uid"])
+        key = (lifecycle.workload, identity["uid"], identity["container_id"])
         with self.lock:
             if not self.closed and key not in self.pins:
                 self.pins[key] = (lifecycle, identity, os.dup(fd))

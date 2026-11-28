@@ -158,3 +158,118 @@ def test_no_bridge_task_or_socket_outlives_the_bridge():
     with tempfile.TemporaryDirectory() as home:
         leftover = asyncio.run(_run(home))
     assert leftover == set(), [t.get_coro() for t in leftover]
+
+
+@pytest.fixture
+def managed_bridge(monkeypatch, tmp_path):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from tools.bot_desktop import runtime
+
+    handshake = b"RFB 003.008\n\x01\x01"
+    update = b"\x03" + b"\0" * 9
+    paste = b"\x06\0\0\0\0\0\0\x03abc"
+    other_update = b"\x03\x01" + b"\0" * 8
+    lease.acquire("viewer", profile_key=str(tmp_path))
+    written, activity = [], []
+    hooks = SimpleNamespace(before_pin=lambda: None)
+
+    class Ws(_Ws):
+        def __init__(self):
+            super().__init__(1000)
+            self.messages = iter((handshake + update + paste + other_update,))
+
+        async def receive(self):
+            chunk = next(self.messages, None)
+            if chunk is not None:
+                return {"type": "websocket.receive", "bytes": chunk}
+            return await super().receive()
+
+    class Writer:
+        def write(self, frame):
+            written.append(frame)
+
+        async def drain(self):
+            pass
+
+        def close(self):
+            pass
+
+        async def wait_closed(self):
+            pass
+
+    writer = Writer()
+
+    async def open_rfb(*_, **_kw):
+        return asyncio.StreamReader(), writer, None
+
+    @contextmanager
+    def pin(uid, container_id):
+        hooks.before_pin()
+        yield {"uid": uid, "container_id": container_id}, 0
+
+    monkeypatch.setattr(display, "_open_rfb", open_rfb)
+    lifecycle = SimpleNamespace(pin_live_stream=pin, _finish=lambda _: None,
+                                record_activity=lambda *_: activity.append(True) or True)
+    monkeypatch.setattr(runtime, "managed_sandbox_lifecycle", lambda: lifecycle)
+    monkeypatch.setattr(display, "_desktop_viewer_idle_seconds", lambda _: 0)
+    monkeypatch.setattr(lease, "renew", lambda *_a, **_k: True)
+
+    async def bridge():
+        await display._bridge(Ws(), {"hermes_home": str(tmp_path), "viewer_id": "viewer",
+                                     "sandbox_generation": "u0|c0"})
+
+    return SimpleNamespace(bridge=bridge, hooks=hooks, written=written, activity=activity,
+                           head=handshake + update, paste=paste, end=other_update, home=str(tmp_path))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hand_back", [False, True])
+async def test_mixed_rfb_chunk_delivers_service_frames_even_when_lease_epoch_changes(managed_bridge, hand_back):
+    fixture = managed_bridge
+    if hand_back:
+        fixture.hooks.before_pin = lambda: lease.release("viewer", profile_key=fixture.home)
+    await asyncio.wait_for(fixture.bridge(), 2)
+    assert b"".join(fixture.written) == fixture.head + (b"" if hand_back else fixture.paste) + fixture.end
+    assert fixture.activity == ([] if hand_back else [True])
+
+
+@pytest.mark.asyncio
+@pytest.mark.platforms("posix")
+async def test_rfb_lease_flock_does_not_stall_the_event_loop(managed_bridge, monkeypatch):
+    from threading import Event, Thread
+
+    fixture = managed_bridge
+    waiting = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    actual_lock = lease._locked
+    held, release, unlocked = Event(), Event(), Event()
+
+    def hold_grant():
+        with actual_lock(lease._path(fixture.home)):
+            held.set()
+            release.wait(3)
+        unlocked.set()
+
+    holder = Thread(target=hold_grant, daemon=True)
+    holder.start()
+    assert await asyncio.to_thread(held.wait, 2)
+
+    class ObservedLock(actual_lock):
+        def __enter__(self):
+            loop.call_soon_threadsafe(waiting.set)
+            return super().__enter__()
+
+    monkeypatch.setattr(lease, "_locked", ObservedLock)
+    bridge = asyncio.create_task(fixture.bridge())
+    try:
+        await asyncio.wait_for(waiting.wait(), 2)
+        assert not unlocked.is_set()
+        assert fixture.written == [fixture.head]
+        assert fixture.activity == []
+    finally:
+        release.set()
+        await asyncio.wait_for(bridge, 2)
+        holder.join(1)
+    assert fixture.written == [fixture.head, fixture.paste, fixture.end]
+    assert fixture.activity == [True]

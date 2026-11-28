@@ -564,7 +564,9 @@ class MCPServerRunMixin:
 
     async def start(self, config: dict):
         """Create the background Task and wait until ready (or failed)."""
-        self._task = asyncio.ensure_future(self.run(config))
+        from tools.environments.kubernetes_lifecycle import detached_sandbox_context
+
+        self._task = asyncio.create_task(self.run(config), context=detached_sandbox_context())
         try:
             await self._ready.wait()
         except asyncio.CancelledError:
