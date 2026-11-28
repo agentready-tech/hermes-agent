@@ -16,7 +16,7 @@ from hermes_runtime.standalone.panel_agy_login import GeminiSubscriptions, VIEWE
 from providers.agy_policy import AgyError, PROVIDER as AGY_PROVIDER, is_agy, valid_model_id
 
 from providers.opencode_go import CAPABILITY as GO_CAPABILITY, KEY_ENV as GO_KEY_ENV, PROVIDER as GO_PROVIDER
-from providers.opencode_go import valid_api_key, valid_model_id as valid_go_model_id
+from providers.opencode_go import managed_panel_route, valid_api_key, valid_model_id as valid_go_model_id
 
 CLAUDE = "claude-subscription-directsdk-experimental"
 PROVIDERS = {"claude": CLAUDE, "openai": "openai-codex", "gemini": AGY_PROVIDER, GO_PROVIDER: GO_PROVIDER}
@@ -178,7 +178,7 @@ class Subscriptions:
 
     def status(self, viewer=None, *, go_opted_in=False):
         config = self._config()
-        managed = self._managed_route(config)
+        managed = managed_panel_route(config)
         model = config.get("model", {})
         selected = ("gemini" if is_agy(model.get("provider")) else next(
             (name for name, provider in PROVIDERS.items() if model.get("provider") == provider), "managed"))
@@ -203,15 +203,6 @@ class Subscriptions:
             "managedFallback": selected not in {"gemini", GO_PROVIDER} and managed is not None and any(
                 row.get("base_url") == managed.get("base_url") for row in config.get("fallback_providers", []) if isinstance(row, dict)),
             "providers": providers}
-
-    def _managed_route(self, config):
-        saved = config.get("autonomous", {}).get("panel", {}).get("managed_inference")
-        route = saved or config.get("model", {})
-        panel = config.get("autonomous", {}).get("panel", {})
-        expected = panel.get("url", "").rstrip("/") + "/app/api/agents/" + panel.get("environment_id", "") + "/inference/v1"
-        if route.get("provider") != "custom" or route.get("base_url") != expected or route.get("key_env") != "AGENTSEE_INFERENCE_KEY":
-            return None
-        return route
 
     def start(self, provider):
         with self.lock:
@@ -329,7 +320,7 @@ class Subscriptions:
 
         with self.lock, config_write_lock(self.home / "config.yaml"):
             config = self._config()
-            managed = copy.deepcopy(self._managed_route(config))
+            managed = copy.deepcopy(managed_panel_route(config))
             if managed is None and (provider in {"managed", "gemini", GO_PROVIDER} or managed_fallback):
                 raise SubscriptionError("Подписки доступны для сотрудников с базовым инференсом agentsee.")
             if provider != "managed":
@@ -351,7 +342,9 @@ class Subscriptions:
                     "model": managed["default"]}] if managed_fallback and provider != "managed" else []
             previous_ticket = read_selection(self.home, config)
             leaving_gemini = provider != "gemini" and (is_agy((config.get("model") or {}).get("provider")) or previous_ticket)
-            if self.auth.gateway_owned or provider == "gemini" or leaving_gemini:
+            if self.auth.gateway_owned or provider in {"gemini", GO_PROVIDER} or leaving_gemini or (
+                (config.get("model") or {}).get("provider") == GO_PROVIDER
+            ):
                 panel["model_selection_revision"] = secrets.token_hex(16)
             revision = panel.get("model_selection_revision")
             if agy_authority is not None and (self.gemini.connected() is not agy_authority

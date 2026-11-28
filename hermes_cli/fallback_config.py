@@ -131,7 +131,11 @@ def get_fallback_chain(config: dict[str, Any] | None) -> list[dict[str, Any]]:
     provider/model/base_url route as an earlier entry. The returned list always contains fresh dict
     copies.
     """
+    from providers.opencode_go import is_panel_go_route
+
     config = config or {}
+    if is_panel_go_route(config):
+        return []
     chain: list[dict[str, Any]] = []
     seen: set[tuple[str, str, str]] = set()
     for key in ("fallback_providers", "fallback_model"):

@@ -147,7 +147,8 @@ def _resolve_aux_verify(base_url: Optional[str]) -> Any:
     try:
         from agent.ssl_verify import resolve_httpx_verify
         from hermes_cli.config import get_custom_provider_tls_settings, load_config_readonly
-        tls = get_custom_provider_tls_settings(str(base_url or ""), config=load_config_readonly())
+        from providers.opencode_go import is_panel_go_endpoint
+        tls = {} if is_panel_go_endpoint(base_url) else get_custom_provider_tls_settings(str(base_url or ""), config=load_config_readonly())
         return resolve_httpx_verify(
             ca_bundle=tls.get("ssl_ca_cert"), ssl_verify=tls.get("ssl_verify"), base_url=str(base_url or ""))
     except Exception:
@@ -1018,6 +1019,9 @@ def _to_openai_base_url(base_url: str) -> str:
 
 def _load_pool_with_credentials(provider: str, note: str = "") -> Optional[Any]:
     """``load_pool(provider)`` when it has credentials, else None (never raises)."""
+    from providers.opencode_go import uses_panel_go_credentials
+    if uses_panel_go_credentials(provider):
+        return None
     try:
         pool = load_pool(provider)
     except Exception as exc:
@@ -2241,7 +2245,8 @@ def _endpoint_default_headers(
         headers = dict(hermes_xai_default_headers())
     else:
         headers = _profile_default_headers(provider) or {}
-    return _apply_user_default_headers(headers or None) or None
+    from providers.opencode_go import is_panel_go_endpoint
+    return headers if is_panel_go_endpoint(base_url) else _apply_user_default_headers(headers or None) or None
 
 
 def _profile_default_headers(provider: str) -> Optional[dict]:
@@ -3619,6 +3624,9 @@ def _pool_cache_hint(provider: str, *, main_runtime: Optional[dict[str, Any]] = 
     if normalized == "auto":
         runtime = _normalize_main_runtime(main_runtime)
         normalized = _normalize_aux_provider(runtime.get("provider") or _read_main_provider())
+    from providers.opencode_go import profile_go_key, uses_panel_go_credentials
+    if uses_panel_go_credentials(normalized):
+        return f"panel-go:{_runtime_cache_discriminator('api_key', profile_go_key())}"
     if normalized in {"", "auto", "custom"}:
         return ""
     pool = _load_pool_with_credentials(normalized, " (cache hint)")
@@ -3709,6 +3717,9 @@ def _recover_provider_pool(provider: str, exc: Exception, *, failed_api_key: str
     another process already rotated (current() would be None).
     """
     normalized = _normalize_aux_provider(provider)
+    from providers.opencode_go import uses_panel_go_credentials
+    if uses_panel_go_credentials(normalized):
+        return False
     try:
         pool = load_pool(normalized)
     except Exception as load_exc:
@@ -5362,38 +5373,6 @@ def _resolve_external_process_branch(req: _ResolveRequest, creds: dict[str, Any]
     return None, None
 
 
-def _resolve_registry_branch(req: _ResolveRequest) -> _ResolveResult:
-    """PROVIDER_REGISTRY providers, dispatched on ``auth_type``; unknown providers log once."""
-    provider = req.provider
-    try:
-        from hermes_cli.auth import (
-            PROVIDER_REGISTRY, resolve_api_key_provider_credentials,
-            resolve_external_process_provider_credentials,
-        )
-    except ImportError:
-        logger.debug("hermes_cli.auth not available for provider %s", provider)
-        return None, None
-    pconfig = PROVIDER_REGISTRY.get(provider)
-    if pconfig is None:
-        _log_once_debug(_LOGGED_UNKNOWN_PROVIDER_KEYS, provider,
-                        "resolve_provider_client: unknown provider %r", provider)
-        return None, None
-    auth_type = pconfig.auth_type
-    if auth_type == "api_key":
-        return _resolve_api_key_branch(req, pconfig, resolve_api_key_provider_credentials)
-    if auth_type == "external_process":
-        return _resolve_external_process_branch(req, resolve_external_process_provider_credentials(provider))
-    from agent.auxiliary_client_registry import REGISTRY_AUTHTYPE_ARMS
-    arm = REGISTRY_AUTHTYPE_ARMS.get(auth_type)
-    if arm is not None:
-        return arm(req)
-    # The first occurrence surfaces a real schema-drift bug; per-call retries stay silent.
-    _log_once_debug(_LOGGED_UNHANDLED_AUTHTYPE_KEYS, (auth_type, provider),
-                    "resolve_provider_client: unhandled auth_type %s for %s",
-                    auth_type, provider)
-    return None, None
-
-
 # Explicit providers with a dedicated branch; anything else falls through to named custom
 # providers → azure-foundry → PROVIDER_REGISTRY (order preserved from the original if-chain).
 _EXPLICIT_PROVIDER_BRANCHES: dict[str, Callable[[_ResolveRequest], _ResolveResult]] = {
@@ -5474,6 +5453,10 @@ def resolve_provider_client(
         provider, original_provider, model, async_mode, raw_codex,
         explicit_base_url, explicit_api_key, api_mode, main_runtime, is_vision, task,
     )
+    from agent.auxiliary_client_registry import resolve_panel_go_client, resolve_registry_client
+
+    if (panel_go := resolve_panel_go_client(req)) is not None:
+        return panel_go
     branch = _EXPLICIT_PROVIDER_BRANCHES.get(provider)
     alias_identity = original_provider.removeprefix("custom:")
     # A configured provider whose name collides with a local-server alias is still a named
@@ -5490,7 +5473,7 @@ def resolve_provider_client(
         return branch(req)
     if provider == "azure-foundry":
         return _resolve_azure_foundry_branch(req)
-    return _resolve_registry_branch(req)
+    return resolve_registry_client(req)
 
 
 # ── Public API ──────────────────────────────────────────────────────────────

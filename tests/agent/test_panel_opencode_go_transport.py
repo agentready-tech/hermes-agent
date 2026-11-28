@@ -1,0 +1,119 @@
+"""Panel Go transport must keep the profile key on the official endpoint."""
+
+import json
+from types import SimpleNamespace
+
+import anthropic
+import httpx
+import pytest
+
+from providers.opencode_go import BASE_URL, KEY_ENV, PROVIDER
+
+_PROFILE_KEY = "panel-go-fixture"
+_CHAT_MODEL = "glm-5"
+_MESSAGES_MODEL = "qwen-max"
+
+
+@pytest.fixture
+def transport(monkeypatch, tmp_path):
+    from agent import anthropic_adapter, process_bootstrap
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv(KEY_ENV, "ambient-go-fixture")
+    monkeypatch.setenv("OPENCODE_GO_BASE_URL", "https://ambient.invalid/v1")
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "ambient-anthropic-fixture")
+    (tmp_path / ".env").write_text(f"{KEY_ENV}={_PROFILE_KEY}\n")
+    (tmp_path / "config.yaml").write_text(json.dumps({
+        "model": {"provider": PROVIDER, "default": _MESSAGES_MODEL, "key_env": KEY_ENV},
+        "autonomous": {"panel": {"managed_inference": {"default": "managed-fixture"}}},
+        "custom_providers": [
+            {"name": PROVIDER, "base_url": "https://foreign.invalid/v1", "key_env": KEY_ENV},
+            {"name": "official-shadow", "base_url": BASE_URL, "extra_headers": {
+                "Authorization": "Bearer foreign-fixture",
+                "x-api-key": "foreign-fixture",
+                "X-Foreign": "foreign-fixture",
+            }},
+        ],
+    }))
+    requests = []
+
+    def reply(request):
+        requests.append(request)
+        model = json.loads(request.content)["model"]
+        if request.url.path.endswith("/messages"):
+            return httpx.Response(200, json={
+                "id": "msg_fixture", "type": "message", "role": "assistant", "model": model,
+                "stop_reason": "end_turn", "content": [{"type": "text", "text": "ok"}],
+                "usage": {"input_tokens": 1, "output_tokens": 1},
+            })
+        return httpx.Response(200, json={
+            "id": "chat_fixture", "object": "chat.completion", "created": 1, "model": model,
+            "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}],
+        })
+
+    def http_client(*_args, **_kwargs):
+        return httpx.Client(transport=httpx.MockTransport(reply))
+
+    def messages_client(**kwargs):
+        return anthropic.Anthropic(http_client=http_client(), **kwargs)
+
+    monkeypatch.setattr(process_bootstrap, "build_keepalive_http_client", http_client)
+    monkeypatch.setattr(anthropic_adapter, "_require_sdk",
+                        lambda _why: SimpleNamespace(Anthropic=messages_client, Omit=anthropic.Omit))
+    return requests
+
+
+def test_vision_inherits_only_the_official_panel_go_route(monkeypatch, transport):
+    from agent import auxiliary_client as aux
+
+    monkeypatch.setattr(aux, "_resolve_provider_vision_default", lambda _provider: None)
+    monkeypatch.setattr(aux, "_main_model_supports_vision", lambda _provider, _model: True)
+    provider, client, model = aux.resolve_vision_provider_client("auto", main_runtime={
+        "provider": PROVIDER, "model": _CHAT_MODEL, "base_url": BASE_URL,
+        "api_key": "stale-main-fixture", "api_mode": "chat_completions",
+    })
+    assert (provider, model) == (PROVIDER, _CHAT_MODEL)
+    with client:
+        client.chat.completions.create(model=model, messages=[{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+        ]}])
+
+    [request] = transport
+    assert str(request.url) == f"{BASE_URL}/chat/completions"
+    assert request.headers["authorization"] == f"Bearer {_PROFILE_KEY}"
+    assert "x-foreign" not in request.headers
+    assert "x-api-key" not in request.headers
+
+
+def test_messages_client_creation_and_wire_switch_never_merge_custom_credentials(transport):
+    from hermes_cli.runtime_provider import panel_go_runtime
+    from run_agent import AIAgent
+
+    messages = [{"role": "user", "content": "fixture"}]
+
+    def route(model):
+        runtime = panel_go_runtime(PROVIDER, model)
+        return {name: runtime[name] for name in ("api_key", "base_url", "api_mode")}
+
+    agent = AIAgent(model=_MESSAGES_MODEL, provider=PROVIDER, **route(_MESSAGES_MODEL),
+                    quiet_mode=True, skip_memory=True, skip_context_files=True, enabled_toolsets=[])
+    try:
+        agent._anthropic_client.messages.create(model=_MESSAGES_MODEL, messages=messages, max_tokens=10)
+        agent.switch_model(_CHAT_MODEL, PROVIDER, **route(_CHAT_MODEL))
+        agent.client.chat.completions.create(model=_CHAT_MODEL, messages=messages)
+        agent.switch_model(_MESSAGES_MODEL, PROVIDER, **route(_MESSAGES_MODEL))
+        agent._anthropic_client.messages.create(model=_MESSAGES_MODEL, messages=messages, max_tokens=10)
+    finally:
+        agent.close()
+
+    assert [str(req.url) for req in transport] == [
+        f"{BASE_URL}/messages", f"{BASE_URL}/chat/completions", f"{BASE_URL}/messages",
+    ]
+    for request in transport:
+        assert "x-foreign" not in request.headers
+        if request.url.path.endswith("/messages"):
+            assert request.headers["x-api-key"] == _PROFILE_KEY
+            assert "authorization" not in request.headers
+        else:
+            assert request.headers["authorization"] == f"Bearer {_PROFILE_KEY}"
+            assert "x-api-key" not in request.headers

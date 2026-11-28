@@ -291,6 +291,10 @@ def _commit_agent_switch(sid: str, session: dict, agent, result, current_model: 
         # a session model_override, or persist to config — all of which would otherwise leave the session
         # pinned to a broken model and kill the conversation on the next turn (#50163). A failed switch is a
         # no-op; surface a clean error to the client.
+        from providers.opencode_go import PROVIDER, panel_managed_inference
+        if (PROVIDER in (getattr(agent, "provider", None), result.target_provider)
+                and panel_managed_inference(_load_cfg())):
+            raise ValueError(_PANEL_GO_APPLY_ERROR) from None
         logger.warning("In-place model switch failed for TUI agent: %s", exc)
         raise ValueError(f"Model switch to {result.new_model} failed ({exc}); "
                          f"staying on {getattr(agent, 'model', current_model)}.") from exc
@@ -327,6 +331,9 @@ def _apply_model_switch(
         cfg = load_config()
         user_provs = cfg.get("providers")
         custom_provs = get_compatible_custom_providers(cfg)
+    if agent and cfg and count_switch:
+        # A resumed session can already be on the saved route before its first /model.
+        _record_panel_go_selection(session, cfg, current_provider)
     result = switch_model(
         raw_input=model_input, current_provider=current_provider, current_model=current_model,
         current_base_url=current_base_url, current_api_key=current_api_key, is_global=persist_global,
@@ -370,6 +377,8 @@ def _apply_model_switch(
             else:
                 session.pop("composer_override_profile", None)
         raise
+    if agent and cfg and not one_turn and _record_panel_go_selection(session, cfg, current_provider):
+        pin_session_override = False
     # PER-SESSION override so a rebuild of THIS session (/new, resume) re-derives the model.
     # Deliberately NOT written to process-global env (HERMES_MODEL & co.): the desktop hosts
     # every same-profile session in one process, so os.environ would leak the switch to all.
@@ -459,17 +468,85 @@ def _sync_bot_capabilities(sid: str, session: dict) -> None:
 _PANEL_GO_APPLY_ERROR = "Could not apply the selected inference source. Check the subscription in Panel and retry."
 
 
-def _panel_go_transition_target(session: dict) -> tuple[str, str] | None:
+def _pending_panel_go_selection(session, config, current_provider):
     from hermes_runtime.sessions import HOME_SESSION_ID
-    from providers.opencode_go import PROVIDER, panel_managed_inference
+    from providers.opencode_go import PROVIDER, panel_managed_inference, panel_settings
 
-    if session.get("session_key") != HOME_SESSION_ID or (agent := session.get("agent")) is None:
+    if session.get("session_key") != HOME_SESSION_ID or not panel_managed_inference(config):
         return None
-    target = _config_model_target()
-    live = (getattr(agent, "model", ""), getattr(agent, "provider", ""))
-    if target != live and PROVIDER in (target[1], live[1]) and panel_managed_inference(_load_cfg()):
-        return target
+    route = config.get("model")
+    if not isinstance(route, dict):
+        return None
+    revision = panel_settings(config).get("model_selection_revision")
+    applied_revision, applied_provider = session.get("panel_go_selection", (None, None))
+    provider = route.get("provider")
+    if revision and revision != applied_revision and PROVIDER in (current_provider, provider, applied_provider):
+        return route.get("default"), provider, revision
     return None
+
+
+def _panel_go_route_matches(agent, model, provider):
+    from providers.opencode_go import PROVIDER, profile_go_key
+
+    if (getattr(agent, "model", None), getattr(agent, "provider", None)) != (model, provider):
+        return False
+    if provider == PROVIDER:
+        key = profile_go_key()
+        return bool(key) and getattr(agent, "api_key", None) == key
+    return True
+
+
+def _record_panel_go_selection(session, config, previous_provider):
+    pending = _pending_panel_go_selection(session, config, previous_provider)
+    if pending is None:
+        return False
+    model, provider, revision = pending
+    if not _panel_go_route_matches(session.get("agent"), model, provider):
+        return False
+    session["panel_go_selection"] = (revision, provider)
+    session["config_model_seen"] = (model, provider)
+    session.pop("model_override", None)
+    if session.get("composer_override_profile") is not None:
+        session["composer_override_profile"] = None
+        _persist_live_session_runtime(session)
+    return True
+
+
+def _apply_panel_go_at_turn_boundary(sid, session):
+    """Consume a saved Panel selection, or let the normal local override flow run."""
+    from hermes_runtime.sessions import HOME_SESSION_ID
+
+    if session.get("session_key") != HOME_SESSION_ID:
+        return False
+    previous = getattr(session.get("agent"), "provider", None)
+    config = _load_cfg()
+    if not (pending := _pending_panel_go_selection(session, config, previous)):
+        return False
+    model, provider, _ = pending
+    session.pop("pending_model_switch", None)
+    if not _record_panel_go_selection(session, config, previous):
+        _require_panel_go_switch(sid, session, model, provider)
+        _record_panel_go_selection(session, config, previous)
+    return True
+
+
+def _refresh_panel_go_key(sid, session):
+    from providers.opencode_go import PROVIDER, is_panel_go_route
+
+    agent = session.get("agent")
+    if getattr(agent, "provider", None) == PROVIDER and is_panel_go_route(_load_cfg()):
+        if not _panel_go_route_matches(agent, agent.model, PROVIDER):
+            _require_panel_go_switch(sid, session, agent.model, PROVIDER)
+
+
+def _require_panel_go_switch(sid, session, model, provider):
+    try:
+        _apply_model_switch(sid, session, f"{model} --provider {provider}", confirm_expensive_model=True,
+                            pin_session_override=False, persist_override=False, count_switch=False)
+    except Exception:  # health: allow BLE001 -- the turn must surface a fixed message, never provider errors
+        raise ValueError(_PANEL_GO_APPLY_ERROR) from None
+    if not _panel_go_route_matches(session.get("agent"), model, provider):
+        raise ValueError(_PANEL_GO_APPLY_ERROR)
 
 
 def _config_selection_ticket(session, target, reserved):
@@ -487,15 +564,13 @@ def _config_selection_ticket(session, target, reserved):
     return ticket
 
 
-def _sync_agent_model_with_config(
-    sid: str, session: dict, *, panel_go_target: tuple[str, str] | None = None,
-) -> None:
+def _sync_agent_model_with_config(sid: str, session: dict) -> None:
     """Adopt a config.yaml model change at turn start (like gateways do per message). Sessions
     pinned with /model keep their choice; a failed switch keeps the current model."""
     agent = session.get("agent")
     if agent is None:
         return
-    target = panel_go_target or _config_model_target()
+    target = _config_model_target()
     from providers.agy_policy import AgyError, is_agy
     reserved = is_agy(target[1])
     ticket = _config_selection_ticket(session, target, reserved)
@@ -503,11 +578,9 @@ def _sync_agent_model_with_config(
         from hermes_runtime.standalone.agy_runtime import runtime
         runtime(target[0])  # Even a seen or overridden config must not fall through on refusal.
     if not target[0]:
-        if panel_go_target is not None:
-            raise ValueError(_PANEL_GO_APPLY_ERROR)
         return
     seen = session.get("config_model_seen")
-    if target == seen and not reserved and ticket is None and panel_go_target is None:
+    if target == seen and not reserved and ticket is None:
         return
     superseded_pin = None
     if session.get("model_override"):
@@ -516,16 +589,15 @@ def _sync_agent_model_with_config(
             str(composer_profile.get("model") or "").strip(),
             str(composer_profile.get("provider") or "").strip(),
         ) if isinstance(composer_profile, dict) else None
-        if (not reserved and ticket is None and panel_go_target is None
+        if (not reserved and ticket is None
                 and (pinned_profile is None or pinned_profile == target)):
             return
         # A later profile edit supersedes the canonical chat's explicit pick. Clearing both fields lets
         # the normal config-sync path switch now and prevents the old composer pick resurfacing on rebuild.
         superseded_pin = session.pop("model_override"), composer_profile
         session["composer_override_profile"] = None
-    # Ordinary config sync attempts once per edit. Panel Go must retry until the route is live.
-    if panel_go_target is None:
-        session["config_model_seen"] = target
+    # Ordinary config sync attempts once per edit.
+    session["config_model_seen"] = target
     model, provider = target
     # Already on the configured model (resumed before first sync, or a config revert after
     # a failed switch): adopt without switching.
@@ -543,8 +615,6 @@ def _sync_agent_model_with_config(
         if ticket is not None and ticket.provider != "gemini-antigravity":
             session["panel_transition_revision"] = ticket.revision
     except Exception as e:
-        if panel_go_target is not None:
-            raise ValueError(_PANEL_GO_APPLY_ERROR) from None
         if reserved or ticket:
             if isinstance(e, AgyError):
                 raise
@@ -554,11 +624,6 @@ def _sync_agent_model_with_config(
         render_notification(
             lambda: _emit("error", sid, {"message": f"Could not switch to configured model {model}: {e}"}),
             platform="tui", user_config=getattr(session.get("agent"), "_notification_config", None))
-    else:
-        if panel_go_target is not None:
-            if (getattr(agent, "model", ""), getattr(agent, "provider", "")) != target:
-                raise ValueError(_PANEL_GO_APPLY_ERROR)
-            session["config_model_seen"] = target
 
 
 def _pending_switch_selection_warning(model: str, provider: str, agent: Any = None) -> str | None:

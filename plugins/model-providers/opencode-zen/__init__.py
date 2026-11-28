@@ -50,6 +50,9 @@ def _is_glm_5_2_model(model: str | None) -> bool:
     return any(token in m for token in ("glm-5.2", "glm-5-2", "glm-5p2"))
 
 
+_GO_RESPONSE_LIMIT = 1024 * 1024
+
+
 class _GoHTTPError(ValueError):
     def __init__(self, status: int):
         super().__init__("OpenCode Go request failed")
@@ -79,7 +82,10 @@ class OpenCodeGoProfile(ProviderProfile):
             ) as response:
                 if response.status != 200:
                     raise ValueError("Unexpected OpenCode Go response")
-                data = json.load(response)
+                body = response.read(_GO_RESPONSE_LIMIT + 1)
+                if len(body) > _GO_RESPONSE_LIMIT:
+                    raise ValueError("OpenCode Go response exceeds the size limit")
+                data = json.loads(body)
         except HTTPError as error:
             # Discard the response, request URL and headers at the HTTP boundary.
             error.close()

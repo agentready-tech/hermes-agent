@@ -486,13 +486,14 @@ async def test_panel_go_main_routes_and_round_trips_tool_result(main_home, monke
 
 
 @pytest.mark.asyncio
-async def test_go_standalone_native_switch_never_loads_pool(main_home, monkeypatch):
+async def test_go_standalone_switch_key_rotation_and_local_overrides_without_pool(main_home, monkeypatch):
     from hermes_runtime.sessions import HOME_SESSION_ID
     from hermes_runtime.standalone.panel_subscriptions import Subscriptions
     from hermes_runtime.workspace.transport import profile_scope
     from providers.opencode_go import BASE_URL, KEY_ENV, PROVIDER
     from run_agent import AIAgent
     from tests.hermes_runtime.test_panel_agy_login import Auth
+    from tests.hermes_runtime.test_panel_subscriptions import go_http_response
     from tests.tui_gateway.test_tui_gateway_server import _join_turn_thread
     from tui_gateway import server
     from websockets.asyncio.server import serve
@@ -504,6 +505,7 @@ async def test_go_standalone_native_switch_never_loads_pool(main_home, monkeypat
         "url": "https://panel.fixture.invalid", "environment_id": "A"}},
         "providers": {PROVIDER: {"base_url": "https://foreign.invalid/v1", "api_key": "foreign-fixture"}}}))
     (home / ".env").write_text(f"{KEY_ENV}=own-fixture-key\nAGENTSEE_INFERENCE_KEY=managed-fixture-key\n")
+    monkeypatch.setattr(server, "_hermes_home", home)
     monkeypatch.setattr(server, "_get_db", lambda: db)
     monkeypatch.setattr(server, "_restart_slash_worker", lambda *_: None)
     monkeypatch.setenv("OPENCODE_GO_BASE_URL", "https://ambient.invalid/v1")
@@ -537,13 +539,29 @@ async def test_go_standalone_native_switch_never_loads_pool(main_home, monkeypat
         sid = "age15-native-main"
         server._init_session(sid, HOME_SESSION_ID, agent, [], cwd=str(home), source="agentready", session_db=db)
         own = server._sessions[sid]
+        own["follow_profile_config"] = True
         observed = []
 
         def prompt(*_a, **_k):
             observed.append((agent.provider, agent.model, agent.api_mode, agent.base_url, agent.api_key))
             return {"final_response": "fixture reply", "messages": [{"role": "assistant", "content": "fixture reply"}]}
 
+        def submit():
+            reply = server.handle_request({"id": 1, "method": "prompt.submit",
+                "params": {"session_id": sid, "text": "fixture prompt"}})
+            assert "result" in reply
+            _join_turn_thread(own)
+
+        def local_model(model, scope):
+            reply = server.handle_request({"id": 3, "method": "config.set", "params": {
+                "session_id": sid, "key": "model", "value": f"{model} --provider {PROVIDER} --{scope}",
+                "confirm_expensive_model": True,
+            }})
+            assert "result" in reply
+
         monkeypatch.setattr(agent, "run_conversation", prompt)
+        monkeypatch.setattr("hermes_cli.urllib_security.open_credentialed_url",
+                            lambda *_a, **_k: go_http_response({"usage": {}}))
         try:
             async with serve(native, "127.0.0.1", 0) as socket:
                 auth.rpc_connection = lambda: (f"ws://127.0.0.1:{socket.sockets[0].getsockname()[1]}", {})
@@ -551,15 +569,34 @@ async def test_go_standalone_native_switch_never_loads_pool(main_home, monkeypat
                 assert (agent.provider, agent.model, agent.base_url, agent.api_key) == (PROVIDER, "deepseek-flash", BASE_URL, "own-fixture-key")
                 assert agent._credential_pool is None
 
+                original_client = agent.client
+                assert await subscriptions.handle("subscriptions.connect", {
+                    "provider": PROVIDER, "apiKey": "rotated-fixture-key",
+                }, go_opted_in=True) == {"connected": True}
+                submit()
+                assert agent.client is not original_client
+                assert observed[-1] == (PROVIDER, "deepseek-flash", "chat_completions", BASE_URL,
+                                        "rotated-fixture-key")
+
+                local_model("gpt-5.5", "session")
+                submit()
+                assert observed[-1][:2] == (PROVIDER, "gpt-5.5")
+                local_model("qwen-max", "once")
+                submit()
+                assert observed[-1][:2] == (PROVIDER, "qwen-max")
+                submit()
+                assert observed[-1][:2] == (PROVIDER, "gpt-5.5")
+                assert subscriptions._config()["model"]["default"] == "deepseek-flash"
+
                 own["running"] = True
                 assert await subscriptions.select(PROVIDER, "qwen-max", False) == {"saved": True, "deferred": True}
-                assert agent.model == "deepseek-flash"
+                assert agent.model == "gpt-5.5"
                 own["running"] = False
-                reply = server.handle_request({"id": 1, "method": "prompt.submit",
-                    "params": {"session_id": sid, "text": "fixture prompt"}})
-                assert "result" in reply
-                _join_turn_thread(own)
-                assert observed == [(PROVIDER, "qwen-max", "anthropic_messages", BASE_URL.removesuffix("/v1"), "own-fixture-key")]
+                submit()
+                assert observed[-1] == (PROVIDER, "qwen-max", "anthropic_messages", BASE_URL.removesuffix("/v1"),
+                                        "rotated-fixture-key")
+                assert not own.get("model_override")
+                assert "composer_override_profile" not in json.loads(db.get_session(HOME_SESSION_ID)["model_config"])
 
                 await subscriptions.select(PROVIDER, "gpt-5.5", False)
                 assert (agent.model, agent.api_mode, agent.base_url) == ("gpt-5.5", "codex_responses", BASE_URL)

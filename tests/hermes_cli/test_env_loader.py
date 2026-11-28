@@ -622,3 +622,16 @@ def test_dotenv_published_dashboard_session_token_still_reloads(tmp_path, monkey
     (home / ".env").write_text("HERMES_DASHBOARD_SESSION_TOKEN=second\n", encoding="utf-8")
     load_hermes_dotenv(hermes_home=home)
     assert os.environ["HERMES_DASHBOARD_SESSION_TOKEN"] == "second"
+
+
+def test_ordinary_go_cli_still_loads_its_dotenv_key(tmp_path, monkeypatch):
+    import os
+    from hermes_cli import env_loader
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.delenv("OPENCODE_GO_API_KEY", raising=False)
+    monkeypatch.setattr(env_loader, "_DOTENV_PUBLISHED", {})
+    (tmp_path / "config.yaml").write_text("model: {provider: opencode-go, default: glm-5}\n")
+    (tmp_path / ".env").write_text("OPENCODE_GO_API_KEY=ordinary-fixture\n")
+    env_loader.load_hermes_dotenv(hermes_home=tmp_path, load_external_secrets=False)
+    assert os.environ["OPENCODE_GO_API_KEY"] == "ordinary-fixture"

@@ -420,3 +420,100 @@ async def test_go_refuses_unmanaged_route_and_unconfirmed_standalone_model(servi
         value.auth.rpc_url = lambda: f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}/api/ws"
         with pytest.raises(ValueError, match="не переключён"):
             await value.select(PROVIDER, "deepseek-flash", False)
+
+
+@pytest.mark.asyncio
+async def test_panel_go_key_stays_private_on_restart_and_disconnect(service, monkeypatch):
+    import os
+
+    from hermes_cli import env_loader
+    from providers.opencode_go import KEY_ENV, PROVIDER
+
+    value, _, _ = service
+    value.auth.gateway_owned = True
+    monkeypatch.setenv("HERMES_HOME", str(value.home))
+    monkeypatch.delenv(KEY_ENV, raising=False)
+    monkeypatch.setattr(env_loader, "_DOTENV_PUBLISHED", {})
+    monkeypatch.setattr("hermes_cli.urllib_security.open_credentialed_url",
+                        lambda *_a, **_k: go_http_response({"usage": {}}))
+    assert await value.handle("subscriptions.connect", {"provider": PROVIDER, "apiKey": "fixture-key"},
+                              go_opted_in=True) == {"connected": True}
+
+    # Launch while Go is connected and the original managed route is still selected.
+    assert env_loader.load_hermes_dotenv(hermes_home=value.home, load_external_secrets=False)
+    assert KEY_ENV not in os.environ
+    monkeypatch.setattr(value, "_go_models", lambda: [{"id": "glm-5", "label": "GLM"}])
+    await value.select(PROVIDER, "glm-5", False)
+    env_loader.load_hermes_dotenv(hermes_home=value.home, load_external_secrets=False)
+    assert KEY_ENV not in os.environ
+    await value.select("managed", None, False)
+    assert value.disconnect(PROVIDER) == {"disconnected": True}
+    assert KEY_ENV not in os.environ
+    assert KEY_ENV not in (value.home / ".env").read_text()
+
+
+@pytest.mark.asyncio
+async def test_go_selection_excludes_legacy_fallback_from_effective_chain(service, monkeypatch):
+    from hermes_cli.fallback_config import get_fallback_chain
+
+    value, config, _ = service
+    value.auth.gateway_owned = True
+    config["fallback_model"] = {"provider": "openai-codex", "model": "legacy-fallback"}
+    assert get_fallback_chain(config) == [config["fallback_model"]]
+    monkeypatch.setattr(value, "_go_models", lambda: [{"id": "glm-5", "label": "GLM"}])
+    await value.select("opencode-go", "glm-5", False)
+    assert get_fallback_chain(value._config()) == []
+    await value.select("managed", None, False)
+    assert get_fallback_chain(value._config()) == [config["fallback_model"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("default", [None, "", " ", "two models", 42])
+async def test_go_selection_requires_a_valid_managed_default(service, monkeypatch, default):
+    value, config, _ = service
+    value.auth.gateway_owned = True
+    config["autonomous"]["panel"]["managed_inference"] = {**config["model"], "default": default}
+    if default is None:
+        config["autonomous"]["panel"]["managed_inference"].pop("default")
+    before = copy.deepcopy(config)
+    monkeypatch.setattr(value, "_go_models", lambda: [{"id": "glm-5", "label": "GLM"}])
+    for provider, model in (("opencode-go", "glm-5"), ("managed", None)):
+        with pytest.raises(ValueError, match="базовым инференсом"):
+            await value.select(provider, model, False)
+    assert config == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["connect", "models"])
+async def test_go_rejects_oversized_body_without_content_length(service, monkeypatch, action):
+    from hermes_runtime.standalone.panel_subscriptions import GoSubscriptionError
+    from providers.opencode_go import KEY_ENV
+
+    value, _, _ = service
+    env_path = value.home / ".env"
+    env_path.write_text(f"{KEY_ENV}=existing-fixture\n")
+    requested = []
+
+    class Stream:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def read(self, size=-1):
+            requested.append(size)
+            assert 0 < size < 2 * 1024 * 1024
+            return b" " * size
+
+    monkeypatch.setattr("hermes_cli.urllib_security.open_credentialed_url", lambda *_a, **_k: Stream())
+    params = {"provider": "opencode-go"}
+    if action == "connect":
+        params["apiKey"] = "replacement-fixture"
+    with pytest.raises(GoSubscriptionError) as unavailable:
+        await value.handle(f"subscriptions.{action}", params, go_opted_in=True)
+    assert unavailable.value.code == 503
+    assert len(requested) == 1
+    assert env_path.read_text() == f"{KEY_ENV}=existing-fixture\n"

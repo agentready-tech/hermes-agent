@@ -19,11 +19,35 @@ def valid_api_key(value) -> bool:
     return isinstance(value, str) and bool(_API_KEY.fullmatch(value))
 
 
-def panel_managed_inference(config: dict) -> dict | None:
+def panel_settings(config: dict) -> dict:
     autonomous = config.get("autonomous")
     panel = autonomous.get("panel") if isinstance(autonomous, dict) else None
-    route = panel.get("managed_inference") if isinstance(panel, dict) else None
+    return panel if isinstance(panel, dict) else {}
+
+
+def panel_managed_inference(config: dict) -> dict | None:
+    route = panel_settings(config).get("managed_inference")
     return route if isinstance(route, dict) and route else None
+
+
+def managed_panel_route(config: dict) -> dict | None:
+    panel = panel_settings(config)
+    url, environment = panel.get("url"), panel.get("environment_id")
+    if not isinstance(url, str) or not url.strip() or not isinstance(environment, str) or not environment:
+        return None
+    route = panel.get("managed_inference") or config.get("model")
+    expected = f"{url.rstrip('/')}/app/api/agents/{environment}/inference/v1"
+    if (isinstance(route, dict) and route.get("provider") == "custom" and route.get("base_url") == expected
+            and route.get("key_env") == "AGENTSEE_INFERENCE_KEY" and valid_model_id(route.get("default"))):
+        return route
+    return None
+
+
+def profile_go_key() -> str:
+    from agent.secret_scope import load_env_file
+    from hermes_cli.config import get_env_path
+
+    return load_env_file(get_env_path()).get(KEY_ENV, "")
 
 
 def is_panel_go_route(config: dict) -> bool:
@@ -38,3 +62,7 @@ def uses_panel_go_credentials(provider: str) -> bool:
     from hermes_cli.config import load_config_readonly
 
     return is_panel_go_route(load_config_readonly())
+
+
+def is_panel_go_endpoint(base_url: str | None) -> bool:
+    return str(base_url or "").rstrip("/") in {BASE_URL, BASE_URL.removesuffix("/v1")} and uses_panel_go_credentials(PROVIDER)

@@ -678,25 +678,16 @@ def _prepare_turn_input(sid: str, session: dict, st: _TurnRun, text: Any, images
     # fall through to /dev/tty and hang the headless gateway (re-run is a no-op).
     _wire_callbacks(sid)
     from providers.agy_policy import is_agy
-    panel_go_target = _panel_go_transition_target(session)
-    if panel_go_target or not st.one_turn_restore or is_agy(_config_model_target()[1]):
-        # Skip the config-model sync while a /model --once override is active: the once-model is
-        # intentionally not pinned as a session model_override (it must not persist), so without this guard
-        # the sync would see "agent model != config model" and clobber the once-override back to the config
-        # model before the turn runs (#29923 review defect). Any config.yaml change is adopted on the NEXT
-        # turn, after the finally-restore below.
-        if panel_go_target:
-            # The saved Panel route supersedes a queued pick while Main changes sources.
-            session.pop("pending_model_switch", None)
-            st.one_turn_restore = None
-        else:
-            _apply_pending_model_switch(sid, session)
-            panel_go_target = _panel_go_transition_target(session)
-        if panel_go_target:
-            _sync_agent_model_with_config(sid, session, panel_go_target=panel_go_target)
-        else:
-            _sync_agent_model_with_config(sid, session)
+    if _apply_panel_go_at_turn_boundary(sid, session):
+        # A new Panel selection supersedes a pending local one-turn restore.
+        st.one_turn_restore = None
         _sync_agent_compression_with_config(sid, session)
+    elif not st.one_turn_restore or is_agy(_config_model_target()[1]):
+        # An explicit one-turn model stays live until the finally-restore below.
+        _apply_pending_model_switch(sid, session)
+        _sync_agent_model_with_config(sid, session)
+        _sync_agent_compression_with_config(sid, session)
+    _refresh_panel_go_key(sid, session)
     _sync_agent_fallback_with_config(sid, session)  # chain added after the chat opened reaches this turn
     _sync_bot_capabilities(sid, session)  # Bot Chat: adopt Settings->Capabilities edits
     _adopt_out_of_band_turns(session)
