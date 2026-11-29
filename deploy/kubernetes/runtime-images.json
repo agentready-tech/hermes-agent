@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "defaultRuntimeVersion": "2026.11.28.3",
+  "defaultRuntimeVersion": "2026.11.29.1",
   "versions": {
     "af0266796d58-mail-replies": {
       "image": "ghcr.io/agentready-tech/agentsee-hermes-kubernetes@sha256:e2abde50c28c20919210f766546a0857f4620f077a476433ee14d558718da7ef",
@@ -5547,6 +5547,43 @@
         "releaseRegressionTestsPassed": 322
       },
       "description": "Remove legacy Continuation Guard and OpenRouter Decisions calls from Bot Mode turn finalization (AGE-13).",
+      "sandboxImage": "ghcr.io/agentready-tech/agentsee-sandbox@sha256:d2fcb117ec8673d601a01804941ce3b34974d91a12f4434129e45a48145bc6a2",
+      "publisherRecipe": "agentready-tech/AgentReady:.github/workflows/agentsee-hermes-release.yml"
+    },
+    "2026.11.29.1": {
+      "image": "ghcr.io/agentready-tech/agentsee-hermes-runtime@sha256:cb7323fdf217f8415db1f9546ca5f2b655997d876c2101bbf5019d27f6098f9b",
+      "tag": "ghcr.io/agentready-tech/agentsee-hermes-runtime:2026.11.29.1",
+      "configDigest": "sha256:343a79700fabeb64c24a6f2c20ba883ad252bd7ce8b1e0b1160789d1d19464ee",
+      "platform": "linux/amd64",
+      "sourceRevision": "20c1d223208a5b4b1040e172cdf1ad70ee25a5be",
+      "runtimePolicy": "shared-per-worker",
+      "distribution": {
+        "registryImage": "ghcr.io/agentready-tech/agentsee-hermes-runtime@sha256:cb7323fdf217f8415db1f9546ca5f2b655997d876c2101bbf5019d27f6098f9b",
+        "registryTag": "ghcr.io/agentready-tech/agentsee-hermes-runtime:2026.11.29.1",
+        "digest": "sha256:cb7323fdf217f8415db1f9546ca5f2b655997d876c2101bbf5019d27f6098f9b",
+        "configDigest": "sha256:343a79700fabeb64c24a6f2c20ba883ad252bd7ce8b1e0b1160789d1d19464ee",
+        "sourceRevision": "20c1d223208a5b4b1040e172cdf1ad70ee25a5be",
+        "sourceRepository": "agentready-tech/hermes-agent",
+        "packagePublisherRepository": "agentready-tech/AgentReady",
+        "private": true,
+        "packageVisibility": "private",
+        "pullVerified": true,
+        "runtimePolicy": "shared-per-worker",
+        "fullSourceBuild": true,
+        "workflowRunId": 46299470816,
+        "workflowAttempt": 1,
+        "delivery": "kubernetes-native-ghcr-pull",
+        "ordinaryRolloutReadiness": true,
+        "productionTestsPerformed": false,
+        "previousRuntimeImage": "ghcr.io/agentready-tech/agentsee-hermes-runtime@sha256:31f526a01c0b08870b4f9a4102262833d311f978acc8a09754734cc88c1609de",
+        "deployRunId": 46301026515
+      },
+      "validation": {
+        "runtimeReady": true,
+        "futureDefaultConfigured": true,
+        "releaseRegressionTestsPassed": 333
+      },
+      "description": "Connect the OpenCode Go subscription in Panel (AGE-15).",
       "sandboxImage": "ghcr.io/agentready-tech/agentsee-sandbox@sha256:d2fcb117ec8673d601a01804941ce3b34974d91a12f4434129e45a48145bc6a2",
       "publisherRecipe": "agentready-tech/AgentReady:.github/workflows/agentsee-hermes-release.yml"
     }
