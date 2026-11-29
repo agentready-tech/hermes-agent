@@ -1,6 +1,8 @@
 import codecs
 import os
 
+import pytest
+
 from hermes_cli.env_loader import load_hermes_dotenv
 
 
@@ -622,3 +624,130 @@ def test_dotenv_published_dashboard_session_token_still_reloads(tmp_path, monkey
     (home / ".env").write_text("HERMES_DASHBOARD_SESSION_TOKEN=second\n", encoding="utf-8")
     load_hermes_dotenv(hermes_home=home)
     assert os.environ["HERMES_DASHBOARD_SESSION_TOKEN"] == "second"
+
+
+def test_ordinary_go_cli_still_loads_its_dotenv_key(tmp_path, monkeypatch):
+    from hermes_cli import env_loader
+    from hermes_cli.config import reload_env
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.delenv("OPENCODE_GO_API_KEY", raising=False)
+    monkeypatch.setattr(env_loader, "_DOTENV_PUBLISHED", {})
+    (tmp_path / "config.yaml").write_text("model: {provider: opencode-go, default: glm-5}\n")
+    (tmp_path / ".env").write_text("OPENCODE_GO_API_KEY=ordinary-fixture\n")
+    env_loader.load_hermes_dotenv(hermes_home=tmp_path, load_external_secrets=False)
+    assert os.environ["OPENCODE_GO_API_KEY"] == "ordinary-fixture"
+
+    (tmp_path / ".env").write_text("OPENCODE_GO_API_KEY=rotated-cli-fixture\n")
+    assert reload_env() >= 1
+    assert os.environ["OPENCODE_GO_API_KEY"] == "rotated-cli-fixture"
+
+
+@pytest.mark.parametrize("config", [
+    "autonomous: {panel: {environment_id: fixture, url: 'https://panel.invalid'}}",
+    "autonomous: [malformed",
+    None,
+], ids=["panel", "broken-config", "missing-config"])
+def test_standalone_startup_and_reload_keep_the_go_key_profile_local(tmp_path, monkeypatch, config):
+    from hermes_cli import env_loader
+    from tui_gateway import server
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(server, "_hermes_home", tmp_path)
+    monkeypatch.setattr(env_loader, "_DOTENV_PUBLISHED", {})
+    monkeypatch.delenv("OPENCODE_GO_API_KEY", raising=False)
+    monkeypatch.delenv("AGE15_RELOAD_FIXTURE", raising=False)
+    if config is not None:
+        (tmp_path / "config.yaml").write_text(config)
+    env = tmp_path / ".env"
+    env.write_text("OPENCODE_GO_API_KEY=private-fixture\nAGE15_RELOAD_FIXTURE=before\n")
+    env_loader.load_hermes_dotenv(hermes_home=tmp_path, load_external_secrets=False, protect_missing_config=True)
+    assert "OPENCODE_GO_API_KEY" not in os.environ
+    assert os.environ["AGE15_RELOAD_FIXTURE"] == "before"
+    env.write_text("OPENCODE_GO_API_KEY=rotated-fixture\nAGE15_RELOAD_FIXTURE=after\n")
+    reply = server.handle_request({"id": 1, "method": "reload.env", "params": {}})
+    assert "result" in reply
+    assert os.environ["AGE15_RELOAD_FIXTURE"] == "after"
+    assert "OPENCODE_GO_API_KEY" not in os.environ
+
+
+@pytest.mark.parametrize("config", [None, ""], ids=["missing", "empty"])
+@pytest.mark.parametrize("standalone", [True, False], ids=["tui", "cli"])
+def test_cold_agent_import_keeps_standalone_go_key_private(tmp_path, config, standalone):
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    if config is not None:
+        (tmp_path / "config.yaml").write_text(config)
+    (tmp_path / ".env").write_text("OPENCODE_GO_API_KEY=local-fixture\n")
+    cli_home = tmp_path / "ordinary"
+    cli_home.mkdir()
+    (cli_home / ".env").write_text("OPENCODE_GO_API_KEY=ordinary-fixture\n")
+    env = {**os.environ, "HERMES_HOME": str(tmp_path)}
+    env.pop("OPENCODE_GO_API_KEY", None)
+    subprocess.run([sys.executable, "-c", """
+import os
+import sys
+
+standalone = sys.argv[1] == "tui"
+if standalone:
+    import tui_gateway.server
+assert "run_agent" not in sys.modules
+import run_agent
+assert ("OPENCODE_GO_API_KEY" not in os.environ) == standalone
+
+from hermes_cli.config import reload_env
+reload_env()
+assert ("OPENCODE_GO_API_KEY" not in os.environ) == standalone
+
+if standalone:
+    from hermes_cli.env_loader import load_hermes_dotenv
+    load_hermes_dotenv(hermes_home=sys.argv[2], load_external_secrets=False)
+    assert "OPENCODE_GO_API_KEY" in os.environ
+""", "tui" if standalone else "cli", str(cli_home)], cwd=Path(__file__).resolve().parents[2],
+        env=env, capture_output=True, check=True, timeout=60)
+
+
+@pytest.mark.parametrize("config", [None, ""], ids=["missing", "empty"])
+@pytest.mark.parametrize("mode", ["--tui", "--cli", "model"])
+def test_first_cli_load_and_tui_launcher_keep_panel_key_private(tmp_path, config, mode):
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    if config is not None:
+        (tmp_path / "config.yaml").write_text(config)
+    (tmp_path / ".env").write_text("OPENCODE_GO_API_KEY=local-fixture\n")
+    env = {**os.environ, "HERMES_HOME": str(tmp_path)}
+    env.pop("OPENCODE_GO_API_KEY", None)
+    env.pop("HERMES_TUI", None)
+    if mode == "model":
+        env["HERMES_TUI"] = "1"
+    probe = """
+import importlib
+import os
+import sys
+from pathlib import Path
+from unittest.mock import patch
+
+tui = sys.argv[1] == "--tui"
+importlib.import_module("hermes_cli.main")
+assert ("OPENCODE_GO_API_KEY" not in os.environ) == tui
+if tui:
+    from hermes_cli import main_tui_launch
+    os.environ["OPENCODE_GO_API_KEY"] = "stale-launcher-fixture"
+    child = [sys.executable, "-c", "import os; assert 'OPENCODE_GO_API_KEY' not in os.environ"]
+    with patch.object(main_tui_launch, "_make_tui_argv", return_value=(child, Path.cwd())), \\
+         patch.object(main_tui_launch, "_print_tui_exit_summary"), \\
+         patch("hermes_cli.shared_session_attach.configure_tui_attachment"):
+        try:
+            main_tui_launch._launch_tui()
+        except SystemExit as exc:
+            assert exc.code == 0
+        else:
+            raise AssertionError("TUI launcher did not run its child")
+"""
+    result = subprocess.run([sys.executable, "-c", probe, mode], cwd=Path(__file__).resolve().parents[2],
+                            env=env, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr

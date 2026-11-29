@@ -75,6 +75,7 @@ _SECRET_SOURCE_CACHE_LOCK = threading.RLock()
 _DOTENV_PUBLISHED: dict[str, tuple[str | None, str, int]] = {}
 _DOTENV_PASSES = itertools.count()
 _DOTENV_LOCK = threading.RLock()
+_STANDALONE_DOTENV_HOMES: set[Path] = set()
 
 # Per-process credentials a parent mints and injects into the child's environment (the Desktop shell /
 # a link-style launcher spawns `hermes dashboard` with a fresh HERMES_DASHBOARD_SESSION_TOKEN and keeps
@@ -327,6 +328,7 @@ def _sanitize_loaded_credentials() -> None:
 
 def _load_dotenv_with_fallback(
     path: Path, *, override: bool, load_pass: int | None = None, managed: bool = False,
+    exclude: frozenset[str] = frozenset(),
 ) -> None:
     """Load one dotenv file into ``os.environ`` like ``dotenv.load_dotenv`` — same parser, same
     ``${VAR}`` / ``${VAR:-default}`` / precedence rules — except that ``${VAR}`` resolves against the value
@@ -348,7 +350,9 @@ def _load_dotenv_with_fallback(
     from dotenv.main import DotEnv
     from dotenv.variables import parse_variables
 
-    assignments = list(DotEnv(dotenv_path=None, stream=io.StringIO(text), interpolate=False).parse())
+    assignments = [(name, value) for name, value in
+                   DotEnv(dotenv_path=None, stream=io.StringIO(text), interpolate=False).parse()
+                   if name not in exclude]
 
     with _DOTENV_LOCK:
         if load_pass is None:
@@ -455,11 +459,67 @@ def _sanitize_env_file_if_needed(path: Path) -> None:
         pass  # best-effort — don't block gateway startup
 
 
+def _profile_only_dotenv_keys(home: Path, *, protect_missing_config: bool = False) -> frozenset[str]:
+    from hermes_yaml import YAMLError
+    from providers.opencode_go import KEY_ENV, panel_settings
+
+    # Import-time dotenv loads and manual reloads share the launch profile's policy.
+    home = home.resolve()
+    with _DOTENV_LOCK:
+        if protect_missing_config:
+            _STANDALONE_DOTENV_HOMES.add(home)
+        protect_unknown = home in _STANDALONE_DOTENV_HOMES
+    try:
+        config = load_yaml_file_readonly(home / "config.yaml")
+        if config is None and not protect_unknown:
+            config = {}
+    except FileNotFoundError:
+        config = None if protect_unknown else {}
+    except (OSError, ValueError, YAMLError):
+        config = None
+    # An unreadable or invalid config cannot establish that the slot is safe to export.
+    if isinstance(config, dict):
+        panel = panel_settings(config)
+        if not (panel.get("managed_inference") or (panel.get("url") and panel.get("environment_id"))):
+            return frozenset()
+    with _DOTENV_LOCK:
+        published = _DOTENV_PUBLISHED.pop(KEY_ENV, None)
+        if published is not None and os.environ.get(KEY_ENV) == published[1]:
+            if published[0] is None:
+                os.environ.pop(KEY_ENV, None)
+            else:
+                os.environ[KEY_ENV] = published[0]
+    return frozenset({KEY_ENV})
+
+
+def reload_process_dotenv(home: Path, values: dict[str, str], known_keys: set[str], *,
+                          protect_missing_config: bool = False) -> int:
+    """Apply a reload under the same profile-only policy as startup."""
+    from providers.opencode_go import KEY_ENV
+
+    with _DOTENV_LOCK:
+        exclude = _profile_only_dotenv_keys(home, protect_missing_config=protect_missing_config)
+        count = 0
+        for key, value in values.items():
+            if key not in exclude and os.environ.get(key) != value:
+                if key == KEY_ENV:
+                    current = os.environ.get(key)
+                    baseline, published, _ = _DOTENV_PUBLISHED.get(key, (current, current, 0))
+                    _DOTENV_PUBLISHED[key] = (baseline if current == published else current, value, next(_DOTENV_PASSES))
+                os.environ[key] = value
+                count += 1
+        for key in (known_keys - values.keys() - exclude) & os.environ.keys():
+            del os.environ[key]
+            count += 1
+        return count
+
+
 def load_hermes_dotenv(
     *,
     hermes_home: str | os.PathLike | None = None,
     project_env: str | os.PathLike | None = None,
     load_external_secrets: bool = True,
+    protect_missing_config: bool = False,
 ) -> list[Path]:
     """Load Hermes env files: ``~/.hermes/.env`` overrides stale shell exports; project ``.env`` is a dev
     fallback that only fills gaps when the user env exists (and overrides shell vars when it does not)."""
@@ -503,6 +563,7 @@ def load_hermes_dotenv(
         return []
 
     loaded: list[Path] = []
+    exclude = _profile_only_dotenv_keys(home_path, protect_missing_config=protect_missing_config)
     user_env = home_path / ".env"
     project_env_path = Path(project_env) if project_env else None
     load_pass = next(_DOTENV_PASSES)  # one pass: later layers below see the earlier layers' output
@@ -513,7 +574,7 @@ def load_hermes_dotenv(
         _sanitize_env_file_if_needed(project_env_path)
 
     if user_env.exists():
-        _load_dotenv_with_fallback(user_env, override=True, load_pass=load_pass)
+        _load_dotenv_with_fallback(user_env, override=True, load_pass=load_pass, exclude=exclude)
         loaded.append(user_env)
         _clear_known_keys_missing_from_dotenv(user_env)  # mirrors reload_env(): inherited keys must not leak
 
@@ -522,10 +583,10 @@ def load_hermes_dotenv(
     # the committed .env. override=False lets a systemd `EnvironmentFile=-…/.op.env` token win.
     op_env = home_path / ".op.env"
     if op_env.exists() and not os.environ.get("OP_SERVICE_ACCOUNT_TOKEN"):
-        _load_dotenv_with_fallback(op_env, override=False, load_pass=load_pass)
+        _load_dotenv_with_fallback(op_env, override=False, load_pass=load_pass, exclude=exclude)
 
     if project_env_path and project_env_path.exists():
-        _load_dotenv_with_fallback(project_env_path, override=not loaded, load_pass=load_pass)
+        _load_dotenv_with_fallback(project_env_path, override=not loaded, load_pass=load_pass, exclude=exclude)
         loaded.append(project_env_path)
 
     # The override=True loads above wrote the raw .env line (``__BITWARDEN_MANAGED__`` placeholder, stale
@@ -534,7 +595,7 @@ def load_hermes_dotenv(
     # source is authoritative for; managed scope, applied last with override=True, still wins on purpose.
     if _SECRET_SOURCE_RESTORE_BY_HOME:
         for name, value in _SECRET_SOURCE_RESTORE_BY_HOME.get(str(home_path.resolve()), {}).items():
-            if os.environ.get(name) != value:
+            if name not in exclude and os.environ.get(name) != value:
                 os.environ[name] = value
 
     # External sources are skipped for the updater (dotenv + managed env still load): ``update`` must not
@@ -552,7 +613,7 @@ def load_hermes_dotenv(
     # managed env still load in both cases; only external source resolution is unnecessary for the updater.
     if load_external_secrets and not _early_recovery._should_skip_external_secret_sources():
         _apply_external_secret_sources(home_path)
-    _apply_managed_env(load_pass=load_pass)
+    _apply_managed_env(load_pass=load_pass, exclude=exclude)
 
     # config.yaml owns terminal.*, but the override=True loads above let a stale TERMINAL_ENV=docker in
     # ~/.hermes/.env win on every reload and flip the backend mid-session in long-lived processes.
@@ -582,7 +643,7 @@ def _reapply_terminal_config_bridge(home_path: Path) -> None:
         pass
 
 
-def _apply_managed_env(*, load_pass: int | None = None) -> None:
+def _apply_managed_env(*, load_pass: int | None = None, exclude: frozenset[str] = frozenset()) -> None:
     """Apply the managed-scope .env last, with override, so it beats user/shell. Does NOT stop the agent
     from later mutating os.environ (v1 relies on filesystem permissions). Fail-open: never blocks startup."""
     try:
@@ -597,7 +658,7 @@ def _apply_managed_env(*, load_pass: int | None = None) -> None:
     if not managed_env.exists():
         return
     _sanitize_env_file_if_needed(managed_env)
-    _load_dotenv_with_fallback(managed_env, override=True, load_pass=load_pass, managed=True)
+    _load_dotenv_with_fallback(managed_env, override=True, load_pass=load_pass, managed=True, exclude=exclude)
 
 
 def _revoke_secret_source_writes(home_path: Path, *, keep) -> None:

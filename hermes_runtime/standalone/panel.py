@@ -145,10 +145,10 @@ async def bridge(command, config, port, credential, auth, subscriptions=None, go
                             can_edit_personal=command.get("canEditPersonalSkills") is True)
         return
     if kind == "subscriptions":
-        if subscriptions is None:
-            raise ValueError("Subscriptions unavailable")
+        if subscriptions is None or command.get("canConfigure") is not True:
+            raise ValueError("Subscriptions require configuration access")
         remote_url = socket_url(config["url"], config["environment_id"], "reverse", urlencode({"id": identity}))
-        viewer = command.get("viewerBinding") if command.get("canConfigure") is True else None
+        viewer = command.get("viewerBinding")
         await subscriptions.bridge(remote_url, credential, viewer=viewer)
         return
     if kind == "chat":
@@ -236,7 +236,7 @@ async def connection(config, port, credential, auth, subscriptions=None, google_
     from websockets.asyncio.client import connect
     from websockets.exceptions import WebSocketException
     tasks = set()
-    from hermes_runtime.standalone.panel_subscriptions import _PROTECTED_WIRE
+    from hermes_runtime.standalone.panel_subscriptions import GO_CAPABILITY, _PROTECTED_WIRE
     url = socket_url(config["url"], config["environment_id"], "agent")
     async with connect(url, additional_headers={"Authorization": f"Bearer {credential}"},
                        max_size=4096, open_timeout=15, close_timeout=5, proxy=None, logger=_PROTECTED_WIRE) as control:
@@ -250,7 +250,7 @@ async def connection(config, port, credential, auth, subscriptions=None, google_
             except (OSError, ValueError):
                 pass  # No intent capability until the existing own gateway is ready.
         gemini = await asyncio.to_thread(subscriptions.gemini.card) if subscriptions else None
-        await control.send(json.dumps({"type": "hello", "capabilities": ["screen", "chat", INSTRUCTIONS_CAPABILITY, *(["subscriptions"] if subscriptions else []),
+        await control.send(json.dumps({"type": "hello", "capabilities": ["screen", "chat", INSTRUCTIONS_CAPABILITY, *(["subscriptions", GO_CAPABILITY] if subscriptions else []),
             *([gemini["capability"]] if gemini else []),
             *(["google-browser-window-v1"] if google_ready else []),
             *(["skills-library-read-v1", "skills-personal-edit-v1", "skills-builtin-selection-v1"] if skills is not None else [])]}))

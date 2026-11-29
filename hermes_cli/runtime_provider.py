@@ -1037,6 +1037,22 @@ def _openrouter_fallback(requested_provider, explicit_api_key, explicit_base_url
                                             explicit_base_url=explicit_base_url), requested_provider)
 
 
+def panel_go_runtime(requested_provider: str, target_model: str | None, *, turn_api_key: str | None = None) -> dict[str, Any] | None:
+    """Panel's Go route reads its own env slot before any custom or pooled route."""
+    from providers.opencode_go import BASE_URL, PROVIDER, RUNTIME_SOURCE, is_panel_go_route, profile_go_key
+
+    if requested_provider != PROVIDER:
+        return None
+    config = load_config() if turn_api_key is None else {}
+    if turn_api_key is None and not is_panel_go_route(config):
+        return None
+    if not (key := profile_go_key() if turn_api_key is None else turn_api_key):
+        raise AuthError("Connect OpenCode Go in Panel.", provider=PROVIDER, code="missing_api_key")
+    runtime = _explicit_api_key_provider(
+        PROVIDER, PROVIDER_REGISTRY[PROVIDER], PROVIDER, config.get("model", {}), key, BASE_URL, target_model)
+    return {**runtime, "source": RUNTIME_SOURCE, "panel_go": True}
+
+
 def resolve_runtime_provider(*, requested: Optional[str] = None, explicit_api_key: Optional[str] = None,
                              explicit_base_url: Optional[str] = None, target_model: Optional[str] = None) -> dict[str, Any]:
     """Resolve runtime provider credentials for agent execution. Ladder (order is behavior — each
@@ -1062,6 +1078,8 @@ def resolve_runtime_provider(*, requested: Optional[str] = None, explicit_api_ke
             raise AgyError("unavailable")
         from hermes_runtime.standalone.agy_runtime import runtime
         return runtime(target_model)
+    if panel_go := panel_go_runtime(requested_provider, target_model):
+        return panel_go
     _raise_if_provider_disabled(requested_provider)
     # Same alias expansion the auxiliary client applies, so ``provider: openai`` means one thing on
     # every path (background review, curator, MoA slots, delegation) instead of "Unknown provider".

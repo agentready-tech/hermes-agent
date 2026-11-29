@@ -15,6 +15,7 @@ check alone kept landing them in ``config.yaml``. Provider credentials keep thei
 lifecycle in ``hermes_cli.credential_lifecycle``.
 """
 
+import os
 import re
 import sys
 from pathlib import Path
@@ -85,3 +86,44 @@ def read_env_setting(key: str) -> Optional[str]:
             print(f"  (note: {key} is a stale top-level config.yaml copy; `hermes config set {key} <value>` "
                   f"moves it to .env, `hermes config unset {key}` removes it)", file=sys.stderr)
     return value
+
+
+def _publish_env_value(key: str, value: Optional[str]) -> None:
+    """Publish a just-persisted ``.env`` change to the live process.
+    Under a multiplexed gateway a routed profile's write must not land in the SHARED
+    ``os.environ`` where every profile sees it; the installed scope mapping is updated instead so
+    same-turn reads see the change. All other callers keep the legacy ``os.environ`` publish.
+
+    ``save_env_value`` / ``remove_env_value`` already target the right file (``get_env_path()`` honors the
+    profile-home override), but the in-process mirror historically went straight to ``os.environ``. See
+    #77490, #88441.
+    """
+    try:
+        from agent.secret_scope import current_secret_scope, serves_routed_profile
+
+        scope, routed = current_secret_scope(), serves_routed_profile()
+    except Exception:
+        scope, routed = None, False
+    # The launch profile's own body runs under a scope snapshot even single-profile (the TUI /
+    # dashboard launch scope), so a same-request read after the write must see it there too; a
+    # routed profile's value never reaches the shared process env.
+    targets = [scope] if isinstance(scope, dict) else []
+    if not routed and (scope is None or isinstance(scope, dict)):
+        targets.append(os.environ)
+    for target in targets:
+        if value is None:
+            target.pop(key, None)
+        else:
+            target[key] = value
+
+
+def publish_env_change(path: Path, key: str, value: Optional[str], profile_only: bool) -> None:
+    from hermes_cli.config import invalidate_env_cache
+
+    if profile_only:
+        from agent.secret_scope import invalidate_env_file_cache
+
+        invalidate_env_file_cache(path)
+    else:
+        _publish_env_value(key, value)
+        invalidate_env_cache()

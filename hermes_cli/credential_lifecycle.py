@@ -9,7 +9,8 @@ provider credential should route through :func:`save_provider_env_credential` /
 
 from __future__ import annotations
 
-from typing import Any, Dict, List
+from contextlib import nullcontext
+from typing import Any
 
 __all__ = [
     "purge_env_credential_references",
@@ -141,7 +142,7 @@ def _scrub_config_yaml_mirrors(old_value: str, new_value: str | None) -> list[st
 
 
 def purge_env_credential_references(
-    env_var: str, *, clear_models_cache: bool = True) -> dict[str, Any]:
+    env_var: str, *, clear_models_cache: bool = True, profile_only: bool = False) -> dict[str, Any]:
     """Remove non-.env references to an env-var credential.
 
     Prunes env-seeded pool entries and (optionally) the affected ``provider_models_cache.json`` rows
@@ -154,10 +155,18 @@ def purge_env_credential_references(
     # Make the removal sticky the same way `hermes auth remove` does: a lingering shell export (or
     # another live process's os.environ) would otherwise re-seed the pool entry on the next
     # load_pool(). The save path lifts the suppression on an explicit re-add.
-    _for_each_provider(providers, "hermes_cli.auth.suppress_credential_source", f"env:{env_var}")
-    if clear_models_cache and providers:
-        # Best-effort — a cache failure must not block the credential removal itself.
-        _for_each_provider(providers, "hermes_cli.models.clear_provider_models_cache")
+    if profile_only:
+        from hermes_cli.auth import suppress_credential_source
+        from hermes_cli.models import clear_provider_models_cache
+
+        for provider in providers:
+            suppress_credential_source(provider, f"env:{env_var}")
+            if clear_models_cache:
+                clear_provider_models_cache(provider, profile_only=True)
+    else:
+        _for_each_provider(providers, "hermes_cli.auth.suppress_credential_source", f"env:{env_var}")
+        if clear_models_cache and providers:
+            _for_each_provider(providers, "hermes_cli.models.clear_provider_models_cache")
     return {"pool_pruned": pruned, "providers": providers}
 
 
@@ -200,17 +209,25 @@ def save_provider_env_credential(env_var: str, value: str) -> dict[str, Any]:
     return {"ok": True, "key": env_var, "config_updates": config_updates}
 
 
-def remove_provider_env_credential(env_var: str) -> dict[str, Any]:
+def remove_provider_env_credential(env_var: str, *, profile_only: bool = False) -> dict[str, Any]:
     """Remove a credential from EVERY store: ``.env`` (and process env), env-seeded
     ``credential_pool`` entries, model-cache rows, config.yaml mirrors of the same value."""
-    from hermes_cli.config import load_env, remove_env_value, require_env_writable
+    from hermes_cli.config import (
+        _env_write_lock, config_write_lock, get_config_path, get_env_path, load_env, remove_env_value, require_env_writable,
+    )
 
-    # Before the pool prune and mirror scrub: a refused remove must not strip the other stores.
-    require_env_writable(env_var, "remove")
-    old_value = load_env().get(env_var)
-    removed_from_env = remove_env_value(env_var)
-    refs = purge_env_credential_references(env_var)
-    config_scrubbed = _scrub_config_yaml_mirrors(old_value, None) if old_value else []
+    # Keep the old value available on retry until cleanup of its other references succeeds.
+    config_lock = config_write_lock(get_config_path()) if profile_only else nullcontext()
+    env_lock = _env_write_lock(get_env_path()) if profile_only else nullcontext()
+    with config_lock, env_lock:
+        require_env_writable(env_var, "remove")
+        old_value = load_env().get(env_var)
+        if not profile_only:
+            removed_from_env = remove_env_value(env_var)
+        refs = purge_env_credential_references(env_var, profile_only=True) if profile_only else purge_env_credential_references(env_var)
+        config_scrubbed = _scrub_config_yaml_mirrors(old_value, None) if old_value else []
+        if profile_only:
+            removed_from_env = remove_env_value(env_var, profile_only=True)
 
     return {
         "ok": True,

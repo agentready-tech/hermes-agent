@@ -18659,7 +18659,7 @@ def test_config_set_indicator_accepts_known_value(monkeypatch):
 
 
 def test_reload_env_rpc_surfaces_errors(monkeypatch):
-    def _broken():
+    def _broken(**_kwargs):
         raise RuntimeError("env path locked")
 
     fake = types.SimpleNamespace(reload_env=_broken)

@@ -31,6 +31,7 @@ from agent.error_classifier import (
     is_reasoning_field_rejection,
     is_reasoning_required_rejection,
 )
+from agent.auxiliary_client_registry import resolve_aux_verify as _resolve_aux_verify
 from agent.auxiliary_reasoning_floor import remember_reasoning_floor, with_reasoning_floor
 from agent.auxiliary_structured_output import _route_key, _without_structured_output_format, remember_structured_output_rejection
 from agent.codex_headers import (
@@ -141,28 +142,15 @@ _LOGGED_UNSUPPORTED_EXTPROC_KEYS: set = set()
 _LOGGED_UNSUPPORTED_OAUTH_KEYS: set = set()
 
 
-def _resolve_aux_verify(base_url: Optional[str]) -> Any:
-    """httpx ``verify`` for an aux base_url, mirroring the main client (per-provider ``ssl_ca_cert`` /
-    ``ssl_verify``; otherwise the OS trust store); any failure → httpx default (``True``)."""
-    try:
-        from agent.ssl_verify import resolve_httpx_verify
-        from hermes_cli.config import get_custom_provider_tls_settings, load_config_readonly
-        tls = get_custom_provider_tls_settings(str(base_url or ""), config=load_config_readonly())
-        return resolve_httpx_verify(
-            ca_bundle=tls.get("ssl_ca_cert"), ssl_verify=tls.get("ssl_verify"), base_url=str(base_url or ""))
-    except Exception:
-        return True
-
-
 _WARNED_KEEPALIVE_IMPORT_SKEW = False
 
 
-def _openai_http_client_kwargs(base_url: Optional[str], *, async_mode: bool = False) -> dict[str, Any]:
+def _openai_http_client_kwargs(base_url: Optional[str], *, async_mode: bool = False, panel_go: bool = False) -> dict[str, Any]:
     """Inject keepalive httpx client with env-only proxy (not macOS system proxy)."""
     try:
         from agent.process_bootstrap import build_keepalive_http_client
         client = build_keepalive_http_client(
-            str(base_url or ""), async_mode=async_mode, verify=_resolve_aux_verify(base_url))
+            str(base_url or ""), async_mode=async_mode, verify=_resolve_aux_verify(base_url, panel_go=panel_go))
     except (ImportError, AttributeError):
         # Version-skewed install (Desktop runtime lagging a git tree) lacks this helper:
         # degrade to the SDK default httpx client rather than kill the job; warn once.
@@ -178,14 +166,12 @@ def _openai_http_client_kwargs(base_url: Optional[str], *, async_mode: bool = Fa
     return {"http_client": client} if client is not None else {}
 
 
-def _create_openai_client(*, api_key: str, base_url: str, **kwargs: Any) -> Any:
+def _create_openai_client(*, api_key: str, base_url: str, panel_go: bool = False, **kwargs: Any) -> Any:
     if _aux_probe_active():
         # Availability probe: resolved credentials/base_url are the answer.
         return _AuxProbeClientStub(api_key=api_key, base_url=base_url)
-    kwargs = {**_openai_http_client_kwargs(base_url), **kwargs}
+    kwargs = {**_openai_http_client_kwargs(base_url, **({"panel_go": True} if panel_go else {})), **kwargs}
     _apply_required_codex_headers(kwargs, access_token=api_key, base_url=base_url)
-    # Hermes owns aux retry/fallback policy; the SDK default (max_retries=2) would triple
-    # wall time on a hung endpoint before Hermes sees one failure.
     # Hermes owns auxiliary retry + provider/model fallback policy (the same-provider transient retry in
     # call_llm plus the except-chain fallback). The OpenAI SDK's own default (max_retries=2 → up to 3
     # attempts) silently multiplies the effective wall time of every aux call by 3× on a slow/hung endpoint,
@@ -193,7 +179,10 @@ def _create_openai_client(*, api_key: str, base_url: str, **kwargs: Any) -> Any:
     # SDK-internal retries by default and let Hermes control the budget; explicit callers can still override
     # via kwargs.
     kwargs.setdefault("max_retries", 0)
-    return OpenAI(api_key=api_key, base_url=base_url, **kwargs)
+    client = OpenAI(api_key=api_key, base_url=base_url, **kwargs)
+    if panel_go:
+        client._hermes_panel_go = True
+    return client
 
 
 # Interrupt protection for atomic aux tasks: a compression summary killed by an ordinary
@@ -1018,6 +1007,9 @@ def _to_openai_base_url(base_url: str) -> str:
 
 def _load_pool_with_credentials(provider: str, note: str = "") -> Optional[Any]:
     """``load_pool(provider)`` when it has credentials, else None (never raises)."""
+    from providers.opencode_go import uses_panel_go_credentials
+    if uses_panel_go_credentials(provider):
+        return None
     try:
         pool = load_pool(provider)
     except Exception as exc:
@@ -1643,6 +1635,7 @@ class _AsyncAuxiliaryClientBase:
         self.chat = _ChatShim(_AsyncCompletionsAdapter(sync_wrapper.chat.completions))
         self.api_key = sync_wrapper.api_key
         self.base_url = sync_wrapper.base_url
+        self._hermes_panel_go = getattr(sync_wrapper, "_hermes_panel_go", False) is True
         if hasattr(sync_wrapper, "_real_client"):
             # Mirror the sync wrapper's _real_client so cache eviction by leaf OpenAI client (e.g.
             # _close_client_on_timeout in #23482) drops this async entry too. Without this, sync and async
@@ -2241,7 +2234,8 @@ def _endpoint_default_headers(
         headers = dict(hermes_xai_default_headers())
     else:
         headers = _profile_default_headers(provider) or {}
-    return _apply_user_default_headers(headers or None) or None
+    from providers.opencode_go import is_panel_go_endpoint
+    return headers if is_panel_go_endpoint(base_url) else _apply_user_default_headers(headers or None) or None
 
 
 def _profile_default_headers(provider: str) -> Optional[dict]:
@@ -2755,7 +2749,7 @@ def _runtime_main_value(field: str) -> Any:
 def set_runtime_main(
     provider: str, model: str, *, requested_provider: str = "", base_url: str = "",
     api_key: Any = "", api_mode: str = "", auth_mode: str = "", session_id: str = "",
-    cache_scope: str = "",
+    cache_scope: str = "", source: str = "",
 ) -> contextvars.Token:
     """Record the current context's live main runtime for auxiliary routing.
 
@@ -2776,7 +2770,7 @@ def set_runtime_main(
         "api_mode": (api_mode or "").strip(),
         "auth_mode": (auth_mode or "").strip().lower(),
         "session_id": (session_id or "").strip(),
-        "cache_scope": (cache_scope or "").strip(),
+        "cache_scope": (cache_scope or "").strip(), "source": source,
     }
     # Publish authoritative context before updating the locked mirrors.
     token = _RUNTIME_MAIN_CONTEXT.set(runtime)
@@ -3097,7 +3091,7 @@ def _try_anthropic(explicit_api_key: Optional[str | Callable[[], str]] = None,
 
 _MAIN_RUNTIME_FIELDS = ("provider", "model", "base_url", "api_key", "api_mode", "auth_mode")
 _MAIN_RUNTIME_CONTEXT_FIELDS = _MAIN_RUNTIME_FIELDS + (
-    "requested_provider", "session_id", "cache_scope",
+    "requested_provider", "session_id", "cache_scope", "source",
 )
 
 
@@ -3616,9 +3610,14 @@ def _pool_cache_hint(provider: str, *, main_runtime: Optional[dict[str, Any]] = 
     one; the stale entry ages out through the non-closing FIFO cap (#113022).
     """
     normalized = _normalize_aux_provider(provider)
+    runtime = _normalize_main_runtime(main_runtime)
     if normalized == "auto":
-        runtime = _normalize_main_runtime(main_runtime)
         normalized = _normalize_aux_provider(runtime.get("provider") or _read_main_provider())
+    from providers.opencode_go import PROVIDER, panel_go_turn_key, profile_go_key, uses_panel_go_credentials
+    if normalized == PROVIDER and (turn_key := panel_go_turn_key(runtime)) is not None:
+        return f"panel-go:{_runtime_cache_discriminator('api_key', turn_key)}"
+    if uses_panel_go_credentials(normalized):
+        return f"panel-go:{_runtime_cache_discriminator('api_key', profile_go_key())}"
     if normalized in {"", "auto", "custom"}:
         return ""
     pool = _load_pool_with_credentials(normalized, " (cache hint)")
@@ -3662,6 +3661,8 @@ def _recoverable_pool_provider(
     None when the client targets a different host than the session's configured endpoint for that
     provider: a rejection there says nothing about the key, so rotating/quarantining it would kill a
     working credential (Miho report — proxy users)."""
+    if getattr(client, "_hermes_panel_go", False) is True:
+        return None
     normalized = _normalize_aux_provider(resolved_provider)
     base = str(getattr(client, "base_url", "") or "")
     runtime = _normalize_main_runtime(main_runtime)
@@ -3709,6 +3710,9 @@ def _recover_provider_pool(provider: str, exc: Exception, *, failed_api_key: str
     another process already rotated (current() would be None).
     """
     normalized = _normalize_aux_provider(provider)
+    from providers.opencode_go import uses_panel_go_credentials
+    if uses_panel_go_credentials(normalized):
+        return False
     try:
         pool = load_pool(normalized)
     except Exception as load_exc:
@@ -4571,6 +4575,7 @@ def _main_route_target(runtime: dict[str, Any], task: Optional[str]) -> tuple[st
 
 def _try_main_provider_route(
     main_provider: str, main_model: str, runtime_base_url: str, runtime_api_key: Any, runtime_api_mode: str,
+    *, main_runtime: Optional[dict[str, Any]] = None,
 ) -> Optional[tuple[Any, str, str]]:
     """Step 1: route aux onto the main provider + main model; None if unusable."""
     if not (main_provider and main_model and main_provider not in {"auto", ""}):
@@ -4609,7 +4614,7 @@ def _try_main_provider_route(
         return None
     client, resolved = resolve_provider_client(
         resolved_provider, main_model, explicit_base_url=explicit_base_url,
-        explicit_api_key=explicit_api_key, api_mode=runtime_api_mode or None,
+        explicit_api_key=explicit_api_key, api_mode=runtime_api_mode or None, main_runtime=main_runtime,
     )
     if client is None:
         return None
@@ -4669,7 +4674,7 @@ def _resolve_auto_route(
     runtime = _normalize_main_runtime(main_runtime)
     _warn_stale_openai_base_url(runtime.get("provider", ""))
     main_provider, main_model, base_url, api_key, api_mode = _main_route_target(runtime, task)
-    routed = _try_main_provider_route(main_provider, main_model, base_url, api_key, api_mode)
+    routed = _try_main_provider_route(main_provider, main_model, base_url, api_key, api_mode, main_runtime=runtime)
     if routed is not None:
         return routed
     if task:
@@ -4723,7 +4728,10 @@ def _to_async_client(sync_client, model: str, is_vision: bool = False):
     # merged last exactly as the SDK merges them on the sync client. See #109595.
     from agent.auxiliary_async_rebuild import async_api_key, configured_default_headers
     async_kwargs = {"api_key": async_api_key(sync_client), "base_url": sync_base_url}
-    if base_url_host_matches(sync_base_url, "openrouter.ai"):
+    panel_go = getattr(sync_client, "_hermes_panel_go", False) is True
+    if panel_go:
+        headers = None  # The pinned client already carries the official headers.
+    elif base_url_host_matches(sync_base_url, "openrouter.ai"):
         headers = _apply_user_default_headers(build_or_headers())
     elif _is_official_codex_base_url(sync_base_url):
         headers = _apply_user_default_headers(_codex_cloudflare_headers(sync_client.api_key, base_url=sync_base_url))
@@ -4739,11 +4747,12 @@ def _to_async_client(sync_client, model: str, is_vision: bool = False):
     if headers:
         async_kwargs["default_headers"] = headers
     _apply_required_codex_headers(async_kwargs, access_token=sync_client.api_key, base_url=sync_base_url)
-    async_kwargs = {**_openai_http_client_kwargs(sync_base_url, async_mode=True), **async_kwargs}
-    # Hermes owns the auxiliary retry/timeout budget; disable SDK-internal retries.
-    # See #54465.
+    async_kwargs = {**_openai_http_client_kwargs(sync_base_url, async_mode=True, **({"panel_go": True} if panel_go else {})), **async_kwargs}
     async_kwargs.setdefault("max_retries", 0)
-    return AsyncOpenAI(**async_kwargs), model
+    client = AsyncOpenAI(**async_kwargs)
+    if panel_go:
+        client._hermes_panel_go = True
+    return client, model
 
 
 def _normalize_resolved_model(model_name: Optional[str], provider: str) -> Optional[str]:
@@ -5362,38 +5371,6 @@ def _resolve_external_process_branch(req: _ResolveRequest, creds: dict[str, Any]
     return None, None
 
 
-def _resolve_registry_branch(req: _ResolveRequest) -> _ResolveResult:
-    """PROVIDER_REGISTRY providers, dispatched on ``auth_type``; unknown providers log once."""
-    provider = req.provider
-    try:
-        from hermes_cli.auth import (
-            PROVIDER_REGISTRY, resolve_api_key_provider_credentials,
-            resolve_external_process_provider_credentials,
-        )
-    except ImportError:
-        logger.debug("hermes_cli.auth not available for provider %s", provider)
-        return None, None
-    pconfig = PROVIDER_REGISTRY.get(provider)
-    if pconfig is None:
-        _log_once_debug(_LOGGED_UNKNOWN_PROVIDER_KEYS, provider,
-                        "resolve_provider_client: unknown provider %r", provider)
-        return None, None
-    auth_type = pconfig.auth_type
-    if auth_type == "api_key":
-        return _resolve_api_key_branch(req, pconfig, resolve_api_key_provider_credentials)
-    if auth_type == "external_process":
-        return _resolve_external_process_branch(req, resolve_external_process_provider_credentials(provider))
-    from agent.auxiliary_client_registry import REGISTRY_AUTHTYPE_ARMS
-    arm = REGISTRY_AUTHTYPE_ARMS.get(auth_type)
-    if arm is not None:
-        return arm(req)
-    # The first occurrence surfaces a real schema-drift bug; per-call retries stay silent.
-    _log_once_debug(_LOGGED_UNHANDLED_AUTHTYPE_KEYS, (auth_type, provider),
-                    "resolve_provider_client: unhandled auth_type %s for %s",
-                    auth_type, provider)
-    return None, None
-
-
 # Explicit providers with a dedicated branch; anything else falls through to named custom
 # providers → azure-foundry → PROVIDER_REGISTRY (order preserved from the original if-chain).
 _EXPLICIT_PROVIDER_BRANCHES: dict[str, Callable[[_ResolveRequest], _ResolveResult]] = {
@@ -5474,6 +5451,10 @@ def resolve_provider_client(
         provider, original_provider, model, async_mode, raw_codex,
         explicit_base_url, explicit_api_key, api_mode, main_runtime, is_vision, task,
     )
+    from agent.auxiliary_client_registry import resolve_panel_go_client, resolve_registry_client
+
+    if (panel_go := resolve_panel_go_client(req)) is not None:
+        return panel_go
     branch = _EXPLICIT_PROVIDER_BRANCHES.get(provider)
     alias_identity = original_provider.removeprefix("custom:")
     # A configured provider whose name collides with a local-server alias is still a named
@@ -5490,7 +5471,7 @@ def resolve_provider_client(
         return branch(req)
     if provider == "azure-foundry":
         return _resolve_azure_foundry_branch(req)
-    return _resolve_registry_branch(req)
+    return resolve_registry_client(req)
 
 
 # ── Public API ──────────────────────────────────────────────────────────────
@@ -5779,8 +5760,10 @@ def _client_cache_key(
     task: Optional[str] = None, model: Optional[str] = None,
 ) -> tuple:
     runtime = _normalize_main_runtime(main_runtime)
-    # `auto` resolves through the main runtime and task-specific policy, so both join the key.
-    runtime_key = tuple(_runtime_cache_discriminator(f, runtime.get(f, "")) for f in _MAIN_RUNTIME_FIELDS) if provider == "auto" else ()
+    # Keep a turn-pinned Panel route separate from the same provider on an ordinary CLI route.
+    from providers.opencode_go import PROVIDER
+    runtime_fields = (*_MAIN_RUNTIME_FIELDS, "source") if provider in ("auto", PROVIDER) else ()
+    runtime_key = tuple(_runtime_cache_discriminator(f, runtime.get(f, "")) for f in runtime_fields)
     task_key = (task or "", _task_prefers_fast_model(task)) if provider == "auto" else ""
     pool_hint = _pool_cache_hint(provider, main_runtime=main_runtime)
     # Model MUST be in the key: concurrent calls to the same endpoint with different models would

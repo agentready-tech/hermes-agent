@@ -1075,7 +1075,8 @@ def _apply_primary_runtime_fields(agent, rt: dict[str, Any]) -> None:
     agent.model = rt["model"]
     agent.provider = rt["provider"]
     agent.requested_provider = rt.get("requested_provider", agent.provider)
-    agent.base_url = rt["base_url"]           # setter updates _base_url_lower
+    agent._panel_go = rt.get("panel_go", False)
+    agent.base_url = rt["base_url"]
     from hermes_cli.providers import is_actual_route
     agent.api_mode = "chat_completions" if is_actual_route(agent.provider, agent.base_url) else rt["api_mode"]
     if hasattr(agent, "_transport_cache"):
@@ -1093,7 +1094,7 @@ def _build_anthropic_client_from_runtime(agent, rt: dict[str, Any]) -> None:
     agent._anthropic_base_url = rt["anthropic_base_url"]
     agent._anthropic_client = build_anthropic_client(
         rt["anthropic_api_key"], rt["anthropic_base_url"],
-        timeout=get_provider_request_timeout(agent.provider, agent.model),
+        timeout=get_provider_request_timeout(agent.provider, agent.model), **({"panel_go": True} if rt.get("panel_go") else {}),
     )
     agent._is_anthropic_oauth = rt["is_anthropic_oauth"]
     agent.client = None
@@ -2058,7 +2059,7 @@ _SWITCH_SNAPSHOT_FIELDS = (
     "model", "provider", "requested_provider", "base_url", "api_mode", "api_key", "client",
     "_anthropic_client", "_anthropic_api_key", "_anthropic_base_url", "_is_anthropic_oauth",
     "_config_context_length", "_reasoning_echo_flag", "runtime_capabilities",
-    "_credential_pool", "_credential_pool_entry_id",
+    "_credential_pool", "_credential_pool_entry_id", "_panel_go",
     "_codex_reasoning_replay_enabled", "_codex_reasoning_replay_rejected",
 )
 _MISSING = object()
@@ -2123,7 +2124,7 @@ def _resolve_switch_destination(agent, new_model, new_provider, base_url, api_mo
     return api_mode, base_url, destination_capabilities
 
 
-def _build_switched_client(agent, new_provider, api_key, base_url, api_mode, new_norm) -> None:
+def _build_switched_client(agent, new_provider, api_key, base_url, api_mode, new_norm, *, panel_go=False) -> None:
     """Build the client for the switched-to destination (MoA facade / native Anthropic / OpenAI wire)."""
     if new_norm == "moa":
         from agent.moa_loop import bind_moa_runtime
@@ -2162,7 +2163,7 @@ def _build_switched_client(agent, new_provider, api_key, base_url, api_mode, new
         agent._anthropic_base_url = base_url or getattr(agent, "_anthropic_base_url", None)
         agent._anthropic_client = build_anthropic_client(
             effective_key, agent._anthropic_base_url,
-            timeout=get_provider_request_timeout(agent.provider, agent.model),
+            timeout=get_provider_request_timeout(agent.provider, agent.model), **({"panel_go": True} if panel_go else {}),
         )
         agent._is_anthropic_oauth = anthropic_route_is_oauth(agent._anthropic_base_url, effective_key, provider=new_provider)
         agent.client = None
@@ -2170,32 +2171,19 @@ def _build_switched_client(agent, new_provider, api_key, base_url, api_mode, new
         return
     effective_base = base_url or agent.base_url
     agent._client_kwargs = {"api_key": api_key or agent.api_key, "base_url": effective_base}
-    try:
-        from hermes_cli.config import (
-            apply_custom_provider_tls_to_client_kwargs, get_compatible_custom_providers,
-            load_config_readonly,
-        )
-        # Read live config, not agent._custom_providers, so mid-session ssl_ca_cert / ssl_verify
-        # edits are honored.
-        # Read custom_providers from live config (not the init-time snapshot on ``agent._custom_providers``)
-        # so ssl_ca_cert / ssl_verify edits are honored when switching mid-session, matching the
-        # context-length reload below (#15779).
-        apply_custom_provider_tls_to_client_kwargs(
-            agent._client_kwargs, str(effective_base or ""),
-            get_compatible_custom_providers(load_config_readonly()),
-        )
-    except Exception:
-        logger.debug("custom-provider TLS resolution skipped on switch_model", exc_info=True)
+    if not panel_go:
+        from agent.client_lifecycle import apply_switched_custom_tls
+
+        apply_switched_custom_tls(agent, effective_base)
     timeout = get_provider_request_timeout(agent.provider, agent.model)
     if timeout is not None:
         agent._client_kwargs["timeout"] = timeout
-    # Reapply provider headers (OpenRouter HTTP-Referer/X-Title) lost when _client_kwargs was
-    # rebuilt; otherwise attribution shows "Unknown".
+    # Reapply attribution headers after replacing the client arguments.
     agent._apply_client_headers_for_base_url(effective_base)
     agent.client = agent._create_openai_client(dict(agent._client_kwargs), reason="switch_model", shared=True)
 
 
-def _swap_switch_runtime(agent, new_model, new_provider, api_key, base_url, api_mode, old_provider, old_norm, new_norm) -> None:
+def _swap_switch_runtime(agent, new_model, new_provider, api_key, base_url, api_mode, old_provider, old_norm, new_norm, panel_go=None) -> None:
     """Swap identity/transport fields, reload the pool, rebuild the client (rolled back by the caller on error)."""
     # Clear the per-config override so the new model's context window is re-resolved.
     agent._config_context_length = None
@@ -2224,7 +2212,13 @@ def _swap_switch_runtime(agent, new_model, new_provider, api_key, base_url, api_
         agent.api_key = api_key
     # Reload the credential pool on provider change: a pool with a mismatched provider makes
     # recover_with_credential_pool short-circuit. Reload failure is non-fatal.
-    if old_norm != new_norm or getattr(agent, "_credential_pool", None) is None:
+    from providers.opencode_go import PROVIDER, is_panel_go_endpoint
+    panel_go = agent._panel_go = panel_go if panel_go is not None else (new_norm == PROVIDER and is_panel_go_endpoint(agent.base_url))
+    if panel_go:
+        # Resolver supplied the profile's only Go credential. Rotation must never use a pool.
+        agent._credential_pool = None
+        agent._credential_pool_entry_id = None
+    elif old_norm != new_norm or getattr(agent, "_credential_pool", None) is None:
         # A pool bound to the old provider is worse than none: the recovery guard rejects it.
         agent._credential_pool = None
         agent._credential_pool_entry_id = None
@@ -2236,7 +2230,7 @@ def _swap_switch_runtime(agent, new_model, new_provider, api_key, base_url, api_
                 "switch_model: credential pool reload failed for %s (%s); "
                 "continuing without pool rotation this turn", new_provider, _pool_exc,
             )
-    _build_switched_client(agent, new_provider, api_key, base_url, api_mode, new_norm)
+    _build_switched_client(agent, new_provider, api_key, base_url, api_mode, new_norm, panel_go=panel_go)
     sync_credential_pool_entry_id(agent)
 
 
@@ -2317,14 +2311,13 @@ def _update_switch_compressor(agent, custom_providers, effective_context_length,
 
 
 def _build_primary_runtime_snapshot(agent, api_mode) -> dict[str, Any]:
-    """The ``_primary_runtime`` record that persists a switch across turns."""
     cc = getattr(agent, "context_compressor", None) or None
     rt = {
         "model": agent.model,
         "provider": agent.provider,
         "requested_provider": agent.requested_provider,
         "base_url": agent.base_url,
-        "api_mode": agent.api_mode,
+        "api_mode": agent.api_mode, "panel_go": agent._panel_go,
         "api_key": getattr(agent, "api_key", ""),
         "client_kwargs": dict(agent._client_kwargs),
         "use_prompt_caching": agent._use_prompt_caching,
@@ -2394,7 +2387,7 @@ def _persist_switch_billing_route(agent) -> None:
 
 
 def switch_model(
-    agent, new_model, new_provider, api_key='', base_url='', api_mode='', capabilities=None
+    agent, new_model, new_provider, api_key='', base_url='', api_mode='', capabilities=None, *, panel_go: bool | None = None
 ):
     """Switch the model/provider in-place for a live agent (rebuild clients, caching flags,
     compressor). Mirrors ``_try_activate_fallback()`` but also updates ``_primary_runtime`` so
@@ -2416,7 +2409,7 @@ def switch_model(
     snapshot = _snapshot_switch_state(agent)
     try:
         _swap_switch_runtime(
-            agent, new_model, new_provider, api_key, base_url, api_mode, old_provider, old_norm, new_norm
+            agent, new_model, new_provider, api_key, base_url, api_mode, old_provider, old_norm, new_norm, panel_go
         )
     except Exception:
         _restore_switch_snapshot(agent, snapshot)

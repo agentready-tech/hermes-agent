@@ -70,7 +70,8 @@ def _cfgset_model_ok(rid, key, value, warning="", confirm_message="", scope="ses
                confirm_message=confirm_message, scope=scope, **extra)
 
 
-def _stash_pending_model_switch(rid, key, value, session, confirmed, parsed, *, panel_selection=None):
+def _stash_pending_model_switch(rid, key, value, session, confirmed, parsed, *, panel_selection=None,
+                                panel_managed_revision=None):
     """No live swap while a turn streams (agent.switch_model() mutates fields the worker thread
     reads every iteration): stash the pick for the NEXT turn start. Selection guards run HERE (the
     only moment a confirm round-trip is possible; an unconfirmed stashed pick is dropped at turn
@@ -92,7 +93,8 @@ def _stash_pending_model_switch(rid, key, value, session, confirmed, parsed, *, 
     session["pending_model_switch"] = {
         "raw": value, "confirm_expensive_model": confirmed,
         "display_model": pending_model, "display_provider": pending_provider,
-        **({"panel_selection": panel_selection} if panel_selection is not None else {})}
+        **({"panel_selection": panel_selection} if panel_selection is not None else {}),
+        **({"panel_managed_revision": panel_managed_revision} if panel_managed_revision else {})}
     return _cfgset_model_ok(rid, key, pending_model, deferred=True)
 
 
@@ -115,11 +117,18 @@ def _set_model(rid, params, key, value, session):
         return _err(rid, 4002, "model value required")
     confirmed = bool(params.get("confirm_expensive_model", False))
     selection = params.get("panel_selection")
+    managed_revision = params.get("panel_managed_revision")
     receipt = ticket = None
     if session:
         from hermes_cli.model_switch import parse_model_switch_args
         sid = params.get("session_id", "")
         parsed_flags = parse_model_switch_args(value)
+        if managed_revision is not None:
+            from hermes_runtime.sessions import HOME_SESSION_ID
+            if (not isinstance(managed_revision, str) or not managed_revision or selection is not None
+                    or session.get("session_key") != HOME_SESSION_ID or parsed_flags.explicit_provider != "custom"
+                    or parsed_flags.scope not in {"default", "session"} or parsed_flags.errors):
+                return _err(rid, 4002, "Invalid Panel managed model selection")
         if selection is not None:
             if (parsed_flags.scope not in {"default", "session"} or parsed_flags.errors
                     or parsed_flags.force_refresh or parsed_flags.reasoning_effort):
@@ -138,7 +147,8 @@ def _set_model(rid, params, key, value, session):
         # turn thread applies it (_apply_pending_model_switch).
         if session.get("running") or session.get("_compute_host_active") or (ticket and session.get("agent") is None):
             reply = _stash_pending_model_switch(rid, key, value, session, confirmed, parsed_flags,
-                                                panel_selection=selection)
+                                                panel_selection=selection,
+                                                **({"panel_managed_revision": managed_revision} if managed_revision else {}))
             if receipt and reply.get("result", {}).get("deferred"):
                 reply["result"]["panel_selection"] = receipt
             return reply
@@ -159,8 +169,10 @@ def _set_model(rid, params, key, value, session):
                 return init_err
         with _session_profile_runtime_scope(session):
             result = _apply_model_switch(sid, session, value, confirm_expensive_model=confirmed,
-                                         parsed_flags=parsed_flags, persist_override=False if receipt else None,
-                                         **({"selection_ticket": ticket, "pin_session_override": False} if ticket else {}))
+                                         parsed_flags=parsed_flags, persist_override=False if receipt or managed_revision else None,
+                                         pin_session_override=not (ticket or managed_revision),
+                                         **({"selection_ticket": ticket} if ticket else {}),
+                                         **({"panel_managed_revision": managed_revision} if managed_revision else {}))
         if failed_agent_init and not result.get("confirm_required"):
             _restart_completed_failed_agent_build(sid, session, failed_ready)
             if init_err := _cfgset_await_agent(session, rid):

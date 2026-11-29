@@ -34,7 +34,7 @@ async def test_scoped_wire_promotion_and_main_turn_readback(main_home, monkeypat
     from websockets.asyncio.server import serve
 
     if ingress == "panel" and not _panel_script().is_file():
-        pytest.skip("cross-repository proof requires the sibling AGE-11 AgentReady checkout")
+        pytest.skip("cross-repository proof requires the sibling AgentReady checkout")
     home, db = main_home
     config_path = home / "config.yaml"
     config_path.write_text(json.dumps({
@@ -185,17 +185,21 @@ async def test_scoped_wire_promotion_and_main_turn_readback(main_home, monkeypat
 
 
 def _panel_script():
-    return (Path(__file__).resolve().parents[3] / "AgentReady" / "apps/control-plane/scripts"
-            / "subscriptions-hermes-loopback.mjs")
+    hermes_tree = Path(__file__).resolve().parents[2]
+    sibling = f"agentready-{hermes_tree.name.removeprefix('hermes-')}" if hermes_tree.name.startswith("hermes-") else "AgentReady"
+    worktree = hermes_tree.parent / sibling
+    if not worktree.is_dir():
+        worktree = hermes_tree.parent / "AgentReady"
+    return worktree / "apps/control-plane/scripts/subscriptions-hermes-loopback.mjs"
 
 
-async def _component_through_relay(service):
+async def _component_through_relay(service, provider="gemini"):
     from contextlib import suppress
     from websockets.exceptions import ConnectionClosed
     from hermes_runtime.standalone.panel import connection
 
     script = _panel_script()
-    child = await asyncio.create_subprocess_exec("node", str(script), cwd=script.parent.parent,
+    child = await asyncio.create_subprocess_exec("node", str(script), provider, cwd=script.parent.parent,
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
     output = []
     connector = None

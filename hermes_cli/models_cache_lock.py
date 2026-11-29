@@ -35,3 +35,31 @@ def write_under_cache_lock(path: Path, write: Callable[[], None]) -> None:
             write()
     except (OSError, TimeoutError):
         logger.debug("provider models cache write skipped (%s)", path, exc_info=True)
+
+
+def clear_provider_models_file(provider: str | None, *, strict: bool) -> None:
+    from hermes_cli.models import (
+        _load_provider_models_cache, _normalized_cache_slug, _provider_models_cache_path,
+        _read_json_cache, _save_provider_models_cache, _write_json_cache,
+    )
+
+    path = _provider_models_cache_path()
+
+    def clear_file() -> None:
+        if provider is None:
+            path.unlink(missing_ok=True)
+            return
+        cache = (_read_json_cache(path, errors=(FileNotFoundError, ValueError)) or {}) if strict else _load_provider_models_cache()
+        normalized = _normalized_cache_slug(provider)
+        if normalized in cache:
+            del cache[normalized]
+            if strict:
+                _write_json_cache(path, cache, indent=None)
+            else:
+                _save_provider_models_cache(cache)
+
+    if strict:
+        with provider_models_cache_lock(path):
+            clear_file()
+    else:
+        write_under_cache_lock(path, clear_file)

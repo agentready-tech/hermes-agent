@@ -21,6 +21,59 @@ _ANTHROPIC_SLOT = "_request_anthropic_client_cache"
 _NO_SOCKETS_SUFFIX = " — no sockets found; in-flight request may keep running until the provider finishes"
 
 
+def apply_openai_header_policy(agent, client_kwargs: dict[str, Any]) -> None:
+    """Mutate ``client_kwargs`` (== ``agent._client_kwargs``) with header/TLS policy, in order:
+    OpenRouter Claude beta header → model.default_headers → custom-provider TLS/extra_headers."""
+    # Fine-grained tool streaming for Claude on OpenRouter: without the beta header
+    # Anthropic buffers the whole tool call and OpenRouter's proxy times out.
+    from agent.anthropic_adapter import _TOOL_STREAMING_BETA
+
+    _effective_base = str(client_kwargs.get("base_url", "")).lower()
+    if base_url_host_matches(_effective_base, "openrouter.ai") and "claude" in (agent.model or "").lower():
+        headers = client_kwargs.get("default_headers") or {}
+        existing_beta = headers.get("x-anthropic-beta", "")
+        if _TOOL_STREAMING_BETA not in existing_beta:
+            headers["x-anthropic-beta"] = ",".join(filter(None, (existing_beta, _TOOL_STREAMING_BETA)))
+            client_kwargs["default_headers"] = headers
+    # model.default_headers override provider/SDK defaults (WAFs rejecting SDK headers).
+    if getattr(agent, "_panel_go", False) is True:
+        return
+    agent._apply_user_default_headers()
+    try:
+        from hermes_cli.config import (
+            apply_custom_provider_extra_headers_to_client_kwargs,
+            apply_custom_provider_tls_to_client_kwargs, get_compatible_custom_providers,
+            load_config,
+        )
+        _cp_entries = get_compatible_custom_providers(load_config())
+        _cp_base_url = str(client_kwargs.get("base_url") or agent.base_url or "")
+        apply_custom_provider_tls_to_client_kwargs(client_kwargs, _cp_base_url, _cp_entries)
+        # Per-provider extra_headers applied last so the most specific config level wins.
+        # SECURITY: values may carry credentials — never log them.
+        apply_custom_provider_extra_headers_to_client_kwargs(client_kwargs, _cp_base_url, _cp_entries)
+    except Exception:
+        logger.debug("custom-provider TLS resolution skipped", exc_info=True)
+
+
+def apply_switched_custom_tls(agent, effective_base):
+    try:
+        from hermes_cli.config import (
+            apply_custom_provider_tls_to_client_kwargs, get_compatible_custom_providers,
+            load_config_readonly,
+        )
+        # Read live config, not agent._custom_providers, so mid-session ssl_ca_cert / ssl_verify
+        # edits are honored.
+        # Read custom_providers from live config (not the init-time snapshot on ``agent._custom_providers``)
+        # so ssl_ca_cert / ssl_verify edits are honored when switching mid-session, matching the
+        # context-length reload below (#15779).
+        apply_custom_provider_tls_to_client_kwargs(
+            agent._client_kwargs, str(effective_base or ""),
+            get_compatible_custom_providers(load_config_readonly()),
+        )
+    except Exception:
+        logger.debug("custom-provider TLS resolution skipped on switch_model", exc_info=True)
+
+
 def _routermint_headers() -> dict:
     """User-Agent RouterMint needs to avoid Cloudflare 1010 blocks."""
     from hermes_cli.version_info import get_version_info
@@ -504,12 +557,14 @@ class ClientLifecycleMixin:
         return (
             "direct", self._anthropic_api_key, getattr(self, "_anthropic_base_url", None),
             get_provider_request_timeout(self.provider, self.model), bool(getattr(self, "_oauth_1m_beta_disabled", False)),
+            getattr(self, "_panel_go", False) is True,
         )
 
     def _build_direct_anthropic_client(self, token: str, base_url: Any) -> Any:
         """Native Anthropic client for ``token``/``base_url`` with the provider/model request timeout."""
         from agent.anthropic_adapter import build_anthropic_client
-        return build_anthropic_client(token, base_url, timeout=get_provider_request_timeout(self.provider, self.model))
+        return build_anthropic_client(token, base_url, timeout=get_provider_request_timeout(self.provider, self.model),
+                                      **({"panel_go": True} if getattr(self, "_panel_go", False) is True else {}))
 
     def _anthropic_oauth_flag(self, token: str) -> bool:
         """OAuth flag only on native Anthropic routes; third-party Anthropic-protocol endpoints must not trip OAuth paths."""
@@ -520,7 +575,8 @@ class ClientLifecycleMixin:
         from agent.anthropic_adapter import build_anthropic_bedrock_client, build_anthropic_client
         if key[0] == "bedrock":
             return build_anthropic_bedrock_client(key[1])
-        return build_anthropic_client(key[1], key[2], timeout=key[3], drop_context_1m_beta=key[4])
+        return build_anthropic_client(key[1], key[2], timeout=key[3], drop_context_1m_beta=key[4],
+                                      **({"panel_go": True} if key[5] else {}))
 
     def _create_request_anthropic_client(self, *, reason: str) -> Any:
         """Build (or reuse) a request-local Anthropic client for one in-flight call.
@@ -697,11 +753,40 @@ class ClientLifecycleMixin:
             return False
 
 
+    def _require_panel_go_key(self) -> str:
+        from providers.opencode_go import PanelGoCredentialError, profile_go_key
+
+        if key := profile_go_key():
+            return key
+        self.api_key = self._anthropic_api_key = ""
+        self._env_creds_seen = None
+        self._client_kwargs.pop("api_key", None)
+        runtime = getattr(self, "_primary_runtime", None) or {}
+        for field in ("api_key", "anthropic_api_key", "compressor_api_key"):
+            if field in runtime:
+                runtime[field] = ""
+        runtime.get("client_kwargs", {}).pop("api_key", None)
+        if compressor := getattr(self, "context_compressor", None):
+            compressor.api_key = ""
+        self.release_clients()
+        anthropic, self._anthropic_client = getattr(self, "_anthropic_client", None), None
+        if anthropic is not None:
+            with suppress(Exception):
+                anthropic.close()
+        raise PanelGoCredentialError("OpenCode Go is disconnected. Connect it again in Panel.")
+
     def _resolve_env_credentials(self) -> Optional[tuple]:
         """Current ``.env``-sourced ``(api_key, base_url, default_base)`` for this provider, or ``None``.
 
         Covers registry api-key providers and named custom providers with ``key_env``.
         """
+        if getattr(self, "_panel_go", False) is True:
+            from hermes_cli.models import normalize_opencode_base_url
+            from providers.opencode_go import BASE_URL, PROVIDER
+
+            key = self._require_panel_go_key()
+            base_url = normalize_opencode_base_url(PROVIDER, self.api_mode, BASE_URL)
+            return key, base_url, base_url
         try:
             from agent.credential_pool import get_env_prefer_dotenv
             from hermes_cli.auth import PROVIDER_REGISTRY
@@ -770,7 +855,19 @@ class ClientLifecycleMixin:
         latter resolve to ``provider="custom"`` with no registry entry, so they are matched through the
         runtime provider's config lookup instead.
         """
-        if self.api_mode != "chat_completions" or getattr(self, "_fallback_activated", False):
+        panel_go = getattr(self, "_panel_go", False) is True
+        if panel_go and self.api_mode == "anthropic_messages":
+            key = self._require_panel_go_key()
+            if self.api_key == key:
+                return False
+            client = self._build_direct_anthropic_client(key, self.base_url)
+            previous, self._anthropic_client = self._anthropic_client, client
+            self.api_key = self._anthropic_api_key = key
+            if previous is not None:
+                with suppress(Exception):
+                    previous.close()
+            return True
+        if not panel_go and (self.api_mode != "chat_completions" or getattr(self, "_fallback_activated", False)):
             return False
         resolved = self._resolve_env_credentials()
         if resolved is None:
@@ -962,6 +1059,8 @@ class ClientLifecycleMixin:
                 profile = get_provider_profile(self.provider)
                 if profile and profile.default_headers and (profile_headers := dict(profile.default_headers)):
                     self._client_kwargs["default_headers"] = profile_headers
+        if getattr(self, "_panel_go", False) is True:
+            return
         # User overrides win over URL/profile defaults for the same route; a swap to another endpoint must not
         # inherit them.
         if apply_user_headers:
@@ -1031,6 +1130,9 @@ class ClientLifecycleMixin:
         """
         self._client_kwargs.pop("ssl_verify", None)
         self._client_kwargs.pop("ssl_ca_cert", None)
+        if getattr(self, "_panel_go", False) is True:
+            self._apply_client_headers_for_base_url(self.base_url)
+            return
         try:
             from hermes_cli.config import (
                 apply_custom_provider_tls_to_client_kwargs, get_compatible_custom_providers, load_config_readonly,

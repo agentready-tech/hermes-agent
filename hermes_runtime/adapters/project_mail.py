@@ -158,7 +158,8 @@ def _project_owner(runner, event, root_actor, ancestors):
         creds = _resolve_delegation_credentials(delegation, parent)
         runtime = _resolve_child_runtime(parent, delegation, parent.api_key, model=creds["model"],
             override_provider=creds["provider"], override_base_url=creds["base_url"], override_api_key=creds["api_key"],
-            override_api_mode=creds["api_mode"], override_acp_command=creds.get("command"), override_acp_args=creds.get("args"))
+            override_api_mode=creds["api_mode"], override_acp_command=creds.get("command"),
+            override_acp_args=creds.get("args"), override_panel_go=creds.get("panel_go"))
         enabled, disabled = _resolve_child_toolsets(parent, None, "orchestrator")
         pool = _resolve_child_credential_pool(runtime["provider"], parent, runtime["base_url"],
                                               effective_requested_provider=runtime.get("requested_provider"))

@@ -125,7 +125,7 @@ class GatewayAgentCacheMixin:
                 model,
                 hashlib.sha256(_api_key.encode()).hexdigest() if _api_key else "",
                 runtime.get("base_url", ""), runtime.get("provider", ""),
-                runtime.get("requested_provider", ""), runtime.get("api_mode", ""),
+                runtime.get("requested_provider", ""), runtime.get("api_mode", ""), runtime.get("panel_go"),
                 sorted((runtime.get("capabilities") or {}).items()),
                 sorted(enabled_toolsets) if enabled_toolsets else [],
                 # reasoning_config excluded — set per-message on the cached agent; no prompt/tool effect.
@@ -203,6 +203,9 @@ class GatewayAgentCacheMixin:
         if not override:
             return model, runtime_kwargs
         model = override.get("model", model)
+        if runtime_kwargs.get("panel_go") is True:
+            # The Go resolver already bound this model to the profile credential and official endpoint.
+            return model, runtime_kwargs
         for key in _OVERRIDE_APPLY_KEYS:
             val = override.get(key)
             if val is not None:

@@ -753,9 +753,7 @@ def _init_anthropic_client(agent, api_key, base_url, _provider_timeout):
         if not agent.quiet_mode:
             print(f"🤖 AI Agent initialized with model: {agent.model} (AWS Bedrock + AnthropicBedrock SDK, {agent._bedrock_region})")
         return
-    # ANTHROPIC_TOKEN fallback only for native Anthropic — other anthropic_messages providers
-    # must use their own key or Anthropic credentials leak to third-party endpoints.
-    # Falling back would send Anthropic credentials to third-party endpoints (Fixes #1739, #minimax-401).
+    # Only native Anthropic may inherit ANTHROPIC_TOKEN (#1739).
     _is_native_anthropic = agent.provider == "anthropic"
     effective_key = api_key or (resolve_anthropic_token(model=getattr(agent, "model", None)) if _is_native_anthropic else None) or ""
 
@@ -782,7 +780,7 @@ def _init_anthropic_client(agent, api_key, base_url, _provider_timeout):
     # cause 401/403 on their endpoints. See #1739.
     from agent.anthropic_credentials import anthropic_route_is_oauth
     agent._is_anthropic_oauth = anthropic_route_is_oauth(base_url, effective_key, provider=agent.provider)
-    agent._anthropic_client = build_anthropic_client(effective_key, base_url, timeout=_provider_timeout)
+    agent._anthropic_client = build_anthropic_client(effective_key, base_url, timeout=_provider_timeout, **({"panel_go": True} if getattr(agent, "_panel_go", False) is True else {}))
     if not agent.quiet_mode:
         print(f"🤖 AI Agent initialized with model: {agent.model} (Anthropic native)")
         _print_key_banner(effective_key, "token")
@@ -954,38 +952,6 @@ def _routed_client_kwargs(agent, fallback_model, _provider_timeout) -> Optional[
     )
 
 
-def _apply_openai_header_policy(agent, client_kwargs: dict[str, Any]) -> None:
-    """Mutate ``client_kwargs`` (== ``agent._client_kwargs``) with header/TLS policy, in order:
-    OpenRouter Claude beta header → model.default_headers → custom-provider TLS/extra_headers."""
-    # Fine-grained tool streaming for Claude on OpenRouter: without the beta header
-    # Anthropic buffers the whole tool call and OpenRouter's proxy times out.
-    from agent.anthropic_adapter import _TOOL_STREAMING_BETA
-
-    _effective_base = str(client_kwargs.get("base_url", "")).lower()
-    if base_url_host_matches(_effective_base, "openrouter.ai") and "claude" in (agent.model or "").lower():
-        headers = client_kwargs.get("default_headers") or {}
-        existing_beta = headers.get("x-anthropic-beta", "")
-        if _TOOL_STREAMING_BETA not in existing_beta:
-            headers["x-anthropic-beta"] = ",".join(filter(None, (existing_beta, _TOOL_STREAMING_BETA)))
-            client_kwargs["default_headers"] = headers
-    # model.default_headers override provider/SDK defaults (WAFs rejecting SDK headers).
-    agent._apply_user_default_headers()
-    try:
-        from hermes_cli.config import (
-            apply_custom_provider_extra_headers_to_client_kwargs,
-            apply_custom_provider_tls_to_client_kwargs, get_compatible_custom_providers,
-            load_config,
-        )
-        _cp_entries = get_compatible_custom_providers(load_config())
-        _cp_base_url = str(client_kwargs.get("base_url") or agent.base_url or "")
-        apply_custom_provider_tls_to_client_kwargs(client_kwargs, _cp_base_url, _cp_entries)
-        # Per-provider extra_headers applied last so the most specific config level wins.
-        # SECURITY: values may carry credentials — never log them.
-        apply_custom_provider_extra_headers_to_client_kwargs(client_kwargs, _cp_base_url, _cp_entries)
-    except Exception:
-        logger.debug("custom-provider TLS resolution skipped", exc_info=True)
-
-
 def _init_openai_client(agent, api_key, base_url, fallback_model, _provider_timeout):
     if api_key and base_url:
         client_kwargs = _explicit_client_kwargs(agent, api_key, base_url, _provider_timeout)
@@ -1008,7 +974,9 @@ def _init_openai_client(agent, api_key, base_url, fallback_model, _provider_time
             raise
 
     agent._client_kwargs = client_kwargs  # also reused when rebuilding after interrupt
-    _apply_openai_header_policy(agent, client_kwargs)
+    from agent.client_lifecycle import apply_openai_header_policy
+
+    apply_openai_header_policy(agent, client_kwargs)
     agent.api_key = client_kwargs.get("api_key", "")
     agent.base_url = client_kwargs.get("base_url", agent.base_url)
     try:
@@ -1024,8 +992,10 @@ def _init_openai_client(agent, api_key, base_url, fallback_model, _provider_time
         raise RuntimeError(f"Failed to initialize OpenAI client: {e}")
 
 
-def _build_client(agent, api_key, base_url, fallback_model):
+def _build_client(agent, api_key, base_url, fallback_model, panel_go=None):
     from agent.agy_turn import initialize
+    from providers.opencode_go import PROVIDER, is_panel_go_endpoint
+    agent._panel_go = panel_go if panel_go is not None else (agent.provider == PROVIDER and is_panel_go_endpoint(base_url))
     agent._anthropic_client = None
     agent._is_anthropic_oauth = False
     if initialize(agent, base_url):
@@ -2176,7 +2146,7 @@ def _snapshot_primary_runtime(agent):
         "provider": agent.provider,
         "requested_provider": agent.requested_provider,
         "base_url": agent.base_url,
-        "api_mode": agent.api_mode,
+        "api_mode": agent.api_mode, "panel_go": getattr(agent, "_panel_go", False) is True,
         "api_key": getattr(agent, "api_key", ""),
         "request_overrides": dict(getattr(agent, "request_overrides", {}) or {}),
         "client_kwargs": dict(agent._client_kwargs),
@@ -2275,7 +2245,7 @@ def init_agent(
     checkpoint_max_snapshots: int = 20, checkpoint_max_total_size_mb: int = 500,
     checkpoint_max_file_size_mb: int = 10, pass_session_id: bool = False,
     requested_provider: str | None = None, capabilities: Optional[dict[str, bool]] = None, cwd: Optional[str] = None,
-    side_agent: bool = False, memory_manager=None,
+    side_agent: bool = False, memory_manager=None, panel_go: bool | None = None,
     tool_result_metadata_callback: Optional[Callable[..., dict]] = None,
 ):
     from agent.safe_worker_policy import safe_worker_enabled
@@ -2349,7 +2319,7 @@ def init_agent(
     _init_turn_state(agent, run_budget_seconds)
     _setup_logging(agent)
     _set_defaults(agent, _STREAM_STATE)
-    _build_client(agent, api_key, base_url, fallback_model)
+    _build_client(agent, api_key, base_url, fallback_model, panel_go)
     _init_fallback_chain(agent, fallback_model)
     _load_tools(agent, enabled_toolsets, disabled_toolsets)
     init_session_state(

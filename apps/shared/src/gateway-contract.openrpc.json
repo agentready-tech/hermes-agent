@@ -12766,6 +12766,18 @@
               }
             ],
             "default": null
+          },
+          "panel_managed_revision": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Panel Managed Revision"
           }
         },
         "required": [

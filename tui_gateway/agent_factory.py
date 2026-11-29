@@ -177,6 +177,20 @@ def _stored_session_runtime_overrides(row: dict | None) -> dict:
     return overrides
 
 
+def _restore_profile_model_state(session: dict, row: dict | None) -> None:
+    if not row:
+        return
+    model_config = _parse_model_config(row.get("model_config"), quiet=True)
+    if _row_follows_profile(row):
+        session["follow_profile_config"] = True
+        session["composer_override_profile"] = (
+            model_config.get("composer_override_profile") if session.get("model_override") else None
+        )
+    selection = model_config.get("panel_go_selection")
+    if isinstance(selection, list) and len(selection) == 2 and all(isinstance(v, str) and v for v in selection):
+        session["panel_go_selection"] = tuple(selection)
+
+
 def _runtime_model_config(agent, existing: dict | None = None) -> dict:
     """Merge the agent's CURRENT runtime identity onto the row's persisted ``model_config``. Falsy agent
     attributes DELETE the key rather than skip the write: resume reads provider/endpoint from this JSON
@@ -222,6 +236,8 @@ def _persist_live_session_runtime(session: dict | None) -> None:
             model_config["composer_override_profile"] = composer_profile
         elif "composer_override_profile" in session:
             model_config.pop("composer_override_profile", None)
+        if (selection := session.get("panel_go_selection")) is not None:
+            model_config["panel_go_selection"] = selection
         if (tier_override := session.get("create_service_tier_override")) is not None:
             # agent.service_tier is None for explicit normal; without this the distinction is erased on every persist.
             model_config["service_tier"] = tier_override or "normal"
@@ -576,6 +592,10 @@ def _resolve_agent_model_runtime(model_override, provider_override) -> tuple[str
         resolution.runtime["_fallback_notice"] = pre_agent_fallback_notice(
             primary_provider, model, resolution.runtime.get("provider"), resolution.selected_model)
         return resolution.selected_model, resolution.runtime
+    from providers.opencode_go import RUNTIME_SOURCE as PANEL_GO_RUNTIME
+
+    if resolution.runtime.get("source") == PANEL_GO_RUNTIME:
+        return model, resolution.runtime
     if resolution.runtime.get("source") == "local-runtime":
         # Live supervisor beat any persisted loopback URL for this identity.
         overrides.pop("base_url", None)
@@ -651,7 +671,7 @@ def _make_agent(
         session = _sessions.get(sid)
     agent = AIAgent(
         model=model, max_iterations=_cfg_max_turns(cfg, 500), provider=runtime.get("provider"),
-        requested_provider=runtime.get("requested_provider"),
+        requested_provider=runtime.get("requested_provider"), panel_go=runtime.get("panel_go", False),
         base_url=runtime.get("base_url"), api_key=runtime.get("api_key"), api_mode=runtime.get("api_mode"),
         acp_command=runtime.get("command"), acp_args=runtime.get("args"),
         credential_pool=runtime.get("credential_pool"), quiet_mode=True,

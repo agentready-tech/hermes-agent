@@ -578,7 +578,7 @@ def _run_agent(
             api_key=runtime.get("api_key"),
             base_url=runtime.get("base_url"),
             provider=runtime.get("provider"),
-            requested_provider=runtime.get("requested_provider"),
+            requested_provider=runtime.get("requested_provider"), panel_go=runtime.get("panel_go", False),
             api_mode=runtime.get("api_mode"),
             model=choice.model,
             enabled_toolsets=toolsets_list,

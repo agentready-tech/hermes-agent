@@ -155,3 +155,15 @@ def test_agent_close_closes_cached_request_client():
 
         # Idempotent: a second teardown must not error or double-act.
         agent._close_cached_request_anthropic_client(reason="agent_close")
+
+
+def test_panel_go_policy_change_invalidates_the_messages_client():
+    agent = _make_agent(provider="opencode-go", base_url="https://opencode.ai/zen/go")
+    with _Harness(agent):
+        ordinary = agent._create_request_anthropic_client(reason="chat_completion_request")
+        agent._close_request_anthropic_client(ordinary, reason="request_complete")
+        agent._panel_go = True
+        protected = agent._create_request_anthropic_client(reason="chat_completion_request")
+        assert protected is not ordinary
+        assert ordinary.is_closed
+        agent._close_request_anthropic_client(protected, reason="request_complete")

@@ -1827,7 +1827,7 @@ def _resolve_job_runtime(job: dict, job_id: str, jc: _CronJobConfig) -> tuple[di
 
 def _load_credential_pool(runtime: dict, job_id: str):
     runtime_provider = str(runtime.get("provider") or "").strip().lower()
-    if not runtime_provider:
+    if not runtime_provider or runtime.get("panel_go"):
         return None
     try:
         from agent.credential_pool import load_pool
@@ -2494,7 +2494,7 @@ def _construct_cron_agent(AIAgent, job: dict, _cfg: dict, setup: _CronAgentSetup
         api_key=runtime.get("api_key"),
         base_url=runtime.get("base_url"),
         provider=runtime.get("provider"),
-        requested_provider=runtime.get("requested_provider"),
+        requested_provider=runtime.get("requested_provider"), panel_go=runtime.get("panel_go", False),
         api_mode=runtime.get("api_mode"),
         request_overrides=runtime.get("request_overrides"),
         acp_command=runtime.get("command"),

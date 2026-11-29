@@ -1562,6 +1562,17 @@ def _codex_app_server_turn(agent: Any, s: Any) -> Optional[dict[str, Any]]:
     return None
 
 
+def _refresh_turn_credentials(agent: Any) -> None:
+    # Adopt ~/.hermes/.env credential/base-url edits made since the last turn — a
+    # Settings save updates .env, not this worker's client (#67821). No-op if unchanged.
+    try:
+        agent._try_refresh_env_client_credentials()
+    except Exception:
+        if getattr(agent, "_panel_go", False) is True:
+            raise
+        logger.debug("per-turn env credential refresh failed", exc_info=True)
+
+
 def _run_conversation_turn(
     agent,
     user_message: Any,
@@ -1600,12 +1611,7 @@ def _run_conversation_turn(
     agent._last_compression_attempt_in_place = None
     begin_fast_mode_turn(agent, conversation_history)
 
-    # Adopt ~/.hermes/.env credential/base-url edits made since the last turn — a
-    # Settings save updates .env, not this worker's client (#67821). No-op if unchanged.
-    try:
-        agent._try_refresh_env_client_credentials()
-    except Exception:
-        logger.debug("per-turn env credential refresh failed", exc_info=True)
+    _refresh_turn_credentials(agent)
 
     # Per-turn setup: build_turn_context mutates ``agent`` and returns the locals the loop reads.
     try:

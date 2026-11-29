@@ -2556,7 +2556,7 @@ def _env_write_lock(env_path: Path):
         yield
 
 
-def _write_env_lines(env_path: Path, lines: list, *, preserve_mode: bool) -> None:
+def _write_env_lines(env_path: Path, lines: list, *, preserve_mode: bool, private: bool = False) -> None:
     """Atomically replace ``.env`` (tmp file + fsync + rename).
     ``preserve_mode`` keeps the original file mode (e.g. 0640 for Docker volume mounts) instead of
     letting ``_secure_file`` tighten to 0600; a new file is always secured."""
@@ -2568,6 +2568,8 @@ def _write_env_lines(env_path: Path, lines: list, *, preserve_mode: bool) -> Non
     fd, tmp_path = mkstemp_beside(env_path, suffix=".tmp", prefix=".env_")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
+            if private:
+                os.chmod(tmp_path, 0o600)
             f.writelines(lines)
             f.flush()
             os.fsync(f.fileno())
@@ -2578,6 +2580,8 @@ def _write_env_lines(env_path: Path, lines: list, *, preserve_mode: bool) -> Non
         except OSError:
             pass
         raise
+    if private:
+        return  # The atomically installed inode already has mode 0600.
     if original_mode is not None:
         try:
             os.chmod(env_path, original_mode)
@@ -2641,35 +2645,6 @@ def _env_line_defines_key(line: str, key: str, *, is_windows: Optional[bool] = N
     ) == _env_var_policy_name(key, is_windows=is_windows)
 
 
-def _publish_env_value(key: str, value: Optional[str]) -> None:
-    """Publish a just-persisted ``.env`` change to the live process.
-    Under a multiplexed gateway a routed profile's write must not land in the SHARED
-    ``os.environ`` where every profile sees it; the installed scope mapping is updated instead so
-    same-turn reads see the change. All other callers keep the legacy ``os.environ`` publish.
-
-    ``save_env_value`` / ``remove_env_value`` already target the right file (``get_env_path()`` honors the
-    profile-home override), but the in-process mirror historically went straight to ``os.environ``. See
-    #77490, #88441.
-    """
-    try:
-        from agent.secret_scope import current_secret_scope, serves_routed_profile
-
-        scope, routed = current_secret_scope(), serves_routed_profile()
-    except Exception:
-        scope, routed = None, False
-    # The launch profile's own body runs under a scope snapshot even single-profile (the TUI /
-    # dashboard launch scope), so a same-request read after the write must see it there too; a
-    # routed profile's value never reaches the shared process env.
-    targets = [scope] if isinstance(scope, dict) else []
-    if not routed and (scope is None or isinstance(scope, dict)):
-        targets.append(os.environ)
-    for target in targets:
-        if value is None:
-            target.pop(key, None)
-        else:
-            target[key] = value
-
-
 def env_write_refusal(key: str, action: str) -> Optional[str]:
     """The ``.env`` write-lock refusal for ``key``, or None when the write is allowed.
     Two distinct locks: ``is_managed()`` (package-manager install) and the managed *scope*
@@ -2706,10 +2681,12 @@ def _managed_source(filename: str):
     return (managed_dir / filename) if managed_dir else "the managed scope"
 
 
-def save_env_value(key: str, value: str):
+def save_env_value(key: str, value: str, *, profile_only: bool = False):
     """Save or update a value in ~/.hermes/.env (also matching ``export KEY=`` lines, so a save
     never appends a second line that a later delete would resurrect)."""
-    if _env_write_blocked(key, "set"):
+    if profile_only:
+        require_env_writable(key, "set")
+    elif _env_write_blocked(key, "set"):
         return
     validate_env_var_name_for_write(key)
     value = value.replace("\n", "").replace("\r", "")
@@ -2723,15 +2700,18 @@ def save_env_value(key: str, value: str):
 
         idx = next((i for i, line in enumerate(lines) if _env_line_defines_key(line, key)), None)
         if idx is not None:
+            if profile_only:
+                lines[idx + 1:] = [line for line in lines[idx + 1:] if not _env_line_defines_key(line, key)]
             lines[idx] = f"{key}={serialized_value}\n"
         else:
             if lines and not lines[-1].endswith("\n"):
                 lines[-1] += "\n"
             lines.append(f"{key}={serialized_value}\n")
 
-        _write_env_lines(env_path, lines, preserve_mode=env_path.exists())
-    _publish_env_value(key, value)
-    invalidate_env_cache()
+        _write_env_lines(env_path, lines, preserve_mode=not profile_only and env_path.exists(), private=profile_only)
+    from hermes_cli.config_env_routing import publish_env_change
+
+    publish_env_change(env_path, key, value, profile_only)
 
 
 def custom_endpoint_key_env(identity: str) -> str:
@@ -2743,25 +2723,25 @@ def custom_endpoint_key_env(identity: str) -> str:
     return f"HERMES_CUSTOM_{slug}_API_KEY" if slug else "HERMES_CUSTOM_API_KEY"
 
 
-def remove_env_value(key: str) -> bool:
+def remove_env_value(key: str, *, profile_only: bool = False) -> bool:
     """Remove a key from ~/.hermes/.env and os.environ; True if it was found and removed."""
-    if _env_write_blocked(key, "remove"):
+    if profile_only:
+        require_env_writable(key, "remove")
+    elif _env_write_blocked(key, "remove"):
         return False
     if not _ENV_VAR_NAME_RE.match(key):
         raise ValueError(f"Invalid environment variable name: {key!r}")
     env_path = get_env_path()
-    if not env_path.exists():
-        _publish_env_value(key, None)
-        return False
-
     with _env_write_lock(env_path):
-        lines = _read_env_lines(env_path)
+        exists = env_path.exists()
+        lines = _read_env_lines(env_path) if exists else []
         new_lines = [line for line in lines if not _env_line_defines_key(line, key)]
         found = len(new_lines) < len(lines)
-        if found:
-            _write_env_lines(env_path, new_lines, preserve_mode=True)
-    _publish_env_value(key, None)
-    invalidate_env_cache()
+        if found or (profile_only and exists and stat.S_IMODE(env_path.stat().st_mode) != 0o600):
+            _write_env_lines(env_path, new_lines, preserve_mode=not profile_only, private=profile_only)
+    from hermes_cli.config_env_routing import publish_env_change
+
+    publish_env_change(env_path, key, None, profile_only)
     return found
 
 
@@ -2800,21 +2780,12 @@ def save_env_value_secure(key: str, value: str) -> dict[str, Any]:
     return {"success": True, "stored_as": key, "validated": False}
 
 
-def reload_env() -> int:
-    """Re-read ~/.hermes/.env into os.environ; returns count of vars changed.
-    Removes deleted vars only when known to Hermes (OPTIONAL_ENV_VARS and _EXTRA_ENV_KEYS) so
-    unrelated environment is never clobbered."""
-    env_vars = load_env()
-    count = 0
-    for key, value in env_vars.items():
-        if os.environ.get(key) != value:
-            os.environ[key] = value
-            count += 1
-    for key in (set(OPTIONAL_ENV_VARS) | _EXTRA_ENV_KEYS) - set(env_vars):
-        if key in os.environ:
-            del os.environ[key]
-            count += 1
-    return count
+def reload_env(*, protect_missing_config: bool = False) -> int:
+    """Re-read the profile's .env, counting the process environment changes."""
+    from hermes_cli.env_loader import reload_process_dotenv
+
+    return reload_process_dotenv(get_env_path().parent, load_env(), set(OPTIONAL_ENV_VARS) | _EXTRA_ENV_KEYS,
+                                 protect_missing_config=protect_missing_config)
 
 
 def _scoped_environ_get(key: str) -> Optional[str]:

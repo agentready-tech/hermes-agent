@@ -269,34 +269,22 @@ def test_opencode_go_plan_windows_reach_usage_through_profile_hook(opencode_go_p
 
     from agent.account_usage import fetch_account_usage
 
-    class _Response:
-        status_code = 200
+    import io
+    import json
 
-        def raise_for_status(self):
-            return None
+    def usage(request, *, timeout, follow_redirects, ssl_context):
+        assert request.full_url == "https://opencode.ai/zen/go/v1/usage"
+        assert request.get_header("Authorization") == "Bearer sk-test"
+        assert 0 < timeout <= 5 and not follow_redirects and ssl_context.check_hostname
+        response = io.BytesIO(json.dumps({"usage": {
+            "rolling": {"status": "ok", "percent": 3, "resetsAt": "2026-09-16T21:44:55.176Z"},
+            "weekly": {"status": "ok", "percent": 2, "resetsAt": "2026-09-21T00:00:00.176Z"},
+            "monthly": {"status": "ok", "percent": 2, "resetsAt": "2026-10-13T02:13:38.176Z"},
+        }}).encode())
+        response.status = 200
+        return response
 
-        def json(self):
-            return {"usage": {
-                "rolling": {"status": "ok", "percent": 3, "resetsAt": "2026-09-16T21:44:55.176Z"},
-                "weekly": {"status": "ok", "percent": 2, "resetsAt": "2026-09-21T00:00:00.176Z"},
-                "monthly": {"status": "ok", "percent": 2, "resetsAt": "2026-10-13T02:13:38.176Z"},
-            }}
-
-    class _Client:
-        def __init__(self, timeout=None):
-            self.urls = []
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *exc):
-            return False
-
-        def get(self, url, headers=None):
-            self.urls.append(url)
-            return _Response()
-
-    monkeypatch.setattr("httpx.Client", _Client)
+    monkeypatch.setattr("hermes_cli.urllib_security.open_credentialed_url", usage)
     monkeypatch.setattr(
         "hermes_cli.runtime_provider.resolve_runtime_provider",
         # /v1 stripped, as anthropic_messages routing leaves it — the hook must not reuse this base_url.

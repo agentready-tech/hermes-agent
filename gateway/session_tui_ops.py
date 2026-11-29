@@ -101,7 +101,7 @@ async def reload_env(connection, ref, params):
     def reload():
         if not _multiplexed(authority):
             from hermes_cli.config import reload_env as reload_process_env
-            return reload_process_env()
+            return reload_process_env(protect_missing_config=True)
         from agent.secret_scope import build_profile_secret_scope, invalidate_env_file_cache
         from hermes_cli.env_loader import hydrate_profile_secret_sources, reset_secret_source_cache
         home = _profile_home(authority)

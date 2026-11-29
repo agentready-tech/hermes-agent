@@ -80,6 +80,11 @@ def command_argv(argv: list[str]) -> list[str]:
     return []
 
 
+def is_chat_invocation(argv: list[str]) -> bool:
+    command = command_argv(argv)
+    return not command or command[0] == "chat"
+
+
 def _inherited_flag(parser, *args, **kwargs):
     """``parser.add_argument`` + tag the Action ``inherit_on_relaunch`` for ``hermes_cli.relaunch``."""
     action = parser.add_argument(*args, **kwargs)
