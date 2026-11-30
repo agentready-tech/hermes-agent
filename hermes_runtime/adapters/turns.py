@@ -355,7 +355,9 @@ def run_conversation(self, proceed, *args, **kwargs):
 def after_tool_group(agent, messages):
     from agent.context_compressor import MODEL_ONLY_DISPLAY_METADATA_KEY
     from hermes_runtime.adapters.goal_turn import goal_inbox_event, ingest_records
+    from gateway.session_goal_publication import publish_at_boundary
 
+    publish_at_boundary(agent)
     turn = getattr(agent, "_agentready_active_turn", None)
     records = ingest_records(agent, turn.take_records()) if turn is not None else []
     if not records:

@@ -133,6 +133,58 @@ def test_restored_lane_delivers_through_the_bot_that_received_it_never_the_defau
     assert fresh3.runner._delivery_adapter_for(legacy_source) is fresh3.primary  # the heuristic, as before
 
 
+@pytest.mark.asyncio
+async def test_goal_publication_restores_the_receiving_bot_on_cold_restart(mux):
+    from gateway.session_authorities import SessionAuthorities, owner_scope
+    from gateway.session_contract import SessionRef
+    from gateway.session_goal_publication import _route
+    from gateway.session_ingress_context import _binding
+    from hermes_state_runtime import RuntimeStoreError
+
+    def configure(rig):
+        runner = rig.runner
+        ops, bot_home = (rig.home / "profiles" / name for name in ("ops", "team_b"))
+        runner.session_store = SessionStore(sessions_dir=rig.home / "sessions", config=runner.config)
+        runner.config._runtime_profile_homes = [("default", rig.home), ("ops", ops), ("team_b", bot_home)]
+        runner._native_transport_homes = {None: rig.home, "team_b": bot_home}
+        runner.session_authorities = SessionAuthorities(rig.home, multiplexed=True)
+        runner.session_authorities.add(rig.home, object())
+        authority = SimpleNamespace(runner=runner, profile_id=str(ops),
+                                    physical_target=lambda ref: ref.session_id, logical_owner=lambda sid: sid)
+        runner.session_authorities.add(ops, authority, name="ops")
+        rig.team_b.config.extra["allow_from"] = ["555"]
+        return authority
+
+    original = configure(mux)
+    routed = mux.team_b.build_source(chat_id="555", chat_type="dm", user_id="555")
+    resolve_identity(routed, runner=mux.runner, transport_profile="team_b")
+    with owner_scope(original):
+        entry = mux.runner.session_store.get_or_create_session(routed)
+        _, _, _, provenance = _binding(mux.runner, routed, "team_b")
+    envelope = {"source": {**routed.to_dict(), "is_bot": False}, "route": entry.session_key,
+                "timestamp": "1970-01-01T00:00:00+00:00", "event": {},
+                "automation": {"owner": entry.session_id}, "provenance": provenance}
+    admission = {"payload": {"text": "wake", "native_text_v1": envelope}}
+
+    fresh = _runner(mux.home)
+    authority = configure(fresh)
+    ref = SessionRef(authority.profile_id, entry.session_id)
+    with owner_scope(authority):
+        saved = fresh.runner.session_store.lookup_by_session_key(entry.session_key)
+        assert saved.transport_profile == "team_b"
+        assert identity_of(saved.origin) is None
+        adapter, source, route = await _route(authority, ref, None, admission)
+        assert (adapter, route) == (fresh.team_b, entry.session_key)
+        assert fresh.runner._adapter_profile_for_source(source) == "team_b"
+
+        fresh.team_b.config.extra.clear()
+        with pytest.raises(RuntimeStoreError, match="permission_denied"):
+            await _route(authority, ref, None, admission)
+        fresh.runner._profile_adapters["team_b"].clear()
+        with pytest.raises(RuntimeStoreError, match="not_found"):
+            await _route(authority, ref, None, admission)
+
+
 def test_standalone_gateway_persists_nothing_and_keys_stay_agent_main(tmp_path, monkeypatch):
     """Control: outside multiplexing there is one bot and one home — no transport is recorded, the
     wire dict is byte-identical to before, and a restored source resolves as it always did."""

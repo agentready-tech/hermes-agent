@@ -50,7 +50,7 @@ def read_goal(store, project_id):
     return goal
 
 
-def mutate_goal(store, project_id, change, *, retire_pending=False, when_paused=None):
+def mutate_goal(store, project_id, change, *, retire_pending=False, when_paused=None, on_save=None):
     def apply(workspace, conn):
         current = workspace.get(KEY)
         if not isinstance(current, dict):
@@ -67,6 +67,8 @@ def mutate_goal(store, project_id, change, *, retire_pending=False, when_paused=
             if not open_parent(conn, current):
                 return {**current, "status": "inactive"}
         updated = change(current)
+        if on_save is not None:
+            on_save(conn)
         if retire_pending and updated["status"] == "closing":
             from tools.delegate_child_goals import open_children
             from tools.delegate_project_store import cancel_goal_inputs, set_project_paused
@@ -209,9 +211,14 @@ def _checkpoint(agent, store, segment, project_id, args):
             goal["step_revision"] = goal["revision"]
         return goal
 
-    saved = mutate_goal(store, project_id, update)
+    publication = None
+    if evidence is not None and evidence[1] == "deliverable" and segment.quiet_source and not segment.parent_goal_id:
+        from gateway.session_goal_publication import publication_writer
+
+        publication = publication_writer(agent, project_id, evidence[0], evidence[2])
+    saved = mutate_goal(store, project_id, update, on_save=publication)
     segment.touch(project_id)
-    if args.get("notify") and evidence is not None:
+    if args.get("notify") and evidence is not None and publication is None:
         segment.notify = True
     return saved
 

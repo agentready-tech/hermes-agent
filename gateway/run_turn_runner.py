@@ -209,6 +209,17 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             session_key=adapter._event_session_key(event), inbound_message_id=ctx.inbound_message_id,
         ), "Could not schedule the completed reply before continuing a managed turn")
 
+    def _publish_goal_checkpoint(self):
+        if self._approval_owner is None:
+            return
+        authority, session_id, _ = self._approval_owner
+        from gateway.session_contract import SessionRef
+        from gateway.session_goal_publication import publish_ready
+        future = self._schedule(publish_ready(authority, SessionRef(authority.profile_id, session_id)),
+                                "Could not publish the accepted Goal checkpoint")
+        if future is not None:
+            future.result()
+
     def _publish_api_tool(self, event_type, call_id, tool_name, args, result=None):
         """The retained tool payload reaches the API observers of this exact admission only;
         the shared viewer stream keeps its ID-correlated frames."""
@@ -455,6 +466,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         agent.interim_assistant_callback = interim_assistant_cb if want_interim_messages else None
         agent._managed_input_display_callback = self._show_managed_telegram_input
         agent._managed_completed_reply_callback = self._deliver_managed_completed_reply
+        agent._managed_goal_publication = self._publish_goal_checkpoint
         from gateway.run_turn_progress import local_viewer_turn
         agent.status_callback, agent.notice_callback = ctx._status_callback_sync, (
             self._local_notice_callback_sync if local_viewer_turn(self) else self._notice_callback_sync)

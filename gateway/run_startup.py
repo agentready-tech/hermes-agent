@@ -335,8 +335,10 @@ class GatewayStartupMixin:
         """
         try:
             from gateway.delivery_ledger import ledger_enabled, sweep_recoverable
-            if not await asyncio.to_thread(ledger_enabled):
-                return []
+            from gateway.session_goal_publication import reconcile_settled_receipts
+            with _log_suppressed(logging.DEBUG, "Goal publication receipt reconciliation failed", exc_info=True):
+                await reconcile_settled_receipts(self)
+            publications_only = not await asyncio.to_thread(ledger_enabled)
             # Claim only rows whose exact transport owner is connected: platform-only filtering would spend
             # a disconnected bot's retry budget because another bot on that platform is online.
             _profile_adapters = getattr(self, "_profile_adapters", None) or {}
@@ -350,7 +352,7 @@ class GatewayStartupMixin:
             claimed = await asyncio.to_thread(
                 sweep_recoverable, None,
                 deliverable_platforms={platform for platform, _ in _deliverable_targets},
-                deliverable_targets=_deliverable_targets,
+                deliverable_targets=_deliverable_targets, publications_only=publications_only,
             )
         except Exception:
             logger.debug("delivery ledger sweep failed", exc_info=True)
@@ -360,7 +362,9 @@ class GatewayStartupMixin:
         # Clear resume_pending for EVERY claimed row before any send: the answer is in the ledger.
         # Claiming already spent one of the row's redelivery attempts — the answer is in the ledger, so the
         # resume path must never re-run these turns (#91969).
-        await self._clear_resume_pending_for_claimed_obligations(claimed)
+        from gateway.delivery_ledger import GOAL_PUBLICATION_PREFIX
+        await self._clear_resume_pending_for_claimed_obligations([
+            row for row in claimed if not row["obligation_id"].startswith(GOAL_PUBLICATION_PREFIX)])
         return claimed
 
     @staticmethod
@@ -436,7 +440,8 @@ class GatewayStartupMixin:
         # No early return on an empty claim: the boot sweep may have ADOPTED flood-refused rows that are
         # not due yet, and those still need their timer armed below.
         try:
-            from gateway.delivery_ledger import RECOVERED_MARKER, mark_delivered, mark_failed
+            from gateway.delivery_ledger import GOAL_PUBLICATION_PREFIX, RECOVERED_MARKER, mark_delivered, mark_failed
+            from gateway.session_goal_publication import restore_ledger_route, schedule_recovered_publications
         except Exception:
             logger.debug("delivery ledger import failed", exc_info=True)
             return 0
@@ -446,11 +451,16 @@ class GatewayStartupMixin:
                 # Adopted at boot inside its flood wait: its resume flag is cleared with the others, and
                 # the timer armed below sends it once the platform's deadline has passed.
                 continue
-            adapter = await self._obligation_adapter(row)
+            publication = row["obligation_id"].startswith(GOAL_PUBLICATION_PREFIX)
+            owner = await restore_ledger_route(self, row) if publication else None
+            if publication and owner is None:
+                await self._release_runtime_claim_quiet(row["obligation_id"], "Goal publication route unavailable: %s")
+                continue
+            adapter = owner[2] if owner is not None else await self._obligation_adapter(row)
             if adapter is None:
                 continue
             content = row["content"]
-            if row.get("needs_marker"):
+            if row.get("needs_marker") and not publication:
                 content = row.get("marker", RECOVERED_MARKER) + content
             metadata = {"thread_id": row["thread_id"]} if row.get("thread_id") else None
             reply_to = row.get("reply_to")
@@ -467,6 +477,9 @@ class GatewayStartupMixin:
             with _log_suppressed(logging.DEBUG, "delivery ledger update failed", exc_info=True):
                 if result is not None and getattr(result, "success", False):
                     await asyncio.to_thread(mark_delivered, row["obligation_id"])
+                    if owner is not None:
+                        authority, ref, _ = owner
+                        schedule_recovered_publications(authority, ref)
                     redelivered += 1
                     logger.info(
                         "Redelivered recovered final response to %s:%s (obligation %s, attempt %d)",
@@ -522,10 +535,10 @@ class GatewayStartupMixin:
         claim live-owner rows, so ``send_path_degraded`` responses would otherwise stay failed until
         the next restart. Best-effort; reuses the startup redelivery contract."""
         try:
-            from gateway.delivery_ledger import ledger_enabled, sweep_failed_for_runtime
-            if not await asyncio.to_thread(ledger_enabled):
-                return 0
-            claimed = await asyncio.to_thread(sweep_failed_for_runtime, platform.value, profile=profile)
+            from gateway.delivery_ledger import GOAL_PUBLICATION_PREFIX, ledger_enabled, sweep_failed_for_runtime
+            publications_only = not await asyncio.to_thread(ledger_enabled)
+            claimed = await asyncio.to_thread(sweep_failed_for_runtime, platform.value,
+                                              profile=profile, publications_only=publications_only)
         except Exception:
             logger.debug(
                 "runtime delivery ledger sweep failed after %s reconnect", platform.value, exc_info=True,
@@ -534,7 +547,10 @@ class GatewayStartupMixin:
         if not claimed:
             return 0
         # Clear before any send so the reconnect path cannot both redeliver AND resume the same turn.
-        sendable = await self._clear_resume_pending_for_claimed_obligations(claimed, require_success=True)
+        publications = [row for row in claimed if row["obligation_id"].startswith(GOAL_PUBLICATION_PREFIX)]
+        sendable = await self._clear_resume_pending_for_claimed_obligations(
+            [row for row in claimed if row not in publications], require_success=True)
+        sendable.extend(publications)
         sendable_ids = {row["obligation_id"] for row in sendable}
         for row in claimed:
             if row["obligation_id"] not in sendable_ids:
@@ -811,6 +827,8 @@ class GatewayStartupMixin:
         if (last.get("role") != "assistant" or last.get("tool_calls") or not isinstance(last.get("content"), str)
                 or (coerce_epoch(last.get("timestamp")) or 0) < started):
             return None
+        if (last.get("display_metadata") or {}).get("goal_publication_v1"):
+            return ""  # Checkpoint publications already have their own durable delivery receipt.
         if (last.get("display_kind") == "hidden"
                 and (last.get("display_metadata") or {}).get("notification_category") == "diagnostic"):
             return ""  # Persistence already captured this turn's mute decision before the crash.

@@ -31,6 +31,7 @@ _DB_LOCK = threading.Lock()
 
 # Redelivery policy knobs (deliberately not config — the ledger is gated by
 # ``gateway.delivery_ledger`` and these only matter in the rare recovery path).
+GOAL_PUBLICATION_PREFIX = "goal-publication:"
 MAX_ATTEMPTS = 3
 STALE_AFTER_SECONDS = 24 * 60 * 60
 _RETENTION_SECONDS = 7 * 24 * 60 * 60
@@ -275,9 +276,42 @@ def compute_obligation_id(session_key: str, message_ref: str, content: str) -> s
     return hashlib.sha256(f"{session_key}|{message_ref}|{content}".encode("utf-8", "replace")).hexdigest()[:24]
 
 
-async def begin_final_delivery(event, session_key, text, adapter, *, reply_to):
+async def send_final_ledgered(adapter, event, session_key, text_content, metadata, *,
+                              reply_to, is_ephemeral_response=False, publication_id=None):
+    """The delivery-ledger bracket every final text goes through, on the CURRENT transport
+    (a reconnect may have replaced this adapter): record the obligation before the send,
+    send with retry, finalize from the result — so a refused final (flood control, a dead
+    transport) leaves a ledger row the boot sweep / runtime redelivery can act on. ``event``
+    supplies the source and the ledger identity (``ledger_message_id`` or ``message_id``).
+    Returns the result with the adapter that sent it: that adapter owns ``result.message_id``
+    (an ephemeral delete must go to the same transport)."""
+    from gateway.platforms.base import SendResult, stop_reply_clock
+
+    delivery_adapter = adapter._final_delivery_adapter(event.source)
+    logging.getLogger("gateway.platforms.base").info("[%s] Sending response (%d chars) to %s", delivery_adapter.name,
+                len(text_content), event.source.chat_id)
+    if publication_id is None:
+        obligation_id = await adapter._record_delivery_obligation(
+            event, session_key, text_content, delivery_adapter, is_ephemeral_response, reply_to=reply_to)
+    else:
+        obligation_id = await begin_final_delivery(
+            event, session_key, text_content, delivery_adapter, reply_to=reply_to, publication_id=publication_id)
+        if obligation_id is None:
+            state = await asyncio.to_thread(obligation_state, GOAL_PUBLICATION_PREFIX + publication_id)
+            return SendResult(success=state == "delivered", error=state), delivery_adapter
+    if obligation_id is not None:
+        await adapter._release_turn_marker(event)  # the ledger now owns the crash recovery
+    result = await delivery_adapter._send_with_retry(
+        chat_id=event.source.chat_id, content=text_content, reply_to=reply_to, metadata=metadata)
+    stop_reply_clock(delivery_adapter, event.source.chat_id, result)
+    if obligation_id is not None:
+        await adapter._finalize_delivery_obligation(obligation_id, result, event, delivery_adapter)
+    return result, delivery_adapter
+
+
+async def begin_final_delivery(event, session_key, text, adapter, *, reply_to, publication_id=None):
     """Persist a gateway final before its first transport attempt."""
-    if not await asyncio.to_thread(ledger_enabled):
+    if publication_id is None and not await asyncio.to_thread(ledger_enabled):
         return None
     from gateway.config import Platform
     from hermes_runtime.adapters.gateway import has_native_telegram_reply
@@ -291,37 +325,65 @@ async def begin_final_delivery(event, session_key, text, adapter, *, reply_to):
     message_id = getattr(event, "ledger_message_id", None)
     if message_id is None:
         message_id = getattr(event, "message_id", None)
-    obligation_id = compute_obligation_id(session_key, str(message_id or ""), text)
+    obligation_id = (compute_obligation_id(session_key, str(message_id or ""), text)
+                     if publication_id is None else GOAL_PUBLICATION_PREFIX + publication_id)
     telegram = source.platform == Platform.TELEGRAM
     thread_id = getattr(source, "thread_id", None)
-    await asyncio.to_thread(
-        record_obligation, obligation_id=obligation_id, session_key=session_key,
+    admitted = await asyncio.to_thread(
+        record_obligation, publication=publication_id is not None, obligation_id=obligation_id, session_key=session_key,
         platform=str(getattr(source.platform, "value", source.platform)), chat_id=source.chat_id,
         thread_id=thread_id, content=text, adapter_profile=getattr(adapter, "_owner_profile", None),
         reply_to=reply_to if telegram else None,
         telegram_dm_topic=telegram and getattr(source, "chat_type", None) == "dm" and bool(thread_id))
+    if publication_id is not None:
+        return obligation_id if admitted else None
     await asyncio.to_thread(mark_attempting, obligation_id)
     return obligation_id
 
 
 def record_obligation(*, obligation_id: str, session_key: str, platform: str, chat_id: str,
                       thread_id: Optional[str], content: str, adapter_profile: Optional[str] = None,
-                      reply_to: Optional[str] = None, telegram_dm_topic: bool = False) -> None:
-    """Record a final response as owed to the platform (state='pending')."""
+                      reply_to: Optional[str] = None, telegram_dm_topic: bool = False,
+                      publication: bool = False) -> bool:
+    """Record a legacy pending reply, or atomically claim a new typed publication for its first send."""
     now, (pid, started) = time.time(), _owner_stamp()
     with _DB_LOCK, _transaction() as conn:
-        conn.execute(
-            """INSERT OR REPLACE INTO delivery_obligations
+        conflict = "IGNORE" if publication else "REPLACE"
+        inserted = conn.execute(
+            f"""INSERT OR {conflict} INTO delivery_obligations
                (obligation_id, session_key, platform, chat_id, thread_id,
                 content, state, attempts, created_at, updated_at,
                 owner_pid, owner_started_at, adapter_profile, reply_to, telegram_dm_topic)
-               VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?, ?, ?, ?)""",
+               VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)""",
             (obligation_id, session_key, platform, str(chat_id), str(thread_id) if thread_id else None,
-             content, now, now, pid, started, str(adapter_profile).strip() if adapter_profile else "default",
-             reply_to, telegram_dm_topic))
+             content, "attempting" if publication else "pending", now, now, pid, started,
+             str(adapter_profile).strip() if adapter_profile else "default", reply_to, telegram_dm_topic))
         # Same transaction, same connection: the cron ledgers prune this way too
         # (cron/delivery_queue._prune_terminal_unlocked, cron/executions._prune_unlocked).
         _prune_unlocked(conn, now)
+        return bool(inserted.rowcount)
+
+
+def obligation_state(obligation_id):
+    with _DB_LOCK, _transaction() as conn:
+        row = conn.execute("SELECT state FROM delivery_obligations WHERE obligation_id=?", (obligation_id,)).fetchone()
+        return row[0] if row else None
+
+
+def publication_receipts() -> list[str]:
+    """Terminal transport receipts still owed a FIFO settlement check."""
+    with _DB_LOCK, _transaction() as conn:
+        return [row[0].removeprefix(GOAL_PUBLICATION_PREFIX) for row in conn.execute(
+            """SELECT obligation_id FROM delivery_obligations
+               WHERE obligation_id LIKE 'goal-publication:%' AND state IN ('delivered', 'abandoned')""")]
+
+
+def settle_publication_receipt(publication_id: str) -> None:
+    with _DB_LOCK, _transaction() as conn:
+        conn.execute(
+            """UPDATE delivery_obligations SET state='publication_settled', updated_at=?
+               WHERE obligation_id=? AND state IN ('delivered', 'abandoned')""",
+            (time.time(), GOAL_PUBLICATION_PREFIX + publication_id))
 
 
 def record_crash_left_reply(*, obligation_id: str, session_key: str, platform: str, chat_id: str,
@@ -381,6 +443,23 @@ def release_runtime_claim(obligation_id: str, error: str = "") -> bool:
 
 
 def _update_state(obligation_id: str, state: str, error: str = "") -> None:
+    if not obligation_id.startswith(GOAL_PUBLICATION_PREFIX):
+        _write_state(obligation_id, state, error)
+        return
+    # Keep a known transport result across a transient receipt write failure.
+    from gateway.session_settlement_recovery import _SETTLE_RETRY_DELAYS_S
+
+    for delay in (*_SETTLE_RETRY_DELAYS_S, None):
+        try:
+            _write_state(obligation_id, state, error)
+            return
+        except (OSError, sqlite3.Error):
+            if delay is None:
+                raise
+            time.sleep(delay)
+
+
+def _write_state(obligation_id: str, state: str, error: str) -> None:
     with _DB_LOCK, _transaction() as conn:
         conn.execute(
             """UPDATE delivery_obligations
@@ -408,7 +487,7 @@ def _claimed_row(oid, session_key, platform, chat_id, thread_id, content, attemp
 
 
 def sweep_recoverable(now: Optional[float] = None, *, deliverable_platforms: Optional[set] = None,
-                      deliverable_targets: Optional[set] = None) -> list[dict[str, Any]]:
+                      deliverable_targets: Optional[set] = None, publications_only=False) -> list[dict[str, Any]]:
     """Claim undelivered rows owned by dead processes; return them for redelivery.
 
     Claiming atomically re-stamps the owner to THIS process, moves the row to 'attempting' and increments
@@ -436,7 +515,8 @@ def sweep_recoverable(now: Optional[float] = None, *, deliverable_platforms: Opt
                       owner_pid, owner_started_at, adapter_profile, last_error, updated_at,
                       reply_to, telegram_dm_topic
                FROM delivery_obligations
-               WHERE state IN ('pending', 'attempting', 'failed')"""
+               WHERE state IN ('pending', 'attempting', 'failed')
+                 AND (?=0 OR obligation_id LIKE 'goal-publication:%')""", (publications_only,)
         ).fetchall()
         for (oid, session_key, platform, chat_id, thread_id, content, state, attempts, created_at,
              owner_pid, owner_started_at, adapter_profile, last_error, updated_at, reply_to, telegram_dm_topic) in rows:
@@ -491,7 +571,7 @@ def sweep_recoverable(now: Optional[float] = None, *, deliverable_platforms: Opt
 
 
 def sweep_failed_for_runtime(platform: str, now: Optional[float] = None, *,
-                             profile: Optional[str] = None) -> list[dict[str, Any]]:
+                             profile: Optional[str] = None, publications_only=False) -> list[dict[str, Any]]:
     """Claim this process's failed rows that are due for another send, for one adapter.
 
     ``profile`` scopes multiplexed gateways to the bot identity that owned the failed send (``None`` =
@@ -513,7 +593,8 @@ def sweep_failed_for_runtime(platform: str, now: Optional[float] = None, *,
                       content, attempts, created_at, owner_pid,
                       owner_started_at, last_error, adapter_profile, updated_at, reply_to, telegram_dm_topic
                FROM delivery_obligations
-               WHERE state='failed' AND platform=?""", (platform,)).fetchall()
+               WHERE state='failed' AND platform=?
+                 AND (?=0 OR obligation_id LIKE 'goal-publication:%')""", (platform, publications_only)).fetchall()
         for (oid, session_key, row_platform, chat_id, thread_id, content, attempts, created_at,
              owner_pid, owner_started_at, last_error, adapter_profile, updated_at, reply_to, telegram_dm_topic) in rows:
             # Exact process-start matching prevents PID reuse from stealing work.
@@ -583,12 +664,17 @@ def _prune_unlocked(conn, now: float) -> None:
     """Retention DELETEs on the caller's open connection — must run inside the caller's transaction."""
     conn.execute(
         """DELETE FROM delivery_obligations
-           WHERE state IN ('delivered', 'abandoned') AND updated_at < ?""", (now - _RETENTION_SECONDS,))
-    total = conn.execute("SELECT COUNT(*) FROM delivery_obligations").fetchone()[0]
+           WHERE updated_at < ? AND (state='publication_settled' OR
+               (obligation_id NOT LIKE 'goal-publication:%' AND state IN ('delivered', 'abandoned')))""",
+        (now - _RETENTION_SECONDS,))
+    # Typed receipts are pinned until their FIFO settlement commits, including under the row cap.
+    total = conn.execute("""SELECT COUNT(*) FROM delivery_obligations
+                            WHERE obligation_id NOT LIKE 'goal-publication:%'""").fetchone()[0]
     if total > _MAX_ROWS:
         conn.execute(
             """DELETE FROM delivery_obligations WHERE obligation_id IN (
                  SELECT obligation_id FROM delivery_obligations
+                 WHERE obligation_id NOT LIKE 'goal-publication:%'
                  ORDER BY CASE state
                             WHEN 'delivered' THEN 0
                             WHEN 'abandoned' THEN 1

@@ -725,8 +725,6 @@ def finish_segment(agent, response, *, verify=True):
         }
         verdicts = _goal_judgments(candidates) if candidates else {}
         for project_id, goal in snapshots.items():
-            if goal["status"] == "done":
-                segment.notify = True
             if not active_goal(goal) or goal["status"] == "blocked":
                 continue
             verdict = verdicts.get(project_id)
@@ -734,7 +732,6 @@ def finish_segment(agent, response, *, verify=True):
                 try:
                     closed = close_goal(store, project_id, "done", verdict.evidence, verified_revision=goal["revision"])
                     if closed["status"] == "done":
-                        segment.notify = True
                         if closed.get("parent_goal_id"):
                             _publish(project_id, closed)
                         continue
