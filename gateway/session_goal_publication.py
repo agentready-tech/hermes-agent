@@ -117,7 +117,7 @@ async def _route(authority, ref, live, source):
         entry = authority.runner.session_store.lookup_by_session_key(payload["native_text_v1"]["route"])
         if entry is None or entry.origin is None:
             raise RuntimeStoreError("not_found")
-        available = entry.origin
+        available = authority.runner._restored_source(entry)
     else:
         available = native_head_source(authority, live, payload)
     adapter = authority.runner._adapter_for_source(available)
