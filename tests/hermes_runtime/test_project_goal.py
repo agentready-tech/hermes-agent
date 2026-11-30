@@ -441,8 +441,9 @@ async def test_worker_report_resumes_only_its_goal_then_retires_its_timer(main_h
     recover()
     assert _wake(db, "main-goal-") == ready
     await _consume(runner, authority, home, ready)
-    assert captured[-1]["final_response"] == "Final verified result"
-    assert db.get_messages(HOME_SESSION_ID)[-1].get("display_kind") != "hidden"
+    assert captured[-1]["final_response"] == "" and captured[-1]["_notification_reply_muted"]
+    assert [m["content"] for m in db.get_messages(HOME_SESSION_ID)
+            if m["role"] == "assistant" and m.get("display_kind") != "hidden"].count("Final verified result") == 1
     assert _snapshot(actor, project_id)["status"] == "done"
     assert _snapshot(actor, unrelated) == other
     assert get_job(job_id) is None and get_job(waits[unrelated]) is not None

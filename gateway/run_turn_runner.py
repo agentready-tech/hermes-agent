@@ -182,7 +182,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             "source": "telegram", "text": text, "timestamp": header.get("received_at"),
         })
 
-    def _deliver_managed_completed_reply(self, result, *, wait=False):
+    def _deliver_managed_completed_reply(self, result):
         """Keep a completed reply owed while a late inbox entry continues the same session."""
         from gateway.run import _sanitize_gateway_final_response
 
@@ -202,15 +202,23 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         stream = self._stream_consumer()
         if stream is not None:
             stream.flush_pending_sync()
-        delivered = not wait and self._runner._run_agent_stream_confirmed_final_delivery(stream, text)
-        delivery = self._schedule(self._runner._deliver_queued_first_response(
+        delivered = self._runner._run_agent_stream_confirmed_final_delivery(stream, text)
+        self._schedule(self._runner._deliver_queued_first_response(
             text, source=ctx.source, adapter=adapter, event_message_id=ctx.event_message_id,
             metadata=ctx._status_thread_metadata, text_already_delivered=delivered,
             session_key=adapter._event_session_key(event), inbound_message_id=ctx.inbound_message_id,
         ), "Could not schedule the completed reply before continuing a managed turn")
-        if wait and delivery is not None:
-            # Submit this completed reply before another reply can reach the same chat.
-            delivery.result()
+
+    def _publish_goal_checkpoint(self):
+        if self._approval_owner is None:
+            return
+        authority, session_id, _ = self._approval_owner
+        from gateway.session_contract import SessionRef
+        from gateway.session_goal_publication import publish_ready
+        future = self._schedule(publish_ready(authority, SessionRef(authority.profile_id, session_id)),
+                                "Could not publish the accepted Goal checkpoint")
+        if future is not None:
+            future.result()
 
     def _publish_api_tool(self, event_type, call_id, tool_name, args, result=None):
         """The retained tool payload reaches the API observers of this exact admission only;
@@ -458,6 +466,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         agent.interim_assistant_callback = interim_assistant_cb if want_interim_messages else None
         agent._managed_input_display_callback = self._show_managed_telegram_input
         agent._managed_completed_reply_callback = self._deliver_managed_completed_reply
+        agent._managed_goal_publication = self._publish_goal_checkpoint
         from gateway.run_turn_progress import local_viewer_turn
         agent.status_callback, agent.notice_callback = ctx._status_callback_sync, (
             self._local_notice_callback_sync if local_viewer_turn(self) else self._notice_callback_sync)

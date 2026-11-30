@@ -408,10 +408,6 @@ def _log_turn_exit(agent, messages, final_response, api_call_count, _turn_exit_r
 def _append_file_mutation_footer(agent, final_response, logger):
     """Append the verifier advisory when ``write_file`` / ``patch`` calls failed and were
     never superseded by a successful write to the same path (surfaces over-claiming)."""
-    from hermes_runtime.adapters.goal_turn import is_goal_deliverable_reply
-
-    if is_goal_deliverable_reply(agent, final_response):
-        return final_response
     try:
         # File-mutation verifier footer. This catches the specific case — reported by Ben Eng
         # (#15524-adjacent) — where a model issues a batch of parallel patches, half of them fail with
@@ -526,9 +522,7 @@ def apply_llm_output_transform(
     if isinstance(recorded, tuple) and len(recorded) == 3 and recorded[0] == turn_id:
         _, transformed, pre_transform = recorded
         return final_response, transformed, pre_transform
-    from hermes_runtime.adapters.goal_turn import is_goal_deliverable_reply
-
-    if not final_response or is_goal_deliverable_reply(agent, final_response):
+    if not final_response:
         return final_response, False, None
     if platform is None:
         platform = getattr(agent, "platform", None) or ""

@@ -73,7 +73,7 @@ def _human_followup(content):
 
 def _preserve_completed_reply(agent, result, pending):
     from gateway.response_filters import is_intentional_silence_agent_result
-    from hermes_runtime.adapters.goal_turn import goal_inbox_event, is_goal_deliverable_reply
+    from hermes_runtime.adapters.goal_turn import goal_inbox_event
 
     text = result.get("final_response")
     if (not getattr(agent, "_mute_notification_reply", False)
@@ -82,25 +82,7 @@ def _preserve_completed_reply(agent, result, pending):
             and any(_human_followup(content) or goal_inbox_event(content) for content in pending)):
         emit = getattr(agent, "_managed_completed_reply_callback", None)
         if emit is not None:
-            emit(result, wait=is_goal_deliverable_reply(agent, text))
-
-
-def preserve_goal_deliverables(agent, messages, texts):
-    """Settle accepted replies in the transcript before showing a continuation."""
-    if not texts:
-        return True
-    from agent.message_metadata import append_message
-
-    for text in texts:
-        append_message(messages, {"role": "assistant", "content": text})
-    if agent._flush_messages_to_session_db(messages) is False:
-        agent._incremental_persistence_failed = True
-        return False
-    emit = getattr(agent, "_managed_completed_reply_callback", None)
-    if emit is not None:
-        for text in texts:
-            emit({"final_response": text}, wait=True)
-    return True
+            emit(result)
 
 
 def _present_human_followups(agent, pending, *, messages=None):
@@ -115,14 +97,6 @@ def _present_human_followups(agent, pending, *, messages=None):
             agent._incremental_persistence_failed = True
             return False
         resume()
-    if messages is not None:
-        from hermes_runtime.adapters.goal_turn import current_segment
-
-        segment = current_segment(agent)
-        if segment is not None:
-            if not preserve_goal_deliverables(agent, messages, segment.deliverables.values()):
-                return False
-            segment.deliverables.clear()
     notify = getattr(agent, "_managed_input_display_callback", None)
     if notify is not None:
         for header, text in events:
@@ -381,7 +355,9 @@ def run_conversation(self, proceed, *args, **kwargs):
 def after_tool_group(agent, messages):
     from agent.context_compressor import MODEL_ONLY_DISPLAY_METADATA_KEY
     from hermes_runtime.adapters.goal_turn import goal_inbox_event, ingest_records
+    from gateway.session_goal_publication import publish_at_boundary
 
+    publish_at_boundary(agent)
     turn = getattr(agent, "_agentready_active_turn", None)
     records = ingest_records(agent, turn.take_records()) if turn is not None else []
     if not records:

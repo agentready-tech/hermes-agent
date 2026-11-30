@@ -42,6 +42,7 @@ class LiveSession:
     # preflight refusal), not per message; the drain clears it when the FIFO moves again.
     pause_notified: bool = False
     mutation_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    publication_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     # Held by the FIFO claim and by compress across its summarization (which runs outside
     # ``mutation_lock``, so admissions are not parked behind an LLM call): no turn is claimed
     # under a compression that is still preparing its replacement transcript.
@@ -186,11 +187,16 @@ class SessionAuthority:
         lookup = getattr(self.runner, '_resident_agent_for', None) or self.runner._cached_agent_for
         return lookup(self.sessions[ref.session_id].route)
 
+    def _model_pending_rows(self, session_id):
+        from hermes_state_runtime import GOAL_PUBLICATION_PRINCIPAL
+        return [row for row in list_session_admissions(self.db, session_id=session_id)
+                if row["principal_id"] != GOAL_PUBLICATION_PRINCIPAL]
+
     def _pending_rows(self, ref):
         """Pending admissions as the event stream presents them: a settlement committed but not yet
         published (``LiveSession.settling``) still reads as its started claim. Callers that pair the
         result with stream state hold ``event_stream.lock``, under which ``settling`` changes."""
-        rows = list_session_admissions(self.db, session_id=ref.session_id)
+        rows = self._model_pending_rows(ref.session_id)
         live = self.sessions.get(ref.session_id)
         masked = dict(live.settling) if live is not None else {}
         if not masked:
@@ -387,6 +393,7 @@ class SessionAuthority:
         """Bind only server-observed native routes; unknown work stays paused."""
         from collections import Counter
         from gateway.session_envelope import check_native_route
+        from hermes_state_runtime import GOAL_PUBLICATION_PRINCIPAL
         bindings = list(bindings)
         counts = Counter(sid for sid, _, _ in bindings)
         results = {}
@@ -395,6 +402,9 @@ class SessionAuthority:
                 if counts[sid] != 1:
                     raise RuntimeStoreError('admission_conflict')
                 rows = list_session_admissions(self.db, session_id=sid, pending_only=False)
+                publications = any(row["principal_id"] == GOAL_PUBLICATION_PRINCIPAL and row["status"] == "queued"
+                                   for row in rows)
+                rows = [row for row in rows if row["principal_id"] != GOAL_PUBLICATION_PRINCIPAL]
                 from gateway.session_operator import native_origin
                 native = [proof for row in rows if (proof := native_origin(row['payload'])) is not None]
                 if not native:
@@ -427,6 +437,8 @@ class SessionAuthority:
                             self, SessionRef(self.profile_id, sid), row, source=source)
                 self._require_admission_open()
                 self.sessions.setdefault(sid, LiveSession(source, route))
+                if publications:
+                    self._schedule(SessionRef(self.profile_id, sid))
                 if any(row['status'] == 'unknown' for row in rows):
                     raise RuntimeStoreError('unknown_execution')
                 self._schedule(SessionRef(self.profile_id, sid))
@@ -774,7 +786,7 @@ class SessionAuthority:
     async def _claim_next(self, ref, live):
         # False asks the pump to re-read after a queued head changed during preflight.
         async with live.claim_gate, live.mutation_lock:
-            pending = list_session_admissions(self.db, session_id=ref.session_id)
+            pending = self._model_pending_rows(ref.session_id)
             if any(row['status'] == 'unknown' for row in pending):
                 raise RuntimeStoreError('unknown_execution')
             first = next((row for row in pending if row['status'] == 'queued'), None)
@@ -927,8 +939,10 @@ class SessionAuthority:
 
     async def _drain(self, ref):
         from gateway.session_managed_worker import ManagedExecutionUnknown
+        from gateway.session_goal_publication import publish_ready
         live = self.sessions[ref.session_id]
         while True:
+            await publish_ready(self, ref)
             claimed = await self._claim_with_retry(ref, live)
             if claimed is None:
                 return

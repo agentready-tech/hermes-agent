@@ -315,7 +315,9 @@ async def test_role_goals_resume_the_same_worker_after_restart(main_home, monkey
     await consume(aggregate)
     assert checks == [ids["executor_session"]] * 3
     assert calls == ["open", "spawn", "ack", "aggregate", "final"]
-    assert [output for output in outputs if output] == ["Принято.", reports[APPOINTMENT]]
+    assert [output for output in outputs if output] == ["Принято."]
+    assert any(row["content"] == reports[APPOINTMENT] and row.get("display_kind") != "hidden"
+               for row in db.get_messages(HOME_SESSION_ID))
     assert get_job(job_id) is None
     assert _snapshot(_actor(db), ids["main"])["status"] == "done"
     assert all(UNAVAILABLE not in (row["content"] or "") for row in db.get_messages(HOME_SESSION_ID))
@@ -871,7 +873,8 @@ async def test_orchestrator_and_two_workers_exchange_scoped_mail_and_parallel_wo
             "text": "Coordinate worker A and worker B"}})
         await async_wait_until(
             lambda: "main" in ids and _snapshot(_actor(db), ids["main"])["status"] == "done"
-            and len([out for out in outputs if out]) == 2,
+            and any(row["content"] == "ALL_DONE_A_AND_B" and row.get("display_kind") != "hidden"
+                    for row in db.get_messages(HOME_SESSION_ID)),
             timeout=25, what="two parallel workers finish via orchestrator",
         )
         await authority._drain(SessionRef(str(home), HOME_SESSION_ID))
@@ -883,11 +886,11 @@ async def test_orchestrator_and_two_workers_exchange_scoped_mail_and_parallel_wo
 
         await _await_runner_tasks(runner, db)
 
-    assert [out for out in outputs if out] == ["Принято.", "ALL_DONE_A_AND_B"]
+    assert [out for out in outputs if out] == ["Принято."]
     assert main_calls == [1, 2, 3, 4, 5]
     admissions = list_session_admissions(db, session_id=HOME_SESSION_ID, pending_only=False)
-    # Exactly 2 main admissions: initial user prompt + final orchestrator completion.
-    assert len(admissions) == 2
+    # Initial prompt, one orchestrator wake and one typed publication.
+    assert len(admissions) == 3
     assert db._read_one("SELECT COUNT(*) FROM delegation_mail WHERE delivered_at IS NULL")[0] == 0
     assert db._read_one("SELECT COUNT(*) FROM delegated_project_messages WHERE subagent_id=?",
                         (ids["worker_a"],))[0] == 2
@@ -1152,15 +1155,55 @@ async def test_telegram_bot_mode_receives_only_final_result_not_internal_subagen
     assert delivered == ["Принято.", "TELEGRAM_FINAL_VERIFIED"]
     assert not any("INTERNAL_" in text or "Agent message" in text for text in delivered)
     assert main_calls == [1, 2, 3, 4, 5]
-    assert len(list_session_admissions(db, session_id=HOME_SESSION_ID, pending_only=False)) == 2
+    assert len(list_session_admissions(db, session_id=HOME_SESSION_ID, pending_only=False)) == 3
+
+
+async def _prepare_telegram_goal_route(runner, authority, adapter, source, monkeypatch, *, expected_error):
+    from gateway.platforms.event import MessageEvent
+    from hermes_runtime.adapters.state import main_gateway_origin
+
+    await adapter.handle_message(MessageEvent(text="Готов к работе?", source=source, message_id="tg-warmup"))
+    await async_wait_until(lambda: adapter.deliveries, what="ordinary Telegram reply")
+    [ordinary] = adapter.deliveries
+    assert ordinary["chat_id"] == source.chat_id
+    if expected_error:
+        assert ordinary["content"].startswith("Да.\n\n") and expected_error in ordinary["content"]
+    else:
+        assert ordinary["content"] == "Да."
+    monkeypatch.setattr(authority, "_schedule", lambda _ref: None)
+    # The fixture seeds SQLite after the gateway has loaded its routing cache.
+    route_key = main_gateway_origin()["session_key"]
+
+    def bind(entry):
+        entry.origin = source
+        entry.platform = source.platform
+
+    assert runner.session_store._update_entry(route_key, bind)
+    return ordinary
+
+
+async def _assert_panel_goal_delivery(chat, frames, prior_assistant, visible, *, completions):
+    await async_wait_until(lambda: sum(frame["params"]["type"] == "message.complete" for frame in frames) == completions,
+                           what="Panel completion events")
+    replies = [chat.event(frame)["params"]["payload"]["text"] for frame in frames
+               if frame["params"]["type"] in {"message.complete", "message.interim"}]
+    assert [text for text in replies if text] == visible
+    assert not any(frame["params"]["type"] == "message.delta" for frame in frames)
+    snapshot = await chat.snapshot(history_native=True)
+    assert [m["text"] for m in snapshot["messages"] if m["role"] == "assistant"] == [*prior_assistant, *visible]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("route", ["panel", "telegram"])
-@pytest.mark.parametrize("case", ["single", "saved", "steering", "multiple", "footer"])
+@pytest.mark.parametrize(("case", "route"), [
+    (case, route)
+    for case in ("single", "saved", "steering", "multiple", "footer", "stall", "repeat", "repetition", "retry")
+    for route in ("panel", "telegram")
+] + [("transport_retry", "telegram")])
 async def test_background_deliverable_publishes_while_goal_stays_open(main_home, monkeypatch, route, case):
     """BF-11335: a chat delivery criterion can keep the Goal pending after the result is ready."""
-    from gateway.platforms.event import MessageEvent
+    import sqlite3
+
+    from gateway import session_goal_publication
     from gateway.run import _format_gateway_process_notification
     from gateway.session_contract import SessionRef
     from gateway.session_controls import AuthorityConnection
@@ -1211,7 +1254,7 @@ async def test_background_deliverable_publishes_while_goal_stays_open(main_home,
     expected = {project_id: deliverable}
     if case == "saved":
         _goal(owner, "checkpoint", project_id=project_id, deliverable=deliverable)
-    if case == "multiple":
+    if case in {"multiple", "repetition", "retry", "transport_retry"}:
         second_id = _goal(owner, "open", goal="Summarize a second project", verification=criterion, slot=2)["project_id"]
         expected[second_id] = "Второй итог."
     human_reply = "Уточнение принято."
@@ -1219,7 +1262,8 @@ async def test_background_deliverable_publishes_while_goal_stays_open(main_home,
         _as_goal("checkpoint", project_id=pid, deliverable=text) for pid, text in expected.items()
     ]
     if case == "saved":
-        checkpoints.append(checkpoints[0])  # Same explicit checkpoint twice in one admitted wake.
+        # notify on the deliverable must not author a second model reply.
+        checkpoints.append(_as_goal("checkpoint", project_id=project_id, deliverable=deliverable, notify=True))
     if case == "steering":
         from tools import delegate_project_goal
 
@@ -1232,9 +1276,29 @@ async def test_background_deliverable_publishes_while_goal_stays_open(main_home,
 
         monkeypatch.setattr(delegate_project_goal, "_checkpoint", checkpoint_then_steer)
 
+    if case == "retry":
+        settle = session_goal_publication._settle
+        failed = False
+
+        def transient_settle(*args):
+            nonlocal failed
+            if not failed:
+                failed = True
+                raise sqlite3.OperationalError("fixture: database is locked")
+            return settle(*args)
+
+        monkeypatch.setattr(session_goal_publication, "_settle", transient_settle)
+        monkeypatch.setattr("gateway.session_settlement_recovery._SETTLE_RETRY_DELAYS_S", (0,))
+
+    final = human_reply if case == "steering" else "MODEL_FINAL: the summary is ready."
+    if case == "repetition":
+        final = "WORKER_ONLY: The same fragment. " * 130
+    followup = [checkpoints[0]] if case == "repeat" else []
     responses = iter([
         *checkpoints,
-        _response(human_reply if case == "steering" else "MODEL_FINAL: the summary is ready."),
+        *([_response("WORKER_ONLY: private status. Let me now update it.")] if case == "stall" else []),
+        _response(final),
+        *followup,
         _response("Нового нет."),
     ])
     steps = 0
@@ -1273,23 +1337,32 @@ async def test_background_deliverable_publishes_while_goal_stays_open(main_home,
 
     _models(monkeypatch, model, verify)
     if adapter is not None:
-        await adapter.handle_message(MessageEvent(text="Готов к работе?", source=source, message_id="tg-warmup"))
-        await async_wait_until(lambda: adapter.deliveries, what="ordinary Telegram reply")
-        [ordinary] = adapter.deliveries
-        assert ordinary["chat_id"] == source.chat_id
-        if case == "footer":
-            assert ordinary["content"].startswith("Да.\n\n") and footer_error in ordinary["content"]
-        else:
-            assert ordinary["content"] == "Да."
-        monkeypatch.setattr(authority, "_schedule", lambda _ref: None)
-        # The fixture seeds SQLite after the gateway has loaded its routing cache.
-        route_key = main_gateway_origin()["session_key"]
+        ordinary = await _prepare_telegram_goal_route(runner, authority, adapter, source, monkeypatch,
+                                                       expected_error=footer_error if case == "footer" else None)
+    if case == "transport_retry":
+        import sqlite3
+        from gateway import delivery_ledger
+        from gateway.platforms.base import SendResult
 
-        def bind(entry):
-            entry.origin = source
-            entry.platform = source.platform
+        send = adapter._send_with_retry
+        write_state = delivery_ledger._write_state
+        receipt_writes = []
 
-        assert runner.session_store._update_entry(route_key, bind)
+        def fail_first_receipt(identity, state, error):
+            if identity.startswith(delivery_ledger.GOAL_PUBLICATION_PREFIX) and state == "delivered":
+                receipt_writes.append(identity)
+                if len(receipt_writes) == 1:
+                    raise sqlite3.OperationalError("database is locked")
+            write_state(identity, state, error)
+
+        monkeypatch.setattr(delivery_ledger, "_write_state", fail_first_receipt)
+
+        async def disconnect_once(**_kwargs):
+            monkeypatch.setattr(adapter, "_send_with_retry", send)
+            return SendResult(success=False, error="send_path_degraded")
+
+        monkeypatch.setattr(adapter, "_send_with_retry", disconnect_once)
+        monkeypatch.setattr(runner, "_schedule_flood_redelivery", lambda *_args, **_kwargs: None)
     events = []
     with ProjectStore(owner) as store:
         for pid in expected:
@@ -1304,7 +1377,7 @@ async def test_background_deliverable_publishes_while_goal_stays_open(main_home,
             _publish_completed(store, worker, store.message(message_id), receipt)
             events.append(_wake(db, message_id))
 
-    if case == "multiple":
+    if len(events) > 1:
         assert await asyncio.gather(*(
             runner._enqueue_process_completion_notification(_format_gateway_process_notification(event), event)
             for event in events
@@ -1316,8 +1389,22 @@ async def test_background_deliverable_publishes_while_goal_stays_open(main_home,
         assert list_session_admissions(db, session_id=HOME_SESSION_ID, pending_only=False) == admissions
     else:
         await _consume(runner, authority, home, events[0])
-    assert _snapshot(owner, project_id)["status"] == "ready"
-    await _consume(runner, authority, home, _wake(db, "main-goal-"))
+    if case == "transport_retry":
+        assert adapter.deliveries == [ordinary]
+        unmounted = authority.sessions.pop(HOME_SESSION_ID)
+        try:
+            with monkeypatch.context() as revoked:
+                revoked.setenv("TELEGRAM_ALLOWED_USERS", "unrelated-user")
+                assert await runner._redeliver_failed_obligations_for_platform(source.platform) == 0
+                assert adapter.deliveries == [ordinary]
+            assert await runner._redeliver_failed_obligations_for_platform(source.platform) == 1
+        finally:
+            authority.sessions[HOME_SESSION_ID] = unmounted
+        await authority._drain(SessionRef(str(home), HOME_SESSION_ID))
+        assert len(receipt_writes) == 3 and receipt_writes[0] == receipt_writes[1] != receipt_writes[2]
+    if case != "repetition":
+        assert _snapshot(owner, project_id)["status"] == "ready"
+        await _consume(runner, authority, home, _wake(db, "main-goal-"))
 
     visible = list(expected.values())
     if case == "steering":
@@ -1325,18 +1412,88 @@ async def test_background_deliverable_publishes_while_goal_stays_open(main_home,
     if adapter is not None:
         assert adapter.deliveries == [ordinary, *({"chat_id": source.chat_id, "content": text} for text in visible)]
     if route == "panel":
-        await async_wait_until(lambda: sum(frame["params"]["type"] == "message.complete" for frame in frames) == 2,
-                               what="Panel completion events")
-        replies = [chat.event(frame)["params"]["payload"]["text"] for frame in frames
-                   if frame["params"]["type"] in {"message.complete", "message.interim"}]
-        assert [text for text in replies if text] == visible
-        assert not any(frame["params"]["type"] == "message.delta" for frame in frames)
-        snapshot = await chat.snapshot(history_native=True)
-        assert [m["text"] for m in snapshot["messages"] if m["role"] == "assistant"] == [*prior_assistant, *visible]
+        await _assert_panel_goal_delivery(chat, frames, prior_assistant, visible,
+                                          completions=1 if case == "repetition" else 2)
     saved = _snapshot(owner, project_id)
-    assert saved["status"] == "pending" and saved.get("wake_id") is None
-    recheck = db.get_messages(HOME_SESSION_ID)[-1]
-    assert recheck["content"] == "Нового нет." and recheck["display_kind"] == "hidden"
+    if case == "repetition":
+        assert saved["status"] != "done"
+    else:
+        assert saved["status"] == "pending" and saved.get("wake_id") is None
+        recheck = db.get_messages(HOME_SESSION_ID)[-1]
+        assert recheck["content"] == "Нового нет." and recheck["display_kind"] == "hidden"
+
+
+@pytest.mark.asyncio
+async def test_goal_publication_recovers_behind_unknown_without_running_other_inputs(main_home, monkeypatch):
+    """The accepted checkpoint and its visible row survive even when its originating model claim does not."""
+    import sqlite3
+
+    from gateway.session_contract import Principal, SessionRef, Submission
+    from gateway.session_goal_publication import PRINCIPAL, pending_publications
+    from hermes_runtime.adapters.goal_turn import GoalSegment, admitted_input
+    from hermes_state_runtime import RuntimeStoreError, admit_session_input, get_session_admission
+
+    home, db = main_home
+    _, authority = await gateway_owner(home, db, monkeypatch, "checkpoint-owner")
+    ref = SessionRef(str(home), HOME_SESSION_ID)
+    live = authority.sessions[ref.session_id]
+    with pytest.raises(RuntimeStoreError, match="permission_denied"):
+        admit_session_input(db, epoch=authority.epoch, principal_id=PRINCIPAL,
+                            session_id=ref.session_id, request_id="forged", payload={"text": "Forged"})
+    source = {
+        "identity": "fixture-worker-receipt", "owner": ref.session_id, "route": live.route, "target": ref.session_id,
+    }
+    wake = admit_session_input(db, epoch=authority.epoch, principal_id="automation:" + live.route,
+        session_id=ref.session_id, request_id=source["identity"],
+        payload={"text": "Background wake", "local_automation_v1": source})
+    claimed, _ = await authority._claim_next(ref, live)
+    assert claimed["admission_id"] == wake["admission_id"]
+
+    actor = _actor(db)
+    project_id = _open(actor, "Return the report")
+    actor._agentready_active_turn.goal_segment = GoalSegment(wake["admission_id"], True, quiet_source=True)
+    checkpoint = {"action": "project_goal", "op": "checkpoint", "project_id": project_id, "deliverable": "Ready report."}
+    from tools.delegate_project_goal import dispatch
+    append = db._append_messages_in_transaction
+
+    def fail_append(*_args, **_kwargs):
+        raise sqlite3.OperationalError("fixture: database is locked")
+
+    token = admitted_input.set({**claimed, "generation": claimed["generation"] + 1})
+    try:
+        assert json.loads(dispatch(actor, checkpoint))["error"] == "admission_conflict"
+    finally:
+        admitted_input.reset(token)
+    token = admitted_input.set(claimed)
+    try:
+        monkeypatch.setattr(db, "_append_messages_in_transaction", fail_append)
+        assert "error" in json.loads(dispatch(actor, checkpoint))
+        assert pending_publications(authority, ref.session_id) == []
+        assert _snapshot(actor, project_id)["evidence"] == {}
+        assert all(row["content"] != checkpoint["deliverable"] for row in db.get_messages(ref.session_id))
+        monkeypatch.setattr(db, "_append_messages_in_transaction", append)
+        assert json.loads(dispatch(actor, checkpoint))["success"]
+        [publication] = pending_publications(authority, ref.session_id)
+        assert publication["principal_id"] == PRINCIPAL
+    finally:
+        admitted_input.reset(token)
+
+    principal = Principal("fixture-panel", str(home), frozenset({"session:submit"}), "fixture")
+    queued = await authority.submit(principal, Submission(ref=ref, request_id="ordinary", intent="queue",
+                                                           payload={"text": "Must remain queued"}))
+    _, recovered = await gateway_owner(home, db, monkeypatch, "restarted-checkpoint-owner")
+    await recovered._drain(ref)
+    assert get_session_admission(db, admission_id=wake["admission_id"])["status"] == "unknown"
+    assert get_session_admission(db, admission_id=queued.admission_id)["status"] == "queued"
+    committed = get_session_admission(db, admission_id=publication["admission_id"])
+    assert (committed["status"], committed["outcome"]) == ("terminal", "completed")
+    restored_events = recovered.sessions[ref.session_id].event_stream
+    epoch, _ = restored_events.watermark()
+    frames = restored_events.since(epoch, 0)["events"]
+    assert [frame["payload"]["text"] for frame in frames if frame["type"] == "message.interim"] == [
+        checkpoint["deliverable"]]
+    assert [row["content"] for row in db.get_messages(ref.session_id)].count(checkpoint["deliverable"]) == 1
+    assert all(row["content"] != "Must remain queued" for row in db.get_messages(ref.session_id))
 
 
 @pytest.mark.asyncio
