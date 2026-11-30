@@ -70,17 +70,22 @@ class BrowserKubernetesExec:
             raise EnvironmentConnectionError("The employee browser sandbox endpoint is unavailable")
         self._environment = environment
         self.cdp = cdp
-        self._uid = environment.kubernetes_identity["uid"]
+        identity = environment.kubernetes_identity
+        self._uid = identity["uid"]
+        self._container_id = identity["container_id"]
         self._payload, self._digest = _bundle()
         self._site = f"{self.state}/site-{self._digest[:16]}"
         self.workspace = "/workspace/browser-exec/" + hashlib.sha256(task.encode()).hexdigest()[:20]
-        ready = (self._uid, self._digest)
+        ready = (self._uid, self._container_id, self._digest)
         if getattr(environment, "_browser_payload_ready", None) != ready:
             self._install()
             environment._browser_payload_ready = ready
 
-    def _argv(self, args, *, interactive):
-        return [*self._environment.exec_prefix(interactive=interactive, require_current=True, expected_uid=self._uid),
+    def _argv(self, args, *, interactive, passive=False):
+        lifecycle = self._environment.lifecycle
+        pinned = bool(lifecycle and lifecycle.current_admission())
+        return [*self._environment.exec_prefix(interactive=interactive, require_current=True, passive=passive or pinned,
+                                               expected_uid=self._uid, expected_container=self._container_id),
                 *args]
 
     def _helper(self, code, args=(), *, data=None, timeout=15):
@@ -106,7 +111,7 @@ class BrowserKubernetesExec:
             raise EnvironmentConnectionError("Could not identify the employee sandbox browser driver")
         return {int(pid): start for pid, start in json.loads(result.stdout).items()}
 
-    def run(self, _cmd, code, env, timeout):
+    def run(self, _cmd, code, env, timeout, *, passive=False):
         from tools.browser_use_cli import _run_cli_killing_process_group, _set_cdp_env
 
         remote = {
@@ -126,4 +131,4 @@ class BrowserKubernetesExec:
         command = ["/usr/bin/env", "-i", *(f"{key}={value}" for key, value in remote.items()),
                    "/usr/bin/timeout", "--signal=KILL", str(timeout), _PYTHON, "-I", "-B", "-c", _RUN]
         return _run_cli_killing_process_group(
-            self._argv(command, interactive=True), code, client_environment(), timeout + 8)
+            self._argv(command, interactive=True, passive=passive), code, client_environment(), timeout + 8)

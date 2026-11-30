@@ -761,8 +761,10 @@ def _dispatch_authorized_once(
     def dispatch():
         # The approval/middleware wait is over; check on the thread that invokes the tool.
         from agent.agy_turn import require_current_tool_authority
+        from tools.environments.kubernetes_pins import sandbox_pin_scope
         require_current_tool_authority(agent)
-        return execute(ref.args)
+        with sandbox_pin_scope():
+            return execute(ref.args)
 
     return _run_with_activity_heartbeat(agent, ref.name, dispatch)
 

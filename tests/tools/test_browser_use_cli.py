@@ -82,11 +82,11 @@ def test_managed_kubernetes_exec_and_cleanup_use_own_sandbox(monkeypatch, tmp_pa
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setattr(bu_cli, "_managed_kubernetes_browser", lambda: True)
-    monkeypatch.setattr(bu_cli, "_base_subprocess_env", lambda: {})
+    monkeypatch.setattr(bu_cli, "_base_subprocess_env", dict)
     monkeypatch.setattr(bu_cli, "_find_cli", lambda: ["/opt/hermes/browser-cli"])
     monkeypatch.setattr(bu_cli, "_reach_sandbox_cdp", lambda _endpoint: "http://127.0.0.1:16000")
     monkeypatch.setattr(runtime, "_owned_sandbox_env", lambda *, passive: "own-sandbox")
-    monkeypatch.setattr(bt_session, "run_fenced", lambda _session, callback: callback())
+    monkeypatch.setattr(bt_session, "run_fenced", lambda _session, callback, **_: callback())
     monkeypatch.setattr(browser_tab_runtime, "_contexts", {})
     monkeypatch.setattr(browser_tab_runtime, "_completed_tasks", set())
     calls = []
@@ -105,8 +105,9 @@ def test_managed_kubernetes_exec_and_cleanup_use_own_sandbox(monkeypatch, tmp_pa
         def driver_processes(self):
             return {42: 12.0}
 
-        def run(self, cmd, code, env, timeout):
+        def run(self, cmd, code, env, timeout, *, passive=False):
             calls.append(code)
+            assert passive == ("cleanup=True" in code)
             assert str(home) not in code
             assert "lease_reader=_hermes_read_lease" in code
             return subprocess.CompletedProcess(cmd, 0, "sandbox output", "")
@@ -126,11 +127,13 @@ def test_kubernetes_browser_command_exports_only_sandbox_values(monkeypatch):
     from tools.environments.kubernetes import KubernetesEnvironment
 
     environment = KubernetesEnvironment.__new__(KubernetesEnvironment)
-    environment.kubernetes_identity = {"uid": "own-pod"}
+    environment.kubernetes_identity = {"uid": "own-pod", "container_id": "runtime://own-container"}
+    environment.lifecycle = None
     calls = []
 
-    def prefix(*, interactive, require_current, expected_uid):
+    def prefix(*, interactive, require_current, expected_uid, expected_container, passive):
         assert interactive and require_current and expected_uid == "own-pod"
+        assert not passive and expected_container == "runtime://own-container"
         return ["/usr/local/bin/kubectl", "exec", "-i", "sandbox-0", "--"]
 
     def run(argv, code, environ, timeout):

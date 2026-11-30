@@ -102,8 +102,9 @@ def finish_native_tabs(agent, task: str, *, completed: bool, interrupted: bool, 
                          cleanup=True, driver_epoch=epoch, driver_before=driver_before,
                          close_user_tabs=close_user_tabs, sandbox=sandbox is not None)
         run = sandbox.run if sandbox is not None else _run_cli_killing_process_group
+        passive = {"passive": True} if sandbox is not None else {}
         result = run_fenced({"features": {"local": True}},
-                            lambda: run(cmd, code, env, 15))
+                            lambda: run(cmd, code, env, 15, **passive), **passive)
         if getattr(result, "returncode", None) == 0:
             with _lock:
                 _contexts.get(key, {}).pop(name, None)

@@ -119,3 +119,47 @@ def test_api_failure_does_not_leak_credentials_or_fall_back(sandbox):
 def test_target_must_be_explicit_and_cannot_inject_flags(namespace, pod, container):
     with pytest.raises(ValueError):
         validate_target(namespace, pod, container)
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("lost_result", [False, True], ids=["success", "unknown-after-dispatch"])
+def test_foreground_retries_legacy_pod_read_before_dispatch(sandbox, monkeypatch, lost_result):
+    from types import SimpleNamespace
+
+    from tools import terminal_tool
+    from tools.environments import kubernetes
+
+    env, _, audit, workspace = sandbox
+    probes = []
+    read_pod = kubernetes.read_pod
+
+    def transient(*args, **kwargs):
+        probes.append(True)
+        if len(probes) == 1:
+            raise EnvironmentConnectionError("temporary Pod read failure")
+        return read_pod(*args, **kwargs)
+
+    monkeypatch.setattr(kubernetes, "read_pod", transient)
+    if lost_result:
+        original_wait = env._wait_for_process
+
+        def fail_after_effect(*args, **kwargs):
+            original_wait(*args, **kwargs)
+            raise EnvironmentConnectionError("test-only lost result after dispatch")
+
+        monkeypatch.setattr(env, "_wait_for_process", fail_after_effect)
+    monkeypatch.setattr(terminal_tool, "time", SimpleNamespace(monotonic=lambda: 0, sleep=lambda _: None))
+    monkeypatch.setattr(terminal_tool, "finalize_foreground_result", lambda **kw: json.dumps(kw["result"]))
+    prior = len(audit.read_text().splitlines())
+    plan = terminal_tool._ExecPlan({}, "kubernetes", "foreground", "", str(workspace), None, 10)
+    result = terminal_tool._run_foreground(
+        "printf effect >> effect.txt", env, plan, task_id=None, session_id=None, session_key="legacy-retry",
+        workdir=None, approval_note=None, clear_interrupt=False, metered=False,
+    )
+    if lost_result:
+        assert json.loads(result)["error"] == "Kubernetes command outcome could not be confirmed"
+    else:
+        assert json.loads(result)["returncode"] == 0
+    assert probes == [True, True]
+    assert (workspace / "effect.txt").read_text() == "effect"
+    assert [json.loads(line)[2] for line in audit.read_text().splitlines()[prior:]] == ["get", "exec"]

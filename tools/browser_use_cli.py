@@ -835,8 +835,7 @@ def _sandbox_browser_screenshot(stdout: str, workspace: str, task_id: Optional[s
 def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT_S,
                  task_id: Optional[str] = None, local: bool = False):
     """Run Python code through the browser-use CLI, and return its output"""
-    from agent.redact import redact_sensitive_text
-    from tools.registry import tool_error, tool_result
+    from tools.registry import tool_error
     if not code or not code.strip():
         return tool_error("No code provided. Pass Python that uses the pre-imported helpers, e.g. new_tab(\"https://example.com\") then print(page_info()).")
 
@@ -845,6 +844,28 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
     verdict = _code_url_verdict(code)
     if verdict.blocked:
         return tool_error(verdict.blocked)
+    from tools.bot_desktop.runtime import sandbox_command_activity
+    from tools.environments.base import EnvironmentConnectionError
+
+    if not _managed_kubernetes_browser():
+        return _browser_exec_admitted(code, session, timeout_s, task_id, local, verdict)
+    try:
+        with sandbox_command_activity(managed_only=True):
+            return _browser_exec_admitted(code, session, timeout_s, task_id, local, verdict)
+    except EnvironmentConnectionError:
+        return tool_error("The Kubernetes browser sandbox did not become ready.")
+
+
+def _browser_exec_workspace(env, task_id, managed_kubernetes):
+    workspace = None if managed_kubernetes else _workspace_dir(task_id)
+    if workspace:
+        env["BH_AGENT_WORKSPACE"] = workspace
+    return workspace
+
+
+def _browser_exec_admitted(code, session, timeout_s, task_id, local, verdict):
+    from agent.redact import redact_sensitive_text
+    from tools.registry import tool_error, tool_result
     # One endpoint per call: any private URL sends the whole call to the local sidecar. A call with no URL
     # literal stays on the route the previous call took (browser_navigate's _last_session_key twin).
     route_key = _backend_cache_key(task_id, session)
@@ -882,9 +903,7 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
     if session and not private_browser and not bot_desktop_browser:
         code = _OWN_TAB_PREAMBLE + code
 
-    workspace = None if managed_kubernetes else _workspace_dir(task_id)
-    if workspace:
-        env["BH_AGENT_WORKSPACE"] = workspace
+    workspace = _browser_exec_workspace(env, task_id, managed_kubernetes)
 
     # BU_AUTOSPAWN makes the CLI start a Browser Use cloud browser when no local
     # Chrome/CDP endpoint is reachable (their API key authenticates it)

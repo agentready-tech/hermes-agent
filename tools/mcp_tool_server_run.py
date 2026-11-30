@@ -332,6 +332,13 @@ class MCPServerRunMixin:
 
     async def _serve_connection(self, config: dict):
         if not self._is_http():
+            from tools.environments.network_transport import on_demand_sandbox_lifecycle
+            from tools.mcp_sandbox_stdio import custody_broker
+
+            lifecycle = on_demand_sandbox_lifecycle()
+            if lifecycle and lifecycle.recreates_pod and not custody_broker(config):
+                async with passive_sandbox_connections():
+                    return await self._run_stdio(config)
             return await self._run_stdio(config)
         async with passive_sandbox_connections():
             return await self._run_http(config)
@@ -557,7 +564,9 @@ class MCPServerRunMixin:
 
     async def start(self, config: dict):
         """Create the background Task and wait until ready (or failed)."""
-        self._task = asyncio.ensure_future(self.run(config))
+        from tools.environments.kubernetes_lifecycle import detached_sandbox_context
+
+        self._task = asyncio.create_task(self.run(config), context=detached_sandbox_context())
         try:
             await self._ready.wait()
         except asyncio.CancelledError:

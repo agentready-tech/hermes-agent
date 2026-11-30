@@ -149,7 +149,7 @@ def desktop_home(env: Any) -> str:
     cached = getattr(env, "_bd_desktop_home", None)
     if cached:
         return cached
-    proc = streams.run_in(env, ["bash", "-c", 'printf %s "$HOME"'], user=_user_for(env), timeout=15)
+    proc = streams.probe_in(env, ["bash", "-c", 'printf %s "$HOME"'], user=_user_for(env), timeout=15)
     home = proc.stdout.decode("utf-8", "replace").strip() if proc.returncode == 0 else ""
     if not home or not home.startswith("/"):
         home = f"/home/{DESKTOP_USER}" if _user_for(env) else "/root"
@@ -435,9 +435,11 @@ exit 1
 
 
 def _record(env: Any, rdir: str, profile: str, live: dict[str, str]) -> dict[str, str]:
+    from utils import atomic_json_write
+
     _marker().parent.mkdir(parents=True, exist_ok=True)
-    _marker().write_text(json.dumps({"display": live["DISPLAY"], "dir": rdir, "profile": profile,
-                                     **_owner_identity(env)}), encoding="utf-8")
+    atomic_json_write(_marker(), {"display": live["DISPLAY"], "dir": rdir, "profile": profile,
+                                  **_owner_identity(env)}, mode=0o600)
     return live
 
 

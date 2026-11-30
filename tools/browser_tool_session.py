@@ -811,7 +811,7 @@ def _spawn_and_collect(
     return _interpret_browser_command_output(command, stdout, stderr, proc.returncode)
 
 
-def run_fenced(session_info: dict[str, Any], fn: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+def run_fenced(session_info: dict[str, Any], fn: Callable[[], dict[str, Any]], *, passive=False) -> dict[str, Any]:
     """Run ``fn`` under the Bot Desktop lease fence when ``session_info`` is the bot's LOCAL browser.
 
     That browser lives on the Bot Desktop screen, in the same profile a human who took over is typing
@@ -839,7 +839,7 @@ def run_fenced(session_info: dict[str, Any], fn: Callable[[], dict[str, Any]]) -
             except EnvironmentConnectionError:
                 return {"success": False, "code": "browser_unavailable",
                         "error": "The Firecracker browser is no longer running. Reopen it before continuing."}
-        if target.where == placement.TERMINAL and target.backend == "kubernetes":
+        if target.where == placement.TERMINAL and target.backend == "kubernetes" and not passive:
             from tools.bot_desktop.runtime import sandbox_command_activity
 
             try:
@@ -1028,6 +1028,21 @@ def _run_browser_command(
     timeout: Optional[int] = None,
     _engine_override: Optional[str] = None,
 ) -> dict[str, Any]:
+    from tools.bot_desktop.runtime import sandbox_command_activity
+    from tools.environments.base import EnvironmentConnectionError
+
+    if command == "close" or (_cdp._get_cdp_override() and not _bt._is_local_sidecar_key(task_id)):
+        return _run_browser_command_admitted(task_id, command, args, timeout, _engine_override)
+    try:
+        with sandbox_command_activity(managed_only=True) as lifecycle:
+            return _run_browser_command_admitted(task_id, command, args, timeout, _engine_override,
+                                                 managed=bool(lifecycle))
+    except EnvironmentConnectionError:
+        return {"success": False, "code": "browser_unavailable",
+                "error": "The Kubernetes browser sandbox did not become ready."}
+
+
+def _run_browser_command_admitted(task_id, command, args, timeout, _engine_override, *, managed=False):
     """Run one agent-browser CLI command against the task's session; returns its parsed JSON.
     ``timeout=None`` reads ``browser.command_timeout``; ``_engine_override`` forces an engine
     for this call only (Lightpanda fallback retries with Chrome without touching global state)."""
@@ -1043,7 +1058,7 @@ def _run_browser_command(
     for attempt in range(2):
         try:
             session_info = _get_session_info(task_id)
-        except Exception as e:
+        except Exception as e:  # health: allow BLE001 -- retain the error contract across browser providers
             _bt.logger.warning("Failed to create browser session for task=%s: %s", task_id, e)
             return {"success": False, "error": f"Failed to create browser session: {e!s}"}
         engine, result = run_fenced_pair(session_info, lambda: _dispatch_browser_command(
@@ -1056,7 +1071,7 @@ def _run_browser_command(
         # ``close`` is exempt: a dead daemon is already closed, and cleanup must never spawn
         # a fresh session just to close it.
         shared = result.pop('_shared_browser_command', False)
-        if not shared and attempt == 0 and command != "close" and _is_recoverable_local_backend_failure(session_info, result):
+        if not managed and not shared and attempt == 0 and command != "close" and _is_recoverable_local_backend_failure(session_info, result):
             _bt.logger.warning("browser '%s' failed at the backend level (task=%s, rc=%s); recycling the session "
                                "and retrying once", command, task_id, result.get("returncode"))
             _recycle_local_session(task_id, session_info, _prepare_session_socket_dir(session_info["session_name"]),
@@ -1066,7 +1081,7 @@ def _run_browser_command(
 
     # Lightpanda automatic Chrome fallback — runs for ALL exit paths (timeout,
     # empty, non-JSON, nonzero rc, parsed).
-    fallback_reason = _lp._lightpanda_fallback_reason(engine, command, result)
+    fallback_reason = None if managed else _lp._lightpanda_fallback_reason(engine, command, result)
     if fallback_reason:
         _bt.logger.info("Lightpanda fallback: retrying '%s' with Chrome (task=%s): %s", command, task_id, fallback_reason)
         if command == "screenshot":  # separate Chrome session to the same URL

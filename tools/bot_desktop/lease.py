@@ -261,9 +261,9 @@ def _notify(key: str, lease: Lease) -> None:
             pass
 
 
-def _transition(profile_key: Optional[str], mutate: Callable[[Lease], bool]) -> Lease:
+def _transition(profile_key: Optional[str], mutate: Callable[[Lease], bool], *, blocking: bool = True) -> Lease:
     key, path = hermes_home_key(profile_key) if profile_key else hermes_home_key(), _path(profile_key)
-    with _locked(path):
+    with _locked(path, blocking=blocking):
         lease = _read(path)
         if not mutate(lease):
             return lease
@@ -297,7 +297,8 @@ def acquire(viewer_id: str, *, profile_key: Optional[str] = None, reason: str = 
 
 
 def release(viewer_id: Optional[str] = None, *, profile_key: Optional[str] = None,
-            unless_human: bool = False, expected_epoch: Optional[int] = None) -> Lease:
+            unless_human: bool = False, expected_epoch: Optional[int] = None,
+            blocking: bool = True) -> Lease:
     """Return control to the agent. With ``viewer_id`` only that holder may release (a stale viewer
     closing its window must not yank control from the one who took over after it). ``unless_human``
     makes a bare release a no-op while any human holds: the decision is taken under the file lock,
@@ -321,7 +322,7 @@ def release(viewer_id: Optional[str] = None, *, profile_key: Optional[str] = Non
         lease.holder, lease.viewer_id, lease.since, lease.reason = AGENT, None, time.time(), ""
         lease.expires_at = None
         return True
-    return _transition(profile_key, _m)
+    return _transition(profile_key, _m, blocking=blocking)
 
 
 def human_holds(profile_key: Optional[str] = None) -> bool:

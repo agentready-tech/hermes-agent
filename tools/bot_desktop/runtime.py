@@ -147,6 +147,7 @@ class DesktopStatus:
     memory_limit_mb: Optional[int] = None
     placement: str = "gateway"  # "gateway" | "terminal:<backend>" — where Xvnc runs
     image_switch: Optional[dict[str, object]] = None  # pending default-image switch the pane can approve
+    sandbox_generation: Optional[str] = None
 
     def as_dict(self) -> dict[str, object]:
         return dict(self.__dict__)
@@ -313,10 +314,20 @@ _ALLOC_LOCK = Path(os.environ.get("XDG_RUNTIME_DIR") or Path.home() / ".cache") 
 
 
 @contextlib.contextmanager
-def _flocked(path: Path):
+def _flocked(path: Path, *, bounded: bool = False):
     import fcntl  # windows-footgun: ok — Linux-only runtime (is_supported_host gates start)
     with open(path, "a+", encoding="utf-8") as fh:  # windows-footgun: ok — Linux-only runtime
-        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        if bounded:
+            from tools.environments.streams import remaining_exec_time
+
+            while True:
+                try:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    time.sleep(remaining_exec_time(0.1))
+        else:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
         try:
             yield fh
         finally:
@@ -592,10 +603,12 @@ def is_running() -> bool:
     return bool(published_env().get("DISPLAY"))
 
 
-def open_rfb_stream() -> subprocess.Popen:
+def open_rfb_stream(*, expected_generation: str | None = None) -> subprocess.Popen:
     """Popen whose stdin/stdout carry RFB bytes for a sandbox-hosted screen (``in_sandbox()`` only)."""
     from tools.bot_desktop import sandbox_host
     marker = sandbox_host._read_marker()
+    if expected_generation is not None and screen_generation(marker) != expected_generation:
+        raise RuntimeError("the sandbox hosting this screen changed")
     if marker.get("firecracker"):
         env = _owned_sandbox_env()
     elif marker.get("kubernetes"):
@@ -605,6 +618,18 @@ def open_rfb_stream() -> subprocess.Popen:
     if env is None:
         raise RuntimeError("the sandbox hosting this screen is not running")
     return sandbox_host.open_rfb_stream(env, _profile_name())
+
+
+def screen_generation(marker=None) -> str | None:
+    from tools.bot_desktop import sandbox_host
+
+    if managed_sandbox_lifecycle() is None:
+        return None
+    marker = sandbox_host._read_marker() if marker is None else marker
+    identity = marker.get("kubernetes")
+    if identity and _kubernetes_screen_env(marker) is not None:
+        return f"{identity['uid']}|{identity['container_id']}"
+    return None
 
 
 def geometry() -> str:
@@ -655,9 +680,10 @@ def _sandbox_status(profile: Optional[str], where, *, published: Optional[dict[s
         marker = sandbox_host._read_marker()
         if marker.get("firecracker") or where.backend == "firecracker":
             env = _firecracker_screen_env(marker)
+        elif where.backend == "kubernetes" or marker.get("kubernetes"):
+            env = _kubernetes_screen_env(marker) if marker.get("kubernetes") else None
         else:
-            env = _owned_sandbox_env(passive=True) if marker.get("kubernetes") else (
-                _owned_sandbox_env() or _sandbox_env(create=False))
+            env = _owned_sandbox_env() or _sandbox_env(create=False)
         published = sandbox_host.published_env(env, profile or _profile_name()) if env is not None else {}
         if env is not None and not published.get("DISPLAY"):
             missing = sandbox_host.missing_binaries(env)
@@ -855,12 +881,27 @@ def _sandbox_env(*, create: bool):
 
 
 @contextlib.contextmanager
-def sandbox_command_activity():
+def sandbox_command_activity(*, expected_generation: str | None = None, arm: bool = True, managed_only: bool = False):
     """Hold a Kubernetes sandbox for the actual tool call, independent of cached relays."""
     from hermes_constants import get_hermes_home
-
+    target = placement.resolve()
+    if lifecycle := managed_sandbox_lifecycle(target):
+        uid, _, container = (expected_generation or "").partition("|")
+        if admission := lifecycle.current_admission():
+            if uid and (uid, container) != (admission[0]["uid"], admission[0]["container_id"]):
+                raise RuntimeError("the sandbox hosting this screen changed")
+            yield lifecycle
+            return
+        with lifecycle.active(wake=not uid, expected_uid=uid or None, arm=arm) as (identity, _):
+            if container and identity["container_id"] != container:
+                raise RuntimeError("the sandbox hosting this screen changed")
+            yield lifecycle
+        return
+    if managed_only:
+        yield None
+        return
     configured = (get_hermes_home() / "kubernetes-sandbox").is_dir()
-    env = _sandbox_env(create=False) if configured and placement.resolve().backend == "kubernetes" else None
+    env = _sandbox_env(create=False) if configured and target.backend == "kubernetes" else None
     if not getattr(env, "lifecycle", None):
         yield
         return
@@ -868,7 +909,34 @@ def sandbox_command_activity():
         yield
 
 
+def managed_sandbox_lifecycle(target=None):
+    from tools.environments.network_transport import on_demand_sandbox_lifecycle
+
+    target = target or placement.resolve()
+    if target.where == placement.TERMINAL and target.backend == "kubernetes":
+        lifecycle = on_demand_sandbox_lifecycle()
+        if lifecycle and lifecycle.recreates_pod:
+            return lifecycle
+    return None
+
+
 def _start_in_sandbox(wait_seconds: float) -> DesktopStatus:
+    from tools.environments.streams import exec_budget
+
+    with sandbox_command_activity(managed_only=True) as lifecycle:
+        if lifecycle is None:
+            return _launch_sandbox_desktop(wait_seconds)
+        try:
+            with exec_budget(27):
+                result = _launch_sandbox_desktop(wait_seconds, bounded=True)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("The sandbox Desktop launch budget was exhausted") from None
+        identity, _ = lifecycle.current_admission()
+        result.sandbox_generation = f"{identity['uid']}|{identity['container_id']}"
+        return result
+
+
+def _launch_sandbox_desktop(wait_seconds: float, *, bounded: bool = False) -> DesktopStatus:
     from tools.bot_desktop import sandbox_host
     env = _sandbox_env(create=True)
     if env is None:
@@ -876,7 +944,7 @@ def _start_in_sandbox(wait_seconds: float) -> DesktopStatus:
     sd = state_dir()
     sd.mkdir(parents=True, exist_ok=True)
     os.chmod(sd, 0o700)
-    with _flocked(sd / "start.lock"):
+    with _flocked(sd / "start.lock", bounded=bounded):
         # The dock's Browser icon runs the sandbox's own Playwright Chromium on the profile agent-browser
         # uses there: the human's browser is the bot's browser, as on the host.
         from tools.bot_desktop.browser import dock_exec_line

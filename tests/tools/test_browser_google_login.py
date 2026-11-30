@@ -277,3 +277,15 @@ def test_fixed_google_action_still_refuses_memory_pressure_before_seeding_or_for
     with pytest.raises(RuntimeError,match='BROWSER_MEMORY_PRESSURE'):
         sandbox_host.open_google(object())
     execute.assert_not_called()
+
+
+def test_helper_verifies_the_existing_sandbox_image_filter_digest(monkeypatch):
+    from tools.environments import streams
+
+    def verify(_env, _argv, **kwargs):
+        bundle = json.loads(kwargs["stdin"])
+        assert bundle["rfb_filter.py"] == "e18c931c192dbc9bcd909efce188633975792e3824467b2e724772171b095d14"
+        return SimpleNamespace(returncode=0, stdout=b"verified\n")
+
+    monkeypatch.setattr(streams, "probe_in", verify)
+    assert window._helper_dir(object(), passive=True) == "/usr/local/lib/agentsee/browser-window"

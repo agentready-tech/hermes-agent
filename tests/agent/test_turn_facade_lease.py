@@ -264,3 +264,54 @@ def test_interrupt_turn_only_while_active():
     assert calls == ["lost"] and lease.interrupt_message == "lost"
     lease.deactivate_after_liveness_abort()
     assert lease.stop.is_set() and lease.is_turn_active() is False
+
+
+def test_real_turn_facade_keeps_sandbox_pinned_between_calls_and_does_not_pin_chat(monkeypatch, tmp_path):
+    import json
+
+    from agent.turn_facade import TurnFacadeMixin
+    from tools.environments.kubernetes_lifecycle import SandboxLifecycle
+
+    home = tmp_path / ("env_" + "a" * 32)
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    namespace = "agentsee-a-" + "a" * 32
+    (home / "base-plan.json").write_text(json.dumps({"items": [{
+        "kind": "RoleBinding", "metadata": {"name": "shared-hermes-sandbox", "namespace": namespace},
+        "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole",
+                    "name": "agentsee-sandbox-runtime"},
+    }]}))
+    lifecycle = SandboxLifecycle(home, "kubectl", namespace, 300)
+    pod = {"metadata": {"namespace": namespace, "name": "sandbox-0", "uid": "pod-uid",
+                        "ownerReferences": [{"apiVersion": "apps/v1", "kind": "StatefulSet",
+                                             "name": "sandbox", "controller": True}]},
+           "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}],
+                      "containerStatuses": [{"name": "sandbox", "containerID": "containerd://container",
+                                             "state": {"running": {"startedAt": "now"}}}]}}
+    monkeypatch.setattr(lifecycle, "_scale", lambda: (1, "1"))
+    monkeypatch.setattr(lifecycle, "_pod", lambda: pod)
+    now = [time.time()]
+    monkeypatch.setattr("tools.environments.kubernetes_lifecycle.time.time", lambda: now[0])
+    delete = []
+    monkeypatch.setattr(lifecycle, "_delete", lambda state: delete.append(state.uid))
+
+    def conversation(_agent, message, *args, **kwargs):
+        if message == "sandbox":
+            with lifecycle.active():
+                pass
+            now[0] += 310
+            assert not lifecycle.stop_if_idle()
+            assert not delete
+        return {"final_response": "ok"}
+
+    monkeypatch.setattr("agent.conversation_loop.run_conversation", conversation)
+    agent = _agent(_Db(), _conversation_root_id=lambda: "s1", _relay_pending_turn_id=None,
+                   _reset_activity_labels_after_turn=lambda: None, _persist_disabled=True,
+                   platform="subagent", model="fixture")
+    assert TurnFacadeMixin._agentready_native_run_conversation(agent, "chat")["final_response"] == "ok"
+    assert not lifecycle.idle.exists()
+    assert TurnFacadeMixin._agentready_native_run_conversation(agent, "sandbox")["final_response"] == "ok"
+    assert lifecycle._read_idle().last_used_at == now[0]
+    now[0] += 310
+    lifecycle.stop_if_idle()
+    assert delete == ["pod-uid"]

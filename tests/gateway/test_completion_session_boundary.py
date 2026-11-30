@@ -329,11 +329,9 @@ def test_parent_session_id_survives_checkpoint_recovery(tmp_path, monkeypatch):
 
     registry = ProcessRegistry()
     monkeypatch.setattr(registry, "_host_pid_is_ours", lambda *_a: True)
-    monkeypatch.setattr(
-        registry, "_write_checkpoint", lambda *_a, **_kw: None,
-    )
 
     assert registry.recover_from_checkpoint() == 1
     assert registry.get("proc_recovered").parent_session_id == "sess-spawner"
     assert len(registry.pending_watchers) == 1
     assert registry.pending_watchers[0]["parent_session_id"] == "sess-spawner"
+    assert json.loads(checkpoint.read_bytes())[0]["parent_session_id"] == "sess-spawner"

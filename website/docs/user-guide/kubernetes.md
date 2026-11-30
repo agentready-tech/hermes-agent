@@ -57,16 +57,22 @@ target; its default remains Docker.
 An already enrolled AgentSee sandbox can use `terminal.kubernetes_idle_seconds: 300`.
 The existing `sandbox` StatefulSet in the profile's namespace can stay at zero
 replicas. The first terminal, browser or Desktop request raises it to one and
-waits for the Pod to become ready. Gateway housekeeping scales it back to zero
-once 300 seconds have elapsed without work or Desktop usage. It respects active
-commands and manual Desktop control. Readiness and Desktop status probes do not
-wake the Pod. The existing persistent volumes keep the workspace and browser
-profile, and starting the Pod does not launch Chrome.
+waits for the Pod to become ready. For shared profiles enrolled by the AgentSee
+provisioning Job, housekeeping gracefully replaces `sandbox-0` once after the
+configured idle interval, keeping one replica. The next real operation starts
+another idle cycle. Commands, agent turns and registered background jobs that
+use the sandbox hold it until their work finishes. Starting Desktop and sending
+authorized input count as use. Readiness, Desktop status and viewing the screen
+are passive. Persistent volumes keep the workspace and Chrome profile. Chrome
+and Desktop start on demand.
 
 For this option the shared Hermes ServiceAccount also needs the tenant Role's
 `get` and `update` permissions on the named `sandbox` StatefulSet's
-`statefulsets/scale` subresource. Update existing tenant Roles which only grant
-Pod access before enabling the option. The setting is off by default.
+`statefulsets/scale` subresource. The Job-enrolled runtime role also needs
+`delete` on the named `sandbox-0` Pod. Hermes includes its UID in the delete
+precondition. A request arriving during replacement waits for the new Pod to
+be ready. Legacy tenant Roles and AGY workloads retain scale-to-zero behavior.
+The setting is off by default.
 
 For the inactive two-Pod deployment template, optional NetBird/TUN setup,
 private control plane on Panel, preservation checks and rollback sequence, see
