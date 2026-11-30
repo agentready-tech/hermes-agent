@@ -197,20 +197,25 @@ def _checkpoint(agent, store, segment, project_id, args):
     if type(args.get("notify", False)) is not bool:
         raise ValueError("notify must be a boolean")
 
+    added_evidence = False
+
     def update(goal):
+        nonlocal added_evidence
         if not active_goal(goal):
             raise ValueError("Goal is terminal")
         if goal["status"] == "blocked":
             raise ValueError("Resume the blocked Goal before recording progress")
         goal.update(fields)
         if evidence is not None:
-            add_evidence(goal, *evidence)
+            added_evidence = add_evidence(goal, *evidence)
         if "next_step" in fields:
             goal["step_revision"] = goal["revision"]
         return goal
 
     saved = mutate_goal(store, project_id, update)
     segment.touch(project_id)
+    if added_evidence and "deliverable" in args and segment.quiet_source and not segment.parent_goal_id:
+        segment.deliverable = evidence[2]
     if args.get("notify") and evidence is not None:
         segment.notify = True
     return saved

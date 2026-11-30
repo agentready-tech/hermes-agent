@@ -51,6 +51,7 @@ class GoalSegment:
     wake_ids: dict[str, str] = field(default_factory=dict)
     selected_id: str | None = None
     notify: bool = False
+    deliverable: str | None = None
     stale_inputs: int = 0
     obsolete_records: set[str] = field(default_factory=set)
     quiet_source: bool = False
@@ -698,7 +699,7 @@ def resume_paused_goal(store, project_id):
     return read_goal(store, project_id)
 
 
-def finish_segment(agent, response, *, verify=True):
+def finish_segment(agent, response, *, verify=True, final_msg=None):
     """Finalize selected goals before the model's final response is presented."""
     segment = current_segment(agent)
     if segment is not None and segment.parent_goal_id:
@@ -725,8 +726,6 @@ def finish_segment(agent, response, *, verify=True):
         }
         verdicts = _goal_judgments(candidates) if candidates else {}
         for project_id, goal in snapshots.items():
-            if goal["status"] == "done":
-                segment.notify = True
             if not active_goal(goal) or goal["status"] == "blocked":
                 continue
             verdict = verdicts.get(project_id)
@@ -734,7 +733,6 @@ def finish_segment(agent, response, *, verify=True):
                 try:
                     closed = close_goal(store, project_id, "done", verdict.evidence, verified_revision=goal["revision"])
                     if closed["status"] == "done":
-                        segment.notify = True
                         if closed.get("parent_goal_id"):
                             _publish(project_id, closed)
                         continue
@@ -754,8 +752,15 @@ def finish_segment(agent, response, *, verify=True):
             except (ValueError, OSError, RuntimeError, sqlite3.Error):
                 logger.warning("Project Goal wake deferred; next step remains saved", exc_info=True)
     if segment.quiet_source:
-        segment.quiet = not segment.notify
+        segment.quiet = not (segment.notify or segment.deliverable)
         agent._mute_notification_reply = segment.quiet
+        if segment.deliverable:
+            # Publish through the ordinary final reply. The stream stays muted,
+            # and history must record the same text before the first flush.
+            if final_msg is not None:
+                final_msg.pop("api_content", None)
+                final_msg["content"] = segment.deliverable
+            return segment.deliverable
     return response
 
 

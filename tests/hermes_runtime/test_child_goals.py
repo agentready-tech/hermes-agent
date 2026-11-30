@@ -101,7 +101,7 @@ async def test_role_goals_resume_the_same_worker_after_restart(main_home, monkey
         "params": {"session_id": HOME_SESSION_ID, "display_projection": True}})
     assert "error" not in mounted, mounted
 
-    main_steps = iter(("open", "spawn", "ack", "aggregate"))
+    main_steps = iter(("open", "spawn", "ack", "aggregate", "final"))
     coordinator_steps = deque((stage, op) for stage in STAGES for op in ("open", "spawn", "handoff"))
     coordinator_steps.extend(
         ("Confirm", op) for op in ("timer", "reject-old-evidence", "no-change", "verify", "aggregate")
@@ -198,7 +198,9 @@ async def test_role_goals_resume_the_same_worker_after_restart(main_home, monkey
             ids["coordinator"] = result["projects"][0]["subagent_id"]
             ids["first_input"] = result["projects"][0]["message_id"]
             return _response("Принято.")
-        assert reports[APPOINTMENT] in json.dumps(messages)
+        if step == "aggregate":
+            assert reports[APPOINTMENT] in json.dumps(messages)
+            return _as_goal("checkpoint", project_id=ids["main"], deliverable=reports[APPOINTMENT])
         return _response(reports[APPOINTMENT])
 
     async def execute(event, *_args):
@@ -312,7 +314,7 @@ async def test_role_goals_resume_the_same_worker_after_restart(main_home, monkey
     aggregate = await async_wait_until(aggregate_input, what="the coordinator's aggregate of verified role results")
     await consume(aggregate)
     assert checks == [ids["executor_session"]] * 3
-    assert calls == ["open", "spawn", "ack", "aggregate"]
+    assert calls == ["open", "spawn", "ack", "aggregate", "final"]
     assert [output for output in outputs if output] == ["Принято.", reports[APPOINTMENT]]
     assert get_job(job_id) is None
     assert _snapshot(_actor(db), ids["main"])["status"] == "done"
@@ -760,6 +762,8 @@ async def test_orchestrator_and_two_workers_exchange_scoped_mail_and_parallel_wo
             ids["coordinator"] = last_tool["projects"][0]["subagent_id"]
             return _response("Принято.")
         assert "ALL_DONE_A_AND_B" in text
+        if len(main_calls) == 4:
+            return _as_goal("checkpoint", project_id=ids["main"], deliverable="ALL_DONE_A_AND_B")
         return _response("ALL_DONE_A_AND_B")
 
     def _orchestrator_turn(agent, text, last_tool):
@@ -880,7 +884,7 @@ async def test_orchestrator_and_two_workers_exchange_scoped_mail_and_parallel_wo
         await _await_runner_tasks(runner, db)
 
     assert [out for out in outputs if out] == ["Принято.", "ALL_DONE_A_AND_B"]
-    assert main_calls == [1, 2, 3, 4]
+    assert main_calls == [1, 2, 3, 4, 5]
     admissions = list_session_admissions(db, session_id=HOME_SESSION_ID, pending_only=False)
     # Exactly 2 main admissions: initial user prompt + final orchestrator completion.
     assert len(admissions) == 2
@@ -1096,14 +1100,19 @@ async def test_telegram_bot_mode_receives_only_final_result_not_internal_subagen
             if len(main_calls) == 3:
                 return _response("Принято.")
             assert "TELEGRAM_FINAL_VERIFIED" in text
-            return _response("TELEGRAM_FINAL_VERIFIED")
+            if len(main_calls) == 4:
+                return _as_goal("checkpoint", project_id=ids["main"], deliverable="TELEGRAM_FINAL_VERIFIED")
+            return _response("MAIN_MODEL_FINAL")
         if agent._delegate_role == "orchestrator":
             if "stage" not in ids:
                 if last_tool.get("project_id"):
                     ids["stage"] = last_tool["project_id"]
-                    return _spawn("worker", "Start internal stage")
+                    return _as_goal("checkpoint", project_id=ids["stage"], deliverable="INTERNAL_CHILD_DELIVERABLE")
                 return _as_goal("open", goal="Internal stage", verification="Worker done", slot=1)
             if "worker" not in ids:
+                if "projects" not in last_tool:
+                    assert last_tool["success"]
+                    return _spawn("worker", "Start internal stage")
                 ids["worker"] = last_tool["projects"][0]["subagent_id"]
                 return _response(args={"action": "message", "subagent_id": ids["worker"],
                                       "message": "INTERNAL_SECRET_STEP", "event_id": "tg-step-2"})
@@ -1142,8 +1151,121 @@ async def test_telegram_bot_mode_receives_only_final_result_not_internal_subagen
     delivered = [item["content"] for item in adapter.deliveries]
     assert delivered == ["Принято.", "TELEGRAM_FINAL_VERIFIED"]
     assert not any("INTERNAL_" in text or "Agent message" in text for text in delivered)
-    assert main_calls == [1, 2, 3, 4]
+    assert main_calls == [1, 2, 3, 4, 5]
     assert len(list_session_admissions(db, session_id=HOME_SESSION_ID, pending_only=False)) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["panel", "telegram"])
+async def test_background_deliverable_publishes_while_goal_stays_open(main_home, monkeypatch, route):
+    """BF-11335: a chat delivery criterion can keep the Goal pending after the result is ready."""
+    from gateway.platforms.event import MessageEvent
+    from gateway.session_controls import AuthorityConnection
+    from hermes_runtime.adapters.state import main_gateway_origin
+    from hermes_runtime.standalone.panel_chat import MainChat
+    from tests.hermes_runtime.test_project_goal import _wake
+    from tools.delegate_projects import _publish_completed
+
+    home, db = main_home
+    adapter = None
+    if route == "telegram":
+        runner, authority, adapter, source = await _bind_telegram_bot_mode(home, db, monkeypatch, "open-goal")
+    else:
+        _offline_delegation_config(home)
+        monkeypatch.setattr("agent.prompt_builder._probe_remote_backend", lambda *_: "Linux Docker fixture")
+        runner, authority = await gateway_owner(home, db, monkeypatch, "open-goal")
+    runner.config.streaming.enabled = True
+    assert main_gateway_origin()["platform"] == ("telegram" if route == "telegram" else "agentready")
+    frames = []
+
+    def write(frame):
+        frames.append(frame)
+        return True
+
+    connection = AuthorityConnection(authority, SimpleNamespace(write=write), {
+        "user_id": "fixture-panel", "provider": "local", "profile_id": str(home),
+        "instance_id": authority.instance_id, "native_bootstrap": True,
+    })
+
+    class Client:
+        async def rpc(self, method, **params):
+            response = await connection.dispatch({"id": 1, "method": method, "params": params})
+            assert "error" not in response, response
+            return response["result"]
+
+    chat = MainChat(Client())
+    prior_assistant = []
+    if route == "panel":
+        before = await chat.snapshot(history_native=True)
+        prior_assistant = [m["text"] for m in before["messages"] if m["role"] == "assistant"]
+    owner = _actor(db)
+    criterion = "Summary sent to Mike"
+    project_id = _goal(owner, "open", goal="Summarize the worker's findings", verification=criterion)["project_id"]
+    deliverable = "Итог: обработано 12 из 12 записей."
+    responses = iter([
+        _as_goal("checkpoint", project_id=project_id, deliverable=deliverable),
+        _response("MODEL_FINAL: the summary is ready."),
+        _response("Нового нет."),
+    ])
+
+    def model(agent, payload, *_args, **_kwargs):
+        if "Готов к работе?" in payload["messages"][-1].get("content", ""):
+            return _response("Да.")
+        assert project_id in json.dumps(payload["messages"])
+        assert agent.stream_delta_callback is None
+        return next(responses)
+
+    def verify(goals):
+        [goal] = goals.values()
+        assert goal["contract"]["verification"] == criterion
+        assert any(item["kind"] == "deliverable" and item["value"] == deliverable
+                   for item in goal["evidence"].values())
+        return {project_id: _GoalJudgment(missing_evidence=criterion, next_step="Recheck the delivery receipt")}
+
+    _models(monkeypatch, model, verify)
+    if adapter is not None:
+        await adapter.handle_message(MessageEvent(text="Готов к работе?", source=source, message_id="tg-warmup"))
+        await async_wait_until(lambda: adapter.deliveries, what="ordinary Telegram reply")
+        assert adapter.deliveries == [{"chat_id": source.chat_id, "content": "Да."}]
+        monkeypatch.setattr(authority, "_schedule", lambda _ref: None)
+        # The fixture seeds SQLite after the gateway has loaded its routing cache.
+        route_key = main_gateway_origin()["session_key"]
+
+        def bind(entry):
+            entry.origin = source
+            entry.platform = source.platform
+
+        assert runner.session_store._update_entry(route_key, bind)
+    with ProjectStore(owner) as store:
+        worker = store.create("report-worker", "Collect the findings", "")
+        message_id = store.enqueue(worker, "Collect the findings", {
+            **main_gateway_origin(), "goal_project_id": project_id, "wake": True,
+        }, "collect-findings")
+        message = store.claim(worker)
+        assert message["message_id"] == message_id
+        receipt = {"status": "completed", "summary": "WORKER_ONLY: 12 records processed."}
+        assert store.settle(worker, message, receipt)
+        _publish_completed(store, worker, store.message(message_id), receipt)
+
+    await _consume(runner, authority, home, _wake(db, message_id))
+    assert _snapshot(owner, project_id)["status"] == "ready"
+    await _consume(runner, authority, home, _wake(db, "main-goal-"))
+
+    if adapter is not None:
+        assert adapter.deliveries == [{"chat_id": source.chat_id, "content": text} for text in ("Да.", deliverable)]
+    if route == "panel":
+        await async_wait_until(lambda: sum(frame["params"]["type"] == "message.complete" for frame in frames) == 2,
+                               what="Panel completion events")
+        completions = [chat.event(frame)["params"]["payload"]["text"] for frame in frames
+                       if frame["params"]["type"] == "message.complete"]
+        assert [text for text in completions if text] == [deliverable]
+        assert not any(frame["params"]["type"] in {"message.delta", "message.interim"} for frame in frames)
+        snapshot = await chat.snapshot(history_native=True)
+        assert [m["text"] for m in snapshot["messages"] if m["role"] == "assistant"] == [*prior_assistant, deliverable]
+    saved = _snapshot(owner, project_id)
+    assert saved["status"] == "pending" and saved.get("wake_id") is None
+    recheck = db.get_messages(HOME_SESSION_ID)[-1]
+    assert recheck["content"] == "Нового нет." and recheck["display_kind"] == "hidden"
 
 
 @pytest.mark.asyncio

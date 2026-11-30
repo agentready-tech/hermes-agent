@@ -441,7 +441,7 @@ async def test_worker_report_resumes_only_its_goal_then_retires_its_timer(main_h
     recover()
     assert _wake(db, "main-goal-") == ready
     await _consume(runner, authority, home, ready)
-    assert captured[-1]["final_response"] == "Final verified result."
+    assert captured[-1]["final_response"] == "Final verified result"
     assert db.get_messages(HOME_SESSION_ID)[-1].get("display_kind") != "hidden"
     assert _snapshot(actor, project_id)["status"] == "done"
     assert _snapshot(actor, unrelated) == other
@@ -745,7 +745,7 @@ def test_confirmed_native_operation_returns_to_its_goal_without_cron(main_home, 
         return {"completed": True, "final_response": goal_turn.finish_segment(actor, "The result is verified.")}
 
     result = goal_turn.run_segment(actor, turn, model, wake[1], goal_records=[wake], conversation_history=[])
-    assert result["final_response"] == "The result is verified."
+    assert result["final_response"] == "" and result["_notification_reply_muted"]
     assert _snapshot(actor, project_id)["final_evidence"] == [identity]
     assert list_jobs() == []
     verifier.assert_called_once()
