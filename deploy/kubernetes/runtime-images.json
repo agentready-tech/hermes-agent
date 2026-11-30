@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "defaultRuntimeVersion": "2026.11.29.1",
+  "defaultRuntimeVersion": "2026.11.30.1",
   "versions": {
     "af0266796d58-mail-replies": {
       "image": "ghcr.io/agentready-tech/agentsee-hermes-kubernetes@sha256:e2abde50c28c20919210f766546a0857f4620f077a476433ee14d558718da7ef",
@@ -5584,6 +5584,43 @@
         "releaseRegressionTestsPassed": 333
       },
       "description": "Connect the OpenCode Go subscription in Panel (AGE-15).",
+      "sandboxImage": "ghcr.io/agentready-tech/agentsee-sandbox@sha256:d2fcb117ec8673d601a01804941ce3b34974d91a12f4434129e45a48145bc6a2",
+      "publisherRecipe": "agentready-tech/AgentReady:.github/workflows/agentsee-hermes-release.yml"
+    },
+    "2026.11.30.1": {
+      "image": "ghcr.io/agentready-tech/agentsee-hermes-runtime@sha256:5f8d6040808c0e560aea9ecf3b1d603f5b58c80877feb5055450cdbe4f31e2c2",
+      "tag": "ghcr.io/agentready-tech/agentsee-hermes-runtime:2026.11.30.1",
+      "configDigest": "sha256:01215ca6d760715868a1706557bd719101469c96a2efa2ed7bb7ec024701cdea",
+      "platform": "linux/amd64",
+      "sourceRevision": "fe5d5b0ed8a468627f4e6fdc7092aa8706d63abf",
+      "runtimePolicy": "shared-per-worker",
+      "distribution": {
+        "registryImage": "ghcr.io/agentready-tech/agentsee-hermes-runtime@sha256:5f8d6040808c0e560aea9ecf3b1d603f5b58c80877feb5055450cdbe4f31e2c2",
+        "registryTag": "ghcr.io/agentready-tech/agentsee-hermes-runtime:2026.11.30.1",
+        "digest": "sha256:5f8d6040808c0e560aea9ecf3b1d603f5b58c80877feb5055450cdbe4f31e2c2",
+        "configDigest": "sha256:01215ca6d760715868a1706557bd719101469c96a2efa2ed7bb7ec024701cdea",
+        "sourceRevision": "fe5d5b0ed8a468627f4e6fdc7092aa8706d63abf",
+        "sourceRepository": "agentready-tech/hermes-agent",
+        "packagePublisherRepository": "agentready-tech/AgentReady",
+        "private": true,
+        "packageVisibility": "private",
+        "pullVerified": true,
+        "runtimePolicy": "shared-per-worker",
+        "fullSourceBuild": true,
+        "workflowRunId": 46392756930,
+        "workflowAttempt": 1,
+        "delivery": "kubernetes-native-ghcr-pull",
+        "ordinaryRolloutReadiness": true,
+        "productionTestsPerformed": false,
+        "previousRuntimeImage": "ghcr.io/agentready-tech/agentsee-hermes-runtime@sha256:cb7323fdf217f8415db1f9546ca5f2b655997d876c2101bbf5019d27f6098f9b",
+        "deployRunId": 46394641137
+      },
+      "validation": {
+        "runtimeReady": true,
+        "futureDefaultConfigured": true,
+        "releaseRegressionTestsPassed": 370
+      },
+      "description": "Recreate the sandbox pod once after an idle timeout (AGE-14).",
       "sandboxImage": "ghcr.io/agentready-tech/agentsee-sandbox@sha256:d2fcb117ec8673d601a01804941ce3b34974d91a12f4434129e45a48145bc6a2",
       "publisherRecipe": "agentready-tech/AgentReady:.github/workflows/agentsee-hermes-release.yml"
     }
