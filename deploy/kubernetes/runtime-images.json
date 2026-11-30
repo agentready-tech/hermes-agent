@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "defaultRuntimeVersion": "2026.11.30.1",
+  "defaultRuntimeVersion": "2026.11.30.2",
   "versions": {
     "af0266796d58-mail-replies": {
       "image": "ghcr.io/agentready-tech/agentsee-hermes-kubernetes@sha256:e2abde50c28c20919210f766546a0857f4620f077a476433ee14d558718da7ef",
@@ -5621,6 +5621,43 @@
         "releaseRegressionTestsPassed": 370
       },
       "description": "Recreate the sandbox pod once after an idle timeout (AGE-14).",
+      "sandboxImage": "ghcr.io/agentready-tech/agentsee-sandbox@sha256:d2fcb117ec8673d601a01804941ce3b34974d91a12f4434129e45a48145bc6a2",
+      "publisherRecipe": "agentready-tech/AgentReady:.github/workflows/agentsee-hermes-release.yml"
+    },
+    "2026.11.30.2": {
+      "image": "ghcr.io/agentready-tech/agentsee-hermes-runtime@sha256:8d3c32a8213a74fde967a4b9d70eec81399407cc5c562cd0f741c8df141ade47",
+      "tag": "ghcr.io/agentready-tech/agentsee-hermes-runtime:2026.11.30.2",
+      "configDigest": "sha256:fbd695b6ef929c9cc2df1197701ae1fc15a10ea6ac3694fc01c82a2e9d560428",
+      "platform": "linux/amd64",
+      "sourceRevision": "eb69ec63282000be04e7675bc5889690fd2e3546",
+      "runtimePolicy": "shared-per-worker",
+      "distribution": {
+        "registryImage": "ghcr.io/agentready-tech/agentsee-hermes-runtime@sha256:8d3c32a8213a74fde967a4b9d70eec81399407cc5c562cd0f741c8df141ade47",
+        "registryTag": "ghcr.io/agentready-tech/agentsee-hermes-runtime:2026.11.30.2",
+        "digest": "sha256:8d3c32a8213a74fde967a4b9d70eec81399407cc5c562cd0f741c8df141ade47",
+        "configDigest": "sha256:fbd695b6ef929c9cc2df1197701ae1fc15a10ea6ac3694fc01c82a2e9d560428",
+        "sourceRevision": "eb69ec63282000be04e7675bc5889690fd2e3546",
+        "sourceRepository": "agentready-tech/hermes-agent",
+        "packagePublisherRepository": "agentready-tech/AgentReady",
+        "private": true,
+        "packageVisibility": "private",
+        "pullVerified": true,
+        "runtimePolicy": "shared-per-worker",
+        "fullSourceBuild": true,
+        "workflowRunId": 46482806892,
+        "workflowAttempt": 1,
+        "delivery": "kubernetes-native-ghcr-pull",
+        "ordinaryRolloutReadiness": true,
+        "productionTestsPerformed": false,
+        "previousRuntimeImage": "ghcr.io/agentready-tech/agentsee-hermes-runtime@sha256:5f8d6040808c0e560aea9ecf3b1d603f5b58c80877feb5055450cdbe4f31e2c2",
+        "deployRunId": 46486787715
+      },
+      "validation": {
+        "runtimeReady": true,
+        "futureDefaultConfigured": true,
+        "releaseRegressionTestsPassed": 370
+      },
+      "description": "Publish saved background Goal deliverables to the parent once and keep the panel wording honest (BF-11335).",
       "sandboxImage": "ghcr.io/agentready-tech/agentsee-sandbox@sha256:d2fcb117ec8673d601a01804941ce3b34974d91a12f4434129e45a48145bc6a2",
       "publisherRecipe": "agentready-tech/AgentReady:.github/workflows/agentsee-hermes-release.yml"
     }
