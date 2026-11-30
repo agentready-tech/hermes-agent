@@ -370,6 +370,22 @@ def obligation_state(obligation_id):
         return row[0] if row else None
 
 
+def publication_receipts() -> list[str]:
+    """Terminal transport receipts still owed a FIFO settlement check."""
+    with _DB_LOCK, _transaction() as conn:
+        return [row[0].removeprefix(GOAL_PUBLICATION_PREFIX) for row in conn.execute(
+            """SELECT obligation_id FROM delivery_obligations
+               WHERE obligation_id LIKE 'goal-publication:%' AND state IN ('delivered', 'abandoned')""")]
+
+
+def settle_publication_receipt(publication_id: str) -> None:
+    with _DB_LOCK, _transaction() as conn:
+        conn.execute(
+            """UPDATE delivery_obligations SET state='publication_settled', updated_at=?
+               WHERE obligation_id=? AND state IN ('delivered', 'abandoned')""",
+            (time.time(), GOAL_PUBLICATION_PREFIX + publication_id))
+
+
 def record_crash_left_reply(*, obligation_id: str, session_key: str, platform: str, chat_id: str,
                             thread_id: Optional[str], content: str, since: float,
                             adapter_profile: Optional[str] = None, reply_to: Optional[str] = None,
@@ -648,12 +664,17 @@ def _prune_unlocked(conn, now: float) -> None:
     """Retention DELETEs on the caller's open connection — must run inside the caller's transaction."""
     conn.execute(
         """DELETE FROM delivery_obligations
-           WHERE state IN ('delivered', 'abandoned') AND updated_at < ?""", (now - _RETENTION_SECONDS,))
-    total = conn.execute("SELECT COUNT(*) FROM delivery_obligations").fetchone()[0]
+           WHERE updated_at < ? AND (state='publication_settled' OR
+               (obligation_id NOT LIKE 'goal-publication:%' AND state IN ('delivered', 'abandoned')))""",
+        (now - _RETENTION_SECONDS,))
+    # Typed receipts are pinned until their FIFO settlement commits, including under the row cap.
+    total = conn.execute("""SELECT COUNT(*) FROM delivery_obligations
+                            WHERE obligation_id NOT LIKE 'goal-publication:%'""").fetchone()[0]
     if total > _MAX_ROWS:
         conn.execute(
             """DELETE FROM delivery_obligations WHERE obligation_id IN (
                  SELECT obligation_id FROM delivery_obligations
+                 WHERE obligation_id NOT LIKE 'goal-publication:%'
                  ORDER BY CASE state
                             WHEN 'delivered' THEN 0
                             WHEN 'abandoned' THEN 1

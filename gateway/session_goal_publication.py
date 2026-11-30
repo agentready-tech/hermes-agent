@@ -83,29 +83,50 @@ def pending_publications(authority, session_id):
            AND principal_id=? ORDER BY seq""", (session_id, PRINCIPAL))]
 
 
-async def _route(authority, ref, live, publication):
-    from gateway.session_automation import _route_identity, check_local_automation
-    from gateway.session_envelope import check_native_route
-    from gateway.session_ingress_context import reauthorize_roles
-    from hermes_runtime.adapters.main_transport import native_head_source
+def _origin_identity(source):
+    from gateway.session import _canonical_participant
+
+    return (_canonical_participant(source), source.platform, source.profile, source.chat_id,
+            source.chat_type, source.chat_id_alt, source.scope_id, source.parent_chat_id,
+            source.thread_id, source.prospective_thread_id)
+
+
+async def _source_admission(authority, ref, publication):
     from hermes_state_runtime import get_session_admission
 
     source = await asyncio.to_thread(get_session_admission, authority.db,
                                      admission_id=publication[KIND]["source_admission"])
     if source is None or source["target_session_id"] != ref.session_id:
         raise RuntimeStoreError("permission_denied")
+    return source
+
+
+async def _route(authority, ref, live, source):
+    from gateway.session_automation import check_local_automation
+    from gateway.session_envelope import check_native_route
+    from gateway.session_ingress_context import reauthorize_roles
+    from hermes_runtime.adapters.main_transport import native_head_source
+
     payload = source["payload"]
     if "local_automation_v1" in payload:
         check_local_automation(authority, ref, source)
         return None
     if not payload.get("native_text_v1", {}).get("automation"):
         raise RuntimeStoreError("permission_denied")
-    available = native_head_source(authority, live, payload)
+    if live is None:
+        entry = authority.runner.session_store.lookup_by_session_key(payload["native_text_v1"]["route"])
+        if entry is None or entry.origin is None:
+            raise RuntimeStoreError("not_found")
+        available = entry.origin
+    else:
+        available = native_head_source(authority, live, payload)
     adapter = authority.runner._adapter_for_source(available)
+    if adapter is None:
+        raise RuntimeStoreError("not_found")
     delivery_source, route = await check_native_route(
         authority.runner, payload, authority.physical_target(ref), available, adapter)
     entry = authority.runner.session_store.lookup_by_session_key(route)
-    if entry is None or entry.origin is None or _route_identity(entry.origin) != _route_identity(delivery_source):
+    if entry is None or entry.origin is None or _origin_identity(entry.origin) != _origin_identity(delivery_source):
         raise RuntimeStoreError("admission_conflict")
     runner = authority.runner
     provenance = payload["native_text_v1"].get("provenance")
@@ -128,19 +149,50 @@ def _settle(authority, row, outcome):
     return authority.db._execute_write(write)
 
 
+async def _settle_published(authority, row, outcome, *, native):
+    changed = await asyncio.to_thread(_settle, authority, row, outcome)
+    if changed and native:
+        from gateway.delivery_ledger import settle_publication_receipt
+        try:
+            await asyncio.to_thread(settle_publication_receipt, row["admission_id"])
+        except (OSError, sqlite3.Error):
+            logger.warning("FIFO settled before receipt cleanup for %s", row["admission_id"], exc_info=True)
+    return changed
+
+
+def _publication_message(authority, ref, admission_id):
+    from hermes_state_messages import _sql_json_extract
+
+    db = authority.db
+    lineage = db._resume_lineage_ids(authority.physical_target(ref))
+    marks = ",".join("?" for _ in lineage)
+    metadata_identity = _sql_json_extract("display_metadata", "$." + KIND)
+    with db._read_ctx() as conn:
+        return conn.execute(
+            f"""SELECT id, timestamp FROM messages WHERE session_id IN ({marks})
+                AND role='assistant' AND (active=1 OR compacted=1) AND {metadata_identity}=?
+                ORDER BY id LIMIT 1""", (*lineage, admission_id)).fetchone()
+
+
+
 async def _publish_one(authority, ref, live, row):
     from gateway.platforms.event import MessageEvent
     from gateway.platforms.helpers import _thread_metadata_for_source
 
     try:
-        destination = await _route(authority, ref, live, row["payload"])
+        origin = await _source_admission(authority, ref, row["payload"])
+        destination = await _route(authority, ref, live, origin)
     except RuntimeStoreError as exc:
         # Disconnected adapters can rebind; an explicitly different owner or route cannot.
-        if exc.reason in {"admission_conflict", "permission_denied"}:
+        if exc.reason in {"admission_conflict", "permission_denied", "profile_mismatch"}:
             await asyncio.to_thread(_settle, authority, row, "rejected")
             return True
         return False
 
+    message = await asyncio.to_thread(_publication_message, authority, ref, row["admission_id"])
+    if message is None:
+        await _settle_published(authority, row, "rejected", native=destination is not None)
+        return True
     text = row["payload"][KIND]["text"]
     if destination is not None:
         adapter, source, route = destination
@@ -150,13 +202,13 @@ async def _publish_one(authority, ref, live, row):
         if not sent.success:
             # Keep later publications behind this one while its transport receipt is unresolved.
             if sent.error == "abandoned":
-                await asyncio.to_thread(_settle, authority, row, "failed")
+                await _settle_published(authority, row, "failed", native=True)
                 return True
             return False
 
-    if await asyncio.to_thread(_settle, authority, row, "completed"):
+    if await _settle_published(authority, row, "completed", native=destination is not None):
         live.event_stream.publish(ref.session_id, {
-            "text": text, "already_streamed": False, "timestamp": time.time(),
+            "text": text, "already_streamed": False, "timestamp": message["timestamp"], "row_id": message["id"],
         }, event_type="message.interim")
     return True
 
@@ -203,7 +255,6 @@ async def restore_ledger_route(runner, obligation):
     """A retry still belongs to the original profile, source admission and platform destination."""
     from gateway.delivery_ledger import GOAL_PUBLICATION_PREFIX
     from gateway.session_authorities import all_authorities, owner_scope
-    from gateway.session_authority import LiveSession
     from gateway.session_contract import SessionRef
     from hermes_state_runtime import get_session_admission
 
@@ -218,16 +269,9 @@ async def restore_ledger_route(runner, obligation):
             return None
         ref = SessionRef(authority.profile_id, row["target_session_id"])
         with owner_scope(authority):
-            live = authority.sessions.get(ref.session_id)
-            if live is None:
-                # Boot retries run before native sessions are mounted. The routing index,
-                # never the stored obligation, supplies the server-observed destination.
-                entry = runner.session_store.lookup_by_session_key(obligation["session_key"])
-                if entry is None or entry.origin is None:
-                    return None
-                live = LiveSession(entry.origin, entry.session_key)
             try:
-                destination = await _route(authority, ref, live, row["payload"])
+                origin = await _source_admission(authority, ref, row["payload"])
+                destination = await _route(authority, ref, authority.sessions.get(ref.session_id), origin)
             except RuntimeStoreError:
                 return None
         if destination is not None:
@@ -245,3 +289,57 @@ def schedule_recovered_publications(authority, ref):
     with owner_scope(authority):
         if ref.session_id in authority.sessions:
             authority._schedule(ref)
+
+
+async def reconcile_settled_receipts(runner):
+    """Release pinned receipts if a process stopped after the FIFO commit."""
+    from gateway.delivery_ledger import publication_receipts, settle_publication_receipt
+    from gateway.session_authorities import all_authorities
+    from hermes_state_runtime import get_session_admission
+
+    def reconcile():
+        for identity in publication_receipts():
+            for authority in all_authorities(runner):
+                if authority is None or authority.retiring:
+                    continue
+                row = get_session_admission(authority.db, admission_id=identity)
+                if row and row["principal_id"] == PRINCIPAL and row["status"] == "terminal":
+                    settle_publication_receipt(identity)
+                    break
+
+    await asyncio.to_thread(reconcile)
+
+
+async def publish_reconnected(runner, platform, profile=None):
+    """A reconnect may owe a FIFO publication that never reached the transport ledger."""
+    from gateway.session_authorities import all_authorities, owner_scope
+    from gateway.session_contract import SessionRef
+    from hermes_runtime.sessions import HOME_SESSION_ID
+
+    for authority in all_authorities(runner):
+        if authority is None or authority.retiring:
+            continue
+        ref = SessionRef(authority.profile_id, HOME_SESSION_ID)
+        with owner_scope(authority):
+            rows = await asyncio.to_thread(pending_publications, authority, ref.session_id)
+            if rows:
+                await _publish_reconnected_route(authority, ref, rows[0], platform, profile)
+
+
+async def _publish_reconnected_route(authority, ref, row, platform, profile):
+    try:
+        origin = await _source_admission(authority, ref, row["payload"])
+        envelope = origin["payload"].get("native_text_v1")
+        if not envelope:
+            return
+        provenance = envelope.get("provenance", {})
+        transport = "relay" if "relay" in provenance else envelope["source"]["platform"]
+        if transport != platform.value or provenance.get("transport_profile") != profile:
+            return
+        if ref.session_id not in authority.sessions:
+            # Bind only through the same owner, route and provenance checks used for a live send.
+            _, source, route = await _route(authority, ref, None, origin)
+            authority._publish_route(source, ref.session_id, route)
+    except RuntimeStoreError:
+        return
+    await publish_ready(authority, ref)

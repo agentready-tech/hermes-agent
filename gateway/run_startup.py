@@ -335,6 +335,9 @@ class GatewayStartupMixin:
         """
         try:
             from gateway.delivery_ledger import ledger_enabled, sweep_recoverable
+            from gateway.session_goal_publication import reconcile_settled_receipts
+            with _log_suppressed(logging.DEBUG, "Goal publication receipt reconciliation failed", exc_info=True):
+                await reconcile_settled_receipts(self)
             publications_only = not await asyncio.to_thread(ledger_enabled)
             # Claim only rows whose exact transport owner is connected: platform-only filtering would spend
             # a disconnected bot's retry budget because another bot on that platform is online.
