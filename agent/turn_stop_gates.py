@@ -189,7 +189,8 @@ def apply_stop_gates(
         return _continue(_continuation, "_verification_stop_synthetic")
 
     return StopGateVerdict(
-        continue_turn=False, final_response=finish_segment(agent, final_response, final_msg=final_msg),
+        continue_turn=False,
+        final_response=finish_segment(agent, final_response, final_msg=final_msg, messages=messages),
         pending_verification_response=pending_verification_response,
         pending_verification_response_previewed=pending_verification_response_previewed,
     )

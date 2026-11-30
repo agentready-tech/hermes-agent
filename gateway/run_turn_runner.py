@@ -182,7 +182,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             "source": "telegram", "text": text, "timestamp": header.get("received_at"),
         })
 
-    def _deliver_managed_completed_reply(self, result):
+    def _deliver_managed_completed_reply(self, result, *, wait=False):
         """Keep a completed reply owed while a late inbox entry continues the same session."""
         from gateway.run import _sanitize_gateway_final_response
 
@@ -202,12 +202,15 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         stream = self._stream_consumer()
         if stream is not None:
             stream.flush_pending_sync()
-        delivered = self._runner._run_agent_stream_confirmed_final_delivery(stream, text)
-        self._schedule(self._runner._deliver_queued_first_response(
+        delivered = not wait and self._runner._run_agent_stream_confirmed_final_delivery(stream, text)
+        delivery = self._schedule(self._runner._deliver_queued_first_response(
             text, source=ctx.source, adapter=adapter, event_message_id=ctx.event_message_id,
             metadata=ctx._status_thread_metadata, text_already_delivered=delivered,
             session_key=adapter._event_session_key(event), inbound_message_id=ctx.inbound_message_id,
         ), "Could not schedule the completed reply before continuing a managed turn")
+        if wait and delivery is not None:
+            # Submit this completed reply before another reply can reach the same chat.
+            delivery.result()
 
     def _publish_api_tool(self, event_type, call_id, tool_name, args, result=None):
         """The retained tool payload reaches the API observers of this exact admission only;

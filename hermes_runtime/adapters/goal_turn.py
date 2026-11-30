@@ -51,7 +51,7 @@ class GoalSegment:
     wake_ids: dict[str, str] = field(default_factory=dict)
     selected_id: str | None = None
     notify: bool = False
-    deliverable: str | None = None
+    deliverables: dict[tuple[str, str], str] = field(default_factory=dict)
     stale_inputs: int = 0
     obsolete_records: set[str] = field(default_factory=set)
     quiet_source: bool = False
@@ -699,7 +699,7 @@ def resume_paused_goal(store, project_id):
     return read_goal(store, project_id)
 
 
-def finish_segment(agent, response, *, verify=True, final_msg=None):
+def finish_segment(agent, response, *, verify=True, final_msg=None, messages=None):
     """Finalize selected goals before the model's final response is presented."""
     segment = current_segment(agent)
     if segment is not None and segment.parent_goal_id:
@@ -752,16 +752,29 @@ def finish_segment(agent, response, *, verify=True, final_msg=None):
             except (ValueError, OSError, RuntimeError, sqlite3.Error):
                 logger.warning("Project Goal wake deferred; next step remains saved", exc_info=True)
     if segment.quiet_source:
-        segment.quiet = not (segment.notify or segment.deliverable)
-        agent._mute_notification_reply = segment.quiet
-        if segment.deliverable:
-            # Publish through the ordinary final reply. The stream stays muted,
-            # and history must record the same text before the first flush.
-            if final_msg is not None:
-                final_msg.pop("api_content", None)
-                final_msg["content"] = segment.deliverable
-            return segment.deliverable
+        return _finish_background_reply(agent, segment, response, final_msg, messages)
     return response
+
+
+def is_goal_deliverable_reply(agent, response):
+    segment = current_segment(agent)
+    return bool(segment and segment.quiet_source and segment.deliverables
+                and response == next(reversed(segment.deliverables.values())))
+
+
+def _finish_background_reply(agent, segment, response, final_msg, messages):
+    from hermes_runtime.adapters.turns import preserve_goal_deliverables
+
+    segment.quiet = not (segment.notify or segment.deliverables)
+    agent._mute_notification_reply = segment.quiet
+    if not segment.deliverables:
+        return response
+    *earlier, deliverable = segment.deliverables.values()
+    if final_msg is not None:
+        preserve_goal_deliverables(agent, messages, earlier)
+        final_msg.pop("api_content", None)
+        final_msg["content"] = deliverable
+    return deliverable
 
 
 def _stalled_on_blocked_child(store, project_id, goal):
