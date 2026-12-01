@@ -785,7 +785,7 @@ def test_cold_wake_retries_scale_with_the_observed_resource_version(managed_sand
 
 
 @pytest.mark.parametrize(("profile", "workload", "idle_seconds", "managed"), [
-    ("mike", "sandbox", 300, False),
+    ("mike", "sandbox", 300, True),
     ("env_" + "a" * 32, "agy-a", 300, False),
     ("env_" + "a" * 32, "agy-b", 300, False),
     ("env_" + "a" * 32, "sandbox", 0, False),

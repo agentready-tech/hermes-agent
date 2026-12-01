@@ -141,7 +141,7 @@ class SandboxLifecycle:
 
     @property
     def recreates_pod(self) -> bool:
-        if not self.idle_seconds or self.workload != "sandbox" or self.home.name == "mike":
+        if not self.idle_seconds or self.workload != "sandbox":
             return False
         try:
             plan = json.loads((self.home / "base-plan.json").read_text(encoding="utf-8-sig"))
