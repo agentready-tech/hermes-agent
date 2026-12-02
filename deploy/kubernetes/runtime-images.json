@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "defaultRuntimeVersion": "2026.11.30.2",
+  "defaultRuntimeVersion": "2026.12.2.1",
   "versions": {
     "af0266796d58-mail-replies": {
       "image": "ghcr.io/agentready-tech/agentsee-hermes-kubernetes@sha256:e2abde50c28c20919210f766546a0857f4620f077a476433ee14d558718da7ef",
@@ -5658,6 +5658,43 @@
         "releaseRegressionTestsPassed": 370
       },
       "description": "Publish saved background Goal deliverables to the parent once and keep the panel wording honest (BF-11335).",
+      "sandboxImage": "ghcr.io/agentready-tech/agentsee-sandbox@sha256:d2fcb117ec8673d601a01804941ce3b34974d91a12f4434129e45a48145bc6a2",
+      "publisherRecipe": "agentready-tech/AgentReady:.github/workflows/agentsee-hermes-release.yml"
+    },
+    "2026.12.2.1": {
+      "image": "ghcr.io/agentready-tech/agentsee-hermes-runtime@sha256:680a32d3c07d5b2ccb3fc5d98d650f0839d485f552ee1180fba2278c47b48327",
+      "tag": "ghcr.io/agentready-tech/agentsee-hermes-runtime:2026.12.2.1",
+      "configDigest": "sha256:1f053a8a048cb1dcc360c046c9d137be075272ebf7e66f31e2ac3178fe4018dd",
+      "platform": "linux/amd64",
+      "sourceRevision": "ee256343437392423e725a7b16c6fbdf28b8daa2",
+      "runtimePolicy": "shared-per-worker",
+      "distribution": {
+        "registryImage": "ghcr.io/agentready-tech/agentsee-hermes-runtime@sha256:680a32d3c07d5b2ccb3fc5d98d650f0839d485f552ee1180fba2278c47b48327",
+        "registryTag": "ghcr.io/agentready-tech/agentsee-hermes-runtime:2026.12.2.1",
+        "digest": "sha256:680a32d3c07d5b2ccb3fc5d98d650f0839d485f552ee1180fba2278c47b48327",
+        "configDigest": "sha256:1f053a8a048cb1dcc360c046c9d137be075272ebf7e66f31e2ac3178fe4018dd",
+        "sourceRevision": "ee256343437392423e725a7b16c6fbdf28b8daa2",
+        "sourceRepository": "agentready-tech/hermes-agent",
+        "packagePublisherRepository": "agentready-tech/AgentReady",
+        "private": true,
+        "packageVisibility": "private",
+        "pullVerified": true,
+        "runtimePolicy": "shared-per-worker",
+        "fullSourceBuild": true,
+        "workflowRunId": 46927501170,
+        "workflowAttempt": 2,
+        "delivery": "kubernetes-native-ghcr-pull",
+        "ordinaryRolloutReadiness": true,
+        "productionTestsPerformed": false,
+        "previousRuntimeImage": "ghcr.io/agentready-tech/agentsee-hermes-runtime@sha256:8d3c32a8213a74fde967a4b9d70eec81399407cc5c562cd0f741c8df141ade47",
+        "deployRunId": 46932925171
+      },
+      "validation": {
+        "runtimeReady": true,
+        "futureDefaultConfigured": true,
+        "releaseRegressionTestsPassed": 354
+      },
+      "description": "Replace the Goal/ExternalWait stack with Clean Assignments: asgn- IDs, active status, assignment mail and Panel queue.",
       "sandboxImage": "ghcr.io/agentready-tech/agentsee-sandbox@sha256:d2fcb117ec8673d601a01804941ce3b34974d91a12f4434129e45a48145bc6a2",
       "publisherRecipe": "agentready-tech/AgentReady:.github/workflows/agentsee-hermes-release.yml"
     }
