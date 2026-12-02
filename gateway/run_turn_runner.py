@@ -151,6 +151,8 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
     def __init__(self, runner: GatewayRunner, ctx: TurnContext) -> None:
         self._runner = runner
         self._ctx = ctx
+        self._panel_silence_buf: list[str] = []
+        self._panel_silence_passed = False
         from gateway.session_authorities import active_authority
         authority = active_authority(runner)
         if authority is not None:
@@ -161,6 +163,18 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 generation = authority.db.get_session(owner_id)["runtime_generation"]
                 self._approval_owner = (authority, owner_id, generation)
 
+
+    def _flush_panel_silence_buf(self, *, drop_if_silent: bool) -> bool:
+        if not self._panel_silence_buf:
+            return False
+        candidate = "".join(self._panel_silence_buf)
+        self._panel_silence_buf.clear()
+        if drop_if_silent:
+            from gateway.response_filters import is_intentional_silence_response
+
+            if not candidate.strip() or is_intentional_silence_response(candidate):
+                return False
+        return bool(self._publish_execution("message.delta", {"text": candidate}))
 
     def _publish_execution(self, event_type, payload):
         if self._approval_owner is not None:
@@ -208,17 +222,6 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             metadata=ctx._status_thread_metadata, text_already_delivered=delivered,
             session_key=adapter._event_session_key(event), inbound_message_id=ctx.inbound_message_id,
         ), "Could not schedule the completed reply before continuing a managed turn")
-
-    def _publish_goal_checkpoint(self):
-        if self._approval_owner is None:
-            return
-        authority, session_id, _ = self._approval_owner
-        from gateway.session_contract import SessionRef
-        from gateway.session_goal_publication import publish_ready
-        future = self._schedule(publish_ready(authority, SessionRef(authority.profile_id, session_id)),
-                                "Could not publish the accepted Goal checkpoint")
-        if future is not None:
-            future.result()
 
     def _publish_api_tool(self, event_type, call_id, tool_name, args, result=None):
         """The retained tool payload reaches the API observers of this exact admission only;
@@ -293,19 +296,36 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 stts,
             ) if sc is not None
         ]
+        self._panel_silence_buf = []
+        self._panel_silence_passed = False
         stream_delta_cb = None
         local_viewer_route = getattr(ctx.source, "platform", None) == Platform.LOCAL
         if delta_sinks or self._approval_owner is not None:
+            from gateway.response_filters import is_partial_silence_marker
+
             def stream_delta_cb(text: Optional[str]) -> None:
                 if not ctx._run_still_current():
                     return
                 delivered = bool(delta_sinks)
                 if text is not None:
-                    delivered = self._publish_execution("message.delta", {"text": text}) or delivered
-                elif local_viewer_route:
-                    # The segment boundary (main's ``_stream_delta(None)`` closes the reply box
-                    # before tool lines); messaging routes only close their native stream.
-                    self._publish_execution("message.delta", {"text": None})
+                    if self._approval_owner is not None:
+                        if self._panel_silence_passed:
+                            delivered = self._publish_execution("message.delta", {"text": text}) or delivered
+                        else:
+                            self._panel_silence_buf.append(text)
+                            candidate = "".join(self._panel_silence_buf)
+                            if len(candidate) <= 64 and (not candidate.strip() or is_partial_silence_marker(candidate)):
+                                delivered = True
+                            else:
+                                self._panel_silence_passed = True
+                                delivered = self._flush_panel_silence_buf(drop_if_silent=False) or delivered
+                else:
+                    self._flush_panel_silence_buf(drop_if_silent=True)
+                    self._panel_silence_passed = False
+                    if local_viewer_route:
+                        # The segment boundary (main's ``_stream_delta(None)`` closes the reply box
+                        # before tool lines); messaging routes only close their native stream.
+                        self._publish_execution("message.delta", {"text": None})
                 for sink in delta_sinks:
                     sink.on_delta(text)
                 if text is not None and (not delivered or _finite_viewer_turn()):
@@ -317,6 +337,10 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
 
         def interim_assistant_cb(text: str, *, already_streamed: bool = False) -> None:
             if not ctx._run_still_current():
+                return
+            from gateway.response_filters import is_intentional_silence_response
+
+            if not already_streamed and is_intentional_silence_response(text):
                 return
             unseen = False
             if (local_viewer_route or managed_viewer) and not already_streamed and str(text or "").strip():
@@ -466,7 +490,6 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         agent.interim_assistant_callback = interim_assistant_cb if want_interim_messages else None
         agent._managed_input_display_callback = self._show_managed_telegram_input
         agent._managed_completed_reply_callback = self._deliver_managed_completed_reply
-        agent._managed_goal_publication = self._publish_goal_checkpoint
         from gateway.run_turn_progress import local_viewer_turn
         agent.status_callback, agent.notice_callback = ctx._status_callback_sync, (
             self._local_notice_callback_sync if local_viewer_turn(self) else self._notice_callback_sync)
@@ -1020,6 +1043,8 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
 
     def _finish_stream_consumer(self, result, agent_history, stream_consumer):
         ctx = self._ctx
+        self._flush_panel_silence_buf(drop_if_silent=True)
+        self._panel_silence_passed = False
         # Canonicalize a model-emitted computer-use screenshot path at the common result boundary so
         # the streaming finalizer and the non-streaming delivery path see the same response.
         if isinstance(result, dict) and isinstance(result.get("final_response"), str):

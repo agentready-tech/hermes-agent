@@ -214,15 +214,13 @@ def _persist_completion(event: dict[str, Any], result: dict[str, Any]) -> None:
     if remote := worker_ledger():
         return remote.complete(event, result)
     now = time.time()
-    # A report from a still-running orchestration belongs in its saved transcript.
-    continuing = result.get("goal_continuing") is True
     with _DB_LOCK, _transaction() as conn:
         conn.execute("""UPDATE async_delegations SET state=?, completed_at=?, updated_at=?,
                event_json=?, result_json=?, delivery_state=?
                WHERE delegation_id=?""",
             (event.get("status", "completed"), event.get("completed_at", now), now,
-             None if continuing else json.dumps(event), json.dumps(result),
-             "suppressed" if continuing else "pending", event["delegation_id"]))
+             json.dumps(event), json.dumps(result),
+             "pending", event["delegation_id"]))
         conn.execute("UPDATE delegated_project_messages SET published=1 WHERE message_id=?", (event["delegation_id"],))
 
 
@@ -472,6 +470,36 @@ def mark_completion_delivered(delegation_id: str) -> bool:
     return _update_delivery(
         """UPDATE async_delegations SET delivery_state='delivered', delivered_at=?, updated_at=?
            WHERE delegation_id=? AND delivery_state!='delivered'""", (now, now, delegation_id))
+
+
+def suppress_read_completions(db: Any, delegation_ids: Any, *, parent_session_id: Optional[str] = None) -> int:
+    """Suppress redundant completion wakes for terminal project dispatches the parent already read."""
+    ids = list(dict.fromkeys(str(did) for did in (delegation_ids or ()) if isinstance(did, str) and did.strip()))
+    if db is None or not ids:
+        return 0
+    now = time.time()
+    placeholders = ",".join("?" for _ in ids)
+    parent_clause = " AND parent_session_id = ?" if parent_session_id else ""
+    params: list[Any] = [now, *ids]
+    if parent_session_id:
+        params.append(parent_session_id)
+
+    def _write(conn):
+        if not conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='async_delegations'"
+        ).fetchone():
+            return 0
+        cur = conn.execute(
+            f"""UPDATE async_delegations
+                   SET delivery_state='suppressed', updated_at=?, delivery_claim=NULL
+                 WHERE delegation_id IN ({placeholders})
+                   AND state NOT IN ('running', 'finalizing')
+                   AND delivery_state IN ('pending', 'delivered'){parent_clause}""",
+            params,
+        )
+        return int(cur.rowcount or 0)
+
+    return db._execute_write(_write)
 
 
 def claim_completion_delivery(delegation_id: str, claim_id: str) -> bool:
@@ -1035,8 +1063,6 @@ def _push_completion_event(record: dict[str, Any], result: dict[str, Any], statu
     except Exception as exc:
         logger.error(f"Async delegation{label} %s: durable completion write failed; delivering in-memory "
                      "only (a restart may report this unit as unknown): %s", record.get("delegation_id"), exc)
-    if result.get("goal_continuing") is True:
-        return
     try:
         process_registry.completion_queue.put(evt)
     except Exception as exc:  # pragma: no cover

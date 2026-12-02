@@ -23,9 +23,10 @@ def _wake_inbox(inbox, *, reconcile=True):
     if home_turn_active():
         return False
     if reconcile:
-        from hermes_runtime.adapters.goal_turn import recover
+        from tools.assignments import migrate_legacy_goals
 
-        recover()
+        with inbox.transaction() as conn:
+            migrate_legacy_goals(conn)
     if pending := inbox.pending():
         identity = "home-recovery-" + hashlib.sha256(json.dumps([i for i, _ in pending]).encode()).hexdigest()
         origin = {"session_key": "", "origin_ui_session_id": ""}

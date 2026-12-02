@@ -3,9 +3,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.hermes_runtime.test_panel_assignments import _call_panel, _worker
+from tests.hermes_runtime.test_panel_assignments import _actor, _call_panel, _open, _worker
 from tests.hermes_runtime.test_panel_main_bootstrap import resume, runtime
-from tests.hermes_runtime.test_project_goal import _actor, _open
 from tools.delegate_mail import mail_action
 from tools.delegate_mail_store import MailStore
 from tools.delegate_project_store import ProjectStore
@@ -17,14 +16,14 @@ pytest_plugins = ['tests.hermes_runtime.test_main_schedule_tools']
 async def test_selected_worker_shows_offpage_mail_with_exact_scope_and_cursor(main_home, monkeypatch):
     home, db = main_home
     actor = _actor(db)
-    goal = _open(actor, 'Primary', slot=1)
-    other = _open(actor, 'Secondary', slot=2)
+    goal = _open(actor, 'Primary')
+    other = _open(actor, 'Secondary')
     with ProjectStore(actor) as store:
         peers = [_worker(store, db, f'Worker {i}', goal) for i in range(7)]
         unrelated = _worker(store, db, 'Other assignment worker', other)
     peer, selected = peers[0], peers[-1]
-    receiver = SimpleNamespace(_session_db=db, session_id=peer['session_id'], _project_input_goal_id=goal)
-    sender = SimpleNamespace(_session_db=db, session_id=selected['session_id'], _project_input_goal_id=goal)
+    receiver = SimpleNamespace(_session_db=db, session_id=peer['session_id'], _assignment_id=goal)
+    sender = SimpleNamespace(_session_db=db, session_id=selected['session_id'], _assignment_id=goal)
     outgoing = mail_action(sender, 'message', peer['subagent_id'], 'Question for off-page peer', 'outgoing')
     incoming = mail_action(receiver, 'message', selected['subagent_id'], 'Reply from off-page peer', 'incoming')
     mail_action(sender, 'message', unrelated['subagent_id'], 'Outside selected assignment', 'unrelated')

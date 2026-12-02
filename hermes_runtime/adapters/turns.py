@@ -71,15 +71,18 @@ def _human_followup(content):
     return None
 
 
+def _internal_inbox_event(content):
+    return isinstance(content, str) and content.startswith("[AgentReady event]\n") and _human_followup(content) is None
+
+
 def _preserve_completed_reply(agent, result, pending):
     from gateway.response_filters import is_intentional_silence_agent_result
-    from hermes_runtime.adapters.goal_turn import goal_inbox_event
 
     text = result.get("final_response")
     if (not getattr(agent, "_mute_notification_reply", False)
             and isinstance(text, str) and text.strip() and not result.get("failed") and not result.get("interrupted")
             and not is_intentional_silence_agent_result(result, text)
-            and any(_human_followup(content) or goal_inbox_event(content) for content in pending)):
+            and any(_human_followup(content) or _internal_inbox_event(content) for content in pending)):
         emit = getattr(agent, "_managed_completed_reply_callback", None)
         if emit is not None:
             emit(result)
@@ -310,9 +313,9 @@ def run_conversation(self, proceed, *args, **kwargs):
                 close = getattr(db, "close", None)
                 if callable(close):
                     close()
-            from hermes_runtime.adapters.goal_turn import run_segment
+            from hermes_runtime.adapters.assignments_turn import run_turn_segment
 
-            result = run_segment(self, turn, proceed, *args, **kwargs)
+            result = run_turn_segment(self, proceed, *args, **kwargs)
             while True:
                 leftover = result.pop("pending_steer", None)
                 records = turn.take_records(close_if_empty=not leftover)
@@ -338,8 +341,7 @@ def run_conversation(self, proceed, *args, **kwargs):
                 continuation["persist_user_platform_id"] = records[0][0] if records else None
                 continuation["persist_user_display_kind"] = None
                 continuation["persist_user_display_metadata"] = {"agentready_inbox_ids": [identity for identity, _ in records]}
-                result = run_segment(self, turn, proceed, combine_event_content(pending),
-                                     goal_records=records, goal_steer=leftover, **continuation)
+                result = run_turn_segment(self, proceed, combine_event_content(pending), **continuation)
             turn.finish(result=result)
             return result
         except BaseException as error:
@@ -354,24 +356,22 @@ def run_conversation(self, proceed, *args, **kwargs):
 
 def after_tool_group(agent, messages):
     from agent.context_compressor import MODEL_ONLY_DISPLAY_METADATA_KEY
-    from hermes_runtime.adapters.goal_turn import goal_inbox_event, ingest_records
-    from gateway.session_goal_publication import publish_at_boundary
+    from hermes_runtime.adapters.assignments_turn import record_wake_assignments
 
-    publish_at_boundary(agent)
     turn = getattr(agent, "_agentready_active_turn", None)
-    records = ingest_records(agent, turn.take_records()) if turn is not None else []
+    records = turn.take_records() if turn is not None else []
     if not records:
         return
     contents = [content for _, content in records]
     if not _present_human_followups(agent, contents, messages=messages):
         return
-    # Keep internal instructions out of user-visible rows, even when a tool
-    # boundary receives both a Goal wake and a genuine user clarification.
-    for internal, batch in groupby(records, key=lambda record: goal_inbox_event(record[1])):
+    # Keep internal wake prompts out of user-visible rows while keeping the model's reply visible.
+    for internal, batch in groupby(records, key=lambda record: _internal_inbox_event(record[1])):
         identities, inputs = zip(*batch)
         metadata = {"agentready_inbox_ids": list(identities)}
         if internal:
             metadata[MODEL_ONLY_DISPLAY_METADATA_KEY] = True
+            inputs = tuple(record_wake_assignments(agent, text, {}) for text in inputs)
         messages.append({
             "role": "user", "content": combine_event_content(inputs),
             "platform_message_id": identities[0], "display_metadata": metadata,

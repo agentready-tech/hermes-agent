@@ -183,10 +183,7 @@ def restore_owner_main(authority):
     entry = bootstrap_main(authority)
     if entry.origin is not None and entry.origin.platform.value == 'agentready' and not entry.suspended:
         bind_main(authority, entry)
-        route = authority._publish_route(entry.origin, HOME_SESSION_ID, entry.session_key)
-        from gateway.session_goal_publication import pending_publications
-        if pending_publications(authority, HOME_SESSION_ID):
-            authority._schedule(route)
+        authority._publish_route(entry.origin, HOME_SESSION_ID, entry.session_key)
 
 
 def recover_panel_inputs(authority, sid, source, rows):

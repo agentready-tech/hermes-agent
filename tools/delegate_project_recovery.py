@@ -6,7 +6,7 @@ import sqlite3
 import time
 
 from tools.async_delegation import _owner_liveness
-from tools.delegate_project_store import _transaction, mail_wake_satisfied, project_input_goal_id
+from tools.delegate_project_store import _transaction, mail_wake_satisfied
 
 
 def repair_legacy_completion_route(conn, event, payload):
@@ -59,21 +59,23 @@ def publish_recovery_wakeups():
         return mail_count
     with _transaction() as conn:
         conn.row_factory = sqlite3.Row
-        rows = conn.execute("SELECT p.parent_session_id,p.project_key,p.subagent_id,m.message_id,m.origin_json,m.options_json,"
-            "COALESCE(m.owner_pid,a.owner_pid) AS pid,CASE WHEN m.owner_pid IS NOT NULL THEN m.owner_started_at ELSE a.owner_started_at END AS started,"
-            "(COALESCE(g.paused,0) OR COALESCE(g.archived,0) OR COALESCE("
-            "json_extract(g.workspace_json, '$.goal_state.status') IN ('closing','done','cancelled','inactive','blocked'),0)) AS goal_quiet "
+        has_assignments = bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='assignments'").fetchone())
+        asgn_join = "LEFT JOIN assignments a2 ON a2.assignment_id=COALESCE(m.assignment_id, p.assignment_id) " if has_assignments else ""
+        asgn_quiet = "COALESCE(a2.status IN ('done','cancelled','blocked','paused'), 0) AS asgn_quiet " if has_assignments else "0 AS asgn_quiet "
+        rows = conn.execute(
+            "SELECT p.parent_session_id,p.project_key,p.subagent_id,m.message_id,m.origin_json,m.options_json,"
+            "COALESCE(m.owner_pid,a.owner_pid) AS pid,"
+            "CASE WHEN m.owner_pid IS NOT NULL THEN m.owner_started_at ELSE a.owner_started_at END AS started,"
+            f"{asgn_quiet}"
             "FROM delegated_project_messages m JOIN delegated_projects p USING(subagent_id) "
             "LEFT JOIN async_delegations a ON a.delegation_id=m.message_id "
-            "LEFT JOIN delegated_projects g ON g.subagent_id=json_extract(m.origin_json, '$.goal_project_id') "
-            "AND (COALESCE(json_extract(m.options_json, '$.agent_mail_wake'),0)=0 "
-            "     OR json_extract(m.options_json, '$.agent_mail_id') IS NOT NULL) "
-            "WHERE (m.state IN ('pending','running') "
-            "       OR (m.published=0 AND COALESCE(CASE WHEN json_valid(m.result_json) "
-            "                                     THEN json_extract(m.result_json, '$.goal_continuing') END, 0)=0)) "
-            "AND p.archived=0 AND p.paused=0").fetchall()
+            f"{asgn_join}"
+            "WHERE (m.state IN ('pending','running') OR m.published=0) "
+            "AND json_type(p.workspace_json, '$.goal_state') IS NULL "
+            "AND p.archived=0 AND p.paused=0"
+        ).fetchall()
         live_projects = {row['subagent_id'] for row in rows if row['pid'] and alive(row['pid'], row['started'])}
-        rows = [row for row in rows if not row['goal_quiet'] and not mail_wake_satisfied(conn, row)]
+        rows = [row for row in rows if not row['asgn_quiet'] and not mail_wake_satisfied(conn, row)]
     count = mail_count
     for row in rows:
         sid, mid = row['subagent_id'], row['message_id']
@@ -81,8 +83,7 @@ def publish_recovery_wakeups():
         mail_root = origin.get('project_mail_root')
         if sid in live_projects or not (origin.get('wake') or mail_root):
             continue
-        if not project_input_goal_id(row):
-            origin.pop('goal_project_id', None)
+        origin.pop('goal_project_id', None)
         if json.loads(row['options_json']).get('agent_mail_id'):
             origin['mail_project_message_id'] = mid
         identity = 'project-recovery-' + hashlib.sha256(f"{mid}:{row['pid']}:{row['started']}".encode()).hexdigest()

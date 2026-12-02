@@ -7,7 +7,7 @@ import logging
 import time
 import uuid
 
-from tools.delegate_project_store import ProjectStore, _transaction, project_input_goal_id
+from tools.delegate_project_store import ProjectStore, _transaction, message_assignment_id
 
 logger = logging.getLogger(__name__)
 _collect_project_results = contextvars.ContextVar("_collect_project_results", default=False)
@@ -43,15 +43,6 @@ def _dispatch_origin(parent, background):
         origin = {**origin, "wake": False}
     if not origin.get("wake"):
         origin["mail_results"] = True
-    from hermes_runtime.adapters.goal_turn import current_segment, dispatch_goal_id
-
-    segment = current_segment(parent)
-    if segment is not None and (segment.parent_goal_id or segment.project_ids) and not segment.selected_id:
-        raise ValueError("Select the exact Project Goal before dispatching a persistent worker")
-    if goal_id := dispatch_goal_id(parent):
-        origin["goal_project_id"] = goal_id
-        if segment is not None:
-            segment.touch(goal_id)
     return origin
 
 
@@ -80,8 +71,7 @@ def _publish_completed(store, project, message, result):
     if not row:
         _persist_dispatch({**event, "status": event["status"]})
     _persist_completion(event, result)
-    if not result.get("goal_continuing"):
-        process_registry.completion_queue.put(event)
+    process_registry.completion_queue.put(event)
 
 
 def _build_child(parent, store, project, message):
@@ -101,17 +91,11 @@ def _build_child(parent, store, project, message):
     child.ephemeral_system_prompt = store.instruction(project["subagent_id"], child.ephemeral_system_prompt)
     child._persistent_project_id = project["subagent_id"]
     options = json.loads(message["options_json"])
-    child._project_input_goal_id = project_input_goal_id(message)
-    from tools.delegate_child_goals import orchestrator_turn
-
-    scope = orchestrator_turn(parent, store, project, message, child)
-    if scope is not None:
-        from hermes_runtime.standalone.instructions import ORCHESTRATOR_GOAL_INSTRUCTIONS
-        from tools.delegate_external_wait import native_schema
-
-        child._project_goal_segment = scope
-        child.ephemeral_system_prompt = (child.ephemeral_system_prompt or "") + "\n\n" + ORCHESTRATOR_GOAL_INSTRUCTIONS
-        child.tools = native_schema(child)
+    child._assignment_id = (
+        message_assignment_id(message)
+        or project.get("assignment_id")
+        or getattr(parent, "_assignment_id", None)
+    )
     child._delegation_id = message["message_id"]
     child._progress_identity_ref["delegation_id"] = message["message_id"]
     child._delegate_owner_kwargs = {"owner_session_id": owner_ui or None,
@@ -126,10 +110,6 @@ def _build_child(parent, store, project, message):
             raise ValueError("The project's saved worktree is missing; restore it before resuming this project")
     child._delegate_save_workspace = lambda info: _save_workspace(parent, project["subagent_id"], info)
     history = store.history(sid) if store.session_exists(sid) else []
-    if scope is not None:
-        from hermes_runtime.adapters.goal_turn import history_tool_result_ids
-
-        scope.history_tool_results = history_tool_result_ids(history)
     # A crash may have already admitted this exact user row; continue from that request,
     # without inserting a second copy or discarding completed tool results.
     pending = next((m for m in reversed(history) if m.get("role") == "user" and m.get("message_id") == message["message_id"]), None)
@@ -228,7 +208,6 @@ def recover_projects(parent, project_ids=None, *, collect_results=None):
 
 
 def _recover_projects(parent, store, project_ids=None, *, collect_results=None):
-    from hermes_runtime.adapters.goal_turn import current_segment
     from tools.delegate_tool import _get_max_concurrent_children, is_spawn_paused
     if is_spawn_paused():
         return []
@@ -238,10 +217,6 @@ def _recover_projects(parent, store, project_ids=None, *, collect_results=None):
     projects = store.projects()
     if project_ids is not None:
         projects = [project for project in projects if project["subagent_id"] in project_ids]
-    segment = current_segment(parent)
-    if segment is not None and segment.parent_goal_id:
-        scope = _wake_project_scope(parent, store)
-        projects = [project for project in projects if project["subagent_id"] in scope]
     if not projects:
         return []
     if collect_results is None:
@@ -320,8 +295,7 @@ def _recover_project(parent, store, project, *, sync_join=None):
                     with ProjectStore(parent) as worker_store:
                         return _run(parent, worker_store, p, m, c, t)
                 finally:
-                    scope = {p["subagent_id"]} if getattr(c, "_project_goal_segment", None) else None
-                    recover_projects(parent, scope)
+                    recover_projects(parent)
             handle = dispatch_async_delegation(goal=f"Project {project['project_key']}: {project['goal']}",
                 context=project["context"], toolsets=None, role="leaf", model=child.model,
                 session_key=origin.get("session_key") or store.parent_id, parent_session_id=store.parent_id,
@@ -355,59 +329,54 @@ def include_projects(parent, payload, query=""):
     return payload
 
 
-def _wake_project_scope(parent, store):
-    from hermes_runtime.adapters.goal_turn import current_segment
-
-    segment = current_segment(parent)
-    if segment is None:
+def _resolve_assignment_id(parent, assignment_id, *, fallback=None):
+    raw = assignment_id if assignment_id is not None else (getattr(parent, "_assignment_id", None) or fallback)
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
         return None
-    if segment.parent_goal_id:
-        assigned = {row[0] for row in store.db._read_all(
-            "SELECT subagent_id FROM delegated_projects "
-            "WHERE json_extract(workspace_json, '$.goal_state.parent_goal_id')=? "
-            "AND json_extract(workspace_json, '$.goal_state.orchestrator_id')=?",
-            (segment.parent_goal_id, segment.orchestrator_id),
-        )}
-    elif segment.internal and segment.bound_project_ids:
-        assigned = segment.bound_project_ids
-    else:
-        return None
-    links = store.db._read_all(
-        """SELECT p.subagent_id, json_extract(m.origin_json, '$.goal_project_id'), m.state,
-                  json_extract(p.workspace_json, '$.goal_owner_id')
-           FROM delegated_projects p LEFT JOIN delegated_project_messages m USING (subagent_id)
-           WHERE json_type(p.workspace_json, '$.goal_state') IS NULL"""
-    )
-    related = {worker for worker, goal, _, creator in links if goal in assigned or creator in assigned}
-    shared = {worker for worker, goal, state, _ in links
-              if goal not in assigned and state in {"pending", "running"}}
-    return assigned | (related - shared)
+    from tools.assignments import OPEN_STATUSES, AssignmentStore, canonical_assignment_id, is_assignment_id, owns_main
+
+    cid = canonical_assignment_id(raw.strip() if isinstance(raw, str) else raw)
+    if not is_assignment_id(cid):
+        raise ValueError(f"Invalid assignment_id: {raw!r}")
+    if owns_main(parent):
+        with AssignmentStore(parent) as astore:
+            asgn = astore.get(cid)
+        if asgn["status"] not in OPEN_STATUSES:
+            raise ValueError(f"Assignment {cid} is {asgn['status']} and cannot accept new work")
+    return cid
 
 
-def require_wake_control_scope(parent, subagent_id):
-    from hermes_runtime.adapters.goal_turn import current_segment
+def _touch_parent_assignment(parent, assignment_id):
+    from tools.assignments import is_assignment_id, owns_main
 
-    segment = current_segment(parent)
-    if segment is not None and segment.internal and segment.bound_project_ids:
-        with ProjectStore(parent) as store:
-            if subagent_id not in _wake_project_scope(parent, store):
-                raise ValueError("Project worker is outside the scope of this wake")
+    if assignment_id and is_assignment_id(assignment_id) and owns_main(parent):
+        from hermes_runtime.adapters.assignments_turn import touch_assignment
+
+        touch_assignment(parent, assignment_id)
 
 
-def project_action(parent, action, *, tasks=None, subagent_id=None, message=None, query="", event_id=None, background=None):
+def project_action(parent, action, *, tasks=None, subagent_id=None, message=None,
+                   query="", event_id=None, background=None, assignment_id=None):
+    from tools.assignments import is_assignment_id
+
+    if action in ("send", "read", "stop", "archive") and is_assignment_id(subagent_id):
+        raise ValueError(
+            f"'{subagent_id}' is an assignment ID, not a subagent worker ID. "
+            "Use delegate_task(action='assignment', ...) for assignments, or pass a project-... subagent_id."
+        )
     with ProjectStore(parent) as store:
-        scope = _wake_project_scope(parent, store)
-        if scope is not None and action in {"send", "read", "stop", "archive"} and subagent_id not in scope:
-            raise ValueError("Project worker is outside the scope of this wake")
-        return _project_action(parent, store, action, tasks, subagent_id, message, query, event_id, background, scope=scope)
+        return _project_action(
+            parent, store, action, tasks, subagent_id, message, query, event_id, background,
+            assignment_id=assignment_id,
+        )
 
 
-def _spawn_keys(store, tasks, goal_id, scope):
+def _spawn_keys(store, tasks):
     if not tasks or any(not isinstance(t.get("goal"), str) or not t["goal"].strip() for t in tasks):
         raise ValueError("Use a nonempty goal on every persistent task")
     existing = {p["project_key"]: p for p in store.projects()}
     keys = []
-    for index, task in enumerate(tasks, 1):
+    for task in tasks:
         key = task.get("project")
         if "project" in task and (not isinstance(key, str) or not key.strip()):
             raise ValueError("project must be a nonempty string")
@@ -415,23 +384,30 @@ def _spawn_keys(store, tasks, goal_id, scope):
             raise ValueError("Project context must be text")
         if task.get("group"):
             raise ValueError("Persistent project messages return independently; omit group on project tasks")
-        key = key.strip() if key else (f"{goal_id}:worker:{index}" if goal_id else "task-" + uuid.uuid4().hex)
+        key = key.strip() if key else ("task-" + uuid.uuid4().hex)
         if saved := existing.get(key):
             if saved["archived"]:
                 raise ValueError("A project in this batch is archived; choose another key")
-            if scope is not None and saved["subagent_id"] not in scope:
-                raise ValueError("Project worker is outside the scope of this wake")
         keys.append(key)
     return keys
 
 
-def _project_action(parent, store, action, tasks, subagent_id, message, query, event_id, background=None, *, scope=None):
+def _project_action(parent, store, action, tasks, subagent_id, message, query, event_id, background=None, *, assignment_id=None):
     if action == "list":
+        from tools.async_delegation import suppress_read_completions
+
         projects = store.projects(query)
-        if scope is not None:
-            projects = [p for p in projects if p["subagent_id"] in scope]
-        fields = ("subagent_id", "session_id", "project_key", "goal", "status", "last_status", "last_summary", "last_message_id")
-        return {"projects": [{k: p[k] for k in fields if k in p} for p in projects[:50]], "project_count": len(projects)}
+        fields = ("subagent_id", "session_id", "project_key", "goal", "assignment_id",
+                  "status", "last_status", "last_summary", "last_message_id")
+        returned = projects[:50]
+        read_ids = [
+            p["last_message_id"] for p in returned
+            if p.get("status") not in ("pending", "running") and p.get("last_message_id")
+            and p.get("last_summary") is not None
+        ]
+        if read_ids:
+            suppress_read_completions(store.db, read_ids, parent_session_id=store.parent_id)
+        return {"projects": [{k: p[k] for k in fields if k in p} for p in returned], "project_count": len(projects)}
     if action in ("stop", "archive"):
         store.get(subagent_id)
         store.pause(subagent_id, archive=action == "archive")
@@ -439,40 +415,46 @@ def _project_action(parent, store, action, tasks, subagent_id, message, query, e
         interrupt_subagent(subagent_id)
         return {"subagent_id": subagent_id, "status": "archived" if action == "archive" else "paused"}
     if action == "read":
+        from tools.async_delegation import suppress_read_completions
+
         project = store.get(subagent_id)
+        with _transaction() as conn:
+            done_rows = conn.execute(
+                "SELECT message_id FROM delegated_project_messages WHERE subagent_id=? AND state NOT IN ('pending', 'running')",
+                (subagent_id,),
+            ).fetchall()
+        read_ids = [r[0] for r in done_rows if r and r[0]]
+        if read_ids:
+            suppress_read_completions(store.db, read_ids, parent_session_id=store.parent_id)
         sid = store.resolve(project["session_id"])
         history = store.history(sid) if store.session_exists(sid) else []
         return {"project": {k: v for k, v in project.items() if k != "instruction"}, "messages": [{"role": m["role"], "content": str(m.get("content") or "")[:2000]} for m in history[-12:]],
                 "note": "Recent conversation excerpt; use session_search with this session_id for older evidence."}
     origin = _dispatch_origin(parent, background)
-    goal_id = origin.get("goal_project_id")
     entries = []
     if action == "spawn":
-        # Validate the whole batch before accepting any project input.
-        from hermes_runtime.adapters.goal_turn import current_segment
-
-        segment = current_segment(parent)
-        if segment is not None and segment.parent_goal_id and len(tasks or ()) != 1:
-            raise ValueError("Dispatch exactly one persistent executor for the selected Child Goal")
-        keys = _spawn_keys(store, tasks, goal_id, scope)
-        workspace = {"goal_owner_id": goal_id} if goal_id else None
-        for index, (task, key) in enumerate(zip(tasks, keys, strict=True), 1):
+        aid = _resolve_assignment_id(parent, assignment_id)
+        keys = _spawn_keys(store, tasks)
+        for task, key in zip(tasks, keys, strict=True):
             from tools.delegate_tool_progress import _resolve_workspace_hint
             project = store.create(key, task["goal"], task.get("context"), _resolve_workspace_hint(parent),
-                                   workspace=workspace)
+                                   assignment_id=aid)
             text = task["goal"] + ("\n\n" + task["context"] if task.get("context") else "")
             options = {k: task[k] for k in ("images", "output_schema") if task.get(k) is not None}
-            stable = [goal_id, event_id, index] if goal_id and event_id else [text, options]
+            stable = [aid, text, options] if aid else [text, options]
             seed = "spawn:" + hashlib.sha256(json.dumps(stable, sort_keys=True).encode()).hexdigest()
-            mid = store.enqueue(project, text, origin, seed, options)
-            entries.append({"subagent_id": project["subagent_id"], "session_id": project["session_id"], "project": project["project_key"], "message_id": mid})
+            mid = store.enqueue(project, text, origin, seed, options, assignment_id=aid)
+            entries.append({"subagent_id": project["subagent_id"], "session_id": project["session_id"],
+                            "project": project["project_key"], "message_id": mid, "assignment_id": aid})
+        _touch_parent_assignment(parent, aid)
     elif action == "send":
-        if goal_id and (not isinstance(event_id, str) or not event_id.strip()):
-            raise ValueError("Send to a Goal worker requires a stable event_id")
         project = store.get(subagent_id)
+        aid = _resolve_assignment_id(parent, assignment_id, fallback=project.get("assignment_id"))
         store.pause(subagent_id, False)
-        mid = store.enqueue(project, message, origin, event_id)
-        entries.append({"subagent_id": project["subagent_id"], "session_id": project["session_id"], "message_id": mid})
+        mid = store.enqueue(project, message, origin, event_id, assignment_id=aid)
+        entries.append({"subagent_id": project["subagent_id"], "session_id": project["session_id"],
+                        "message_id": mid, "assignment_id": aid})
+        _touch_parent_assignment(parent, aid)
     else:
         raise ValueError("Unknown project action")
     token = _collect_project_results.set(True)

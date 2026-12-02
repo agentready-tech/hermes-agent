@@ -133,8 +133,6 @@ def _watch_notification_metadata(evt: dict, source) -> dict[str, Any]:
     from agent.notification_presentation import diagnostic_process_event
     if diagnostic_process_event(evt):
         metadata["notification_category"] = "diagnostic"
-    if evt.get("goal_project_id"):
-        metadata["notification_category"] = "project_goal"
     if session_key.startswith("agent:"):
         metadata["gateway_session_key"] = session_key
     parent_session_id = str(evt.get("parent_session_id") or "").strip()
@@ -142,7 +140,7 @@ def _watch_notification_metadata(evt: dict, source) -> dict[str, Any]:
         metadata["gateway_session_id"] = parent_session_id
     if evt.get('_automation_identities'):
         metadata['automation_identities'] = evt['_automation_identities']
-    if source.platform == Platform.LOCAL and not evt.get("goal_project_id"):
+    if source.platform == Platform.LOCAL:
         # A local completion persists as the async-result card the in-process TUI wrote;
         # messaging rows stay internal_notification, as on main.
         metadata.update(_local_completion_card(evt))
@@ -1489,13 +1487,10 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         """Offer completions whose owner process died while this gateway runs (#97202): the launch
         ledger in the launch scope, each served secondary under its own. Startup replay only covers
         owners that were already gone when the gateway started."""
-        from hermes_runtime.adapters.goal_turn import recover as recover_project_goals
         from tools.async_delegation import sweep_orphaned_completions
         from tools.process_registry import process_registry as _pr
 
         def sweep():
-            with _log_suppressed(logging.DEBUG, "Saved Project Goal recovery deferred: %s"):
-                recover_project_goals()
             return sweep_orphaned_completions(_pr.completion_queue)
 
         with _log_suppressed(logging.DEBUG, "Orphaned async completion sweep failed: %s"):
@@ -1558,7 +1553,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                 for evt in async_events:
                     self._enrich_async_delegation_routing(evt)
                     key = self._event_route_key(evt, self._ASYNC_GROUP_KEY_FIELDS)
-                    groups.setdefault((*key, "project_goal" if evt.get("goal_project_id") else ""), []).append(evt)
+                    groups.setdefault(key, []).append(evt)
                 for group in groups.values():
                     try:
                         delivered = await self._deliver_async_delegation_group(group)

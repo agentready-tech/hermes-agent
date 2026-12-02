@@ -176,7 +176,7 @@ def apply_stop_gates(
         )
         return verdict
     from agent.tool_continuation import review_tool_continuation
-    from hermes_runtime.adapters.goal_turn import finish_segment
+    from hermes_runtime.adapters.assignments_turn import review_open_assignments
 
     _continuation, _ = review_tool_continuation(agent)
     if _continuation:
@@ -188,8 +188,16 @@ def apply_stop_gates(
         # Reuse the existing ephemeral verification-nudge lifecycle (DB, compression, finalizer).
         return _continue(_continuation, "_verification_stop_synthetic")
 
+    _assignment_nudge = review_open_assignments(agent, final_response)
+    if _assignment_nudge:
+        final_msg["finish_reason"] = "assignment_continuation_required"
+        _append_interim_answer(
+            agent, final_msg, messages, conversation_history, "assignment interim flush failed",
+        )
+        return _continue(_assignment_nudge, "_verification_stop_synthetic")
+
     return StopGateVerdict(
-        continue_turn=False, final_response=finish_segment(agent, final_response),
+        continue_turn=False, final_response=final_response,
         pending_verification_response=pending_verification_response,
         pending_verification_response_previewed=pending_verification_response_previewed,
     )

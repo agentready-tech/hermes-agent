@@ -287,7 +287,7 @@ class AIAgent(
         from agent.agent_init import init_agent
         init_agent(self, **init_kwargs)
         if "delegate_task" in self.valid_tool_names:
-            from tools.delegate_external_wait import native_schema
+            from tools.assignments import native_schema
 
             self.tools = native_schema(self)
             self.valid_tool_names = {tool["function"]["name"] for tool in self.tools}
@@ -1353,12 +1353,8 @@ class AIAgent(
 
     def _dispatch_delegate_task(self, function_args: dict) -> str:
         """Single call site for delegate_task dispatch; new DELEGATE_TASK_SCHEMA fields are added only here."""
-        if function_args.get("action") == "project_goal":
-            from tools.delegate_project_goal import dispatch
-
-            return dispatch(self, function_args)
-        if function_args.get("action") == "external_wait":
-            from tools.delegate_external_wait import dispatch
+        if function_args.get("action") == "assignment":
+            from tools.assignments import dispatch
 
             return dispatch(self, function_args)
         from tools.delegate_tool import _strip_model_hidden_task_fields, delegate_task as _delegate_task
@@ -1374,6 +1370,7 @@ class AIAgent(
             subagent_id=function_args.get("subagent_id"), message=function_args.get("message"), parent_agent=self,
             query=function_args.get("query", ""), event_id=function_args.get("event_id"),
             ephemeral=function_args.get("ephemeral", False), timeout_seconds=function_args.get("timeout_seconds", 30),
+            assignment_id=function_args.get("assignment_id"),
         )
 
     _invoke_tool = _forward("agent.agent_runtime_helpers", "invoke_tool")

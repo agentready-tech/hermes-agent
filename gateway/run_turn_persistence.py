@@ -480,9 +480,36 @@ class GatewayTurnPersistenceMixin:
         Returns the text for the adapter to send, or ``None`` when already delivered."""
         if diagnostic_wake_muted(event):
             return None
-        # Intentional silence is a delivery decision: the [SILENT] turn stays persisted (alternation).
+        # Intentional silence is a delivery decision: keep active=1 in SQLite for alternation
+        # while marking the turn's rows hidden/model-only so Panel history never shows NO_REPLY.
         if _intentional_silence:
             logger.info("Suppressing intentional silence marker for session %s", session_entry.session_id)
+            db = getattr(self, "_session_db", None)
+            if db is not None:
+                from agent.persisted_turn_receipt import committed_row_id
+                from gateway.response_filters import hide_silent_turn_rows
+
+                row_ids = list((agent_result.get("persisted_turn") or {}).get("row_ids") or ())
+                if not row_ids:
+                    offset = agent_result.get("history_offset", 0)
+                    row_ids = [
+                        rid for m in (agent_messages or ())[offset:]
+                        if (rid := committed_row_id(m)) is not None
+                    ]
+                try:
+                    if row_ids:
+                        await asyncio.to_thread(hide_silent_turn_rows, db, session_entry.session_id, row_ids)
+                    elif response:
+                        await asyncio.to_thread(
+                            db.set_latest_matching_message_display_kind,
+                            session_entry.session_id,
+                            role="assistant",
+                            content=response,
+                            display_kind="hidden",
+                            display_metadata={"model_only": True},
+                        )
+                except Exception:
+                    logger.debug("Could not hide silent turn rows", exc_info=True)
             response = ""
 
         adapter = self._delivery_adapter_for(source)

@@ -89,3 +89,96 @@ def test_archive_page_measures_encoded_budget_and_makes_progress(main_home):
     assert len(json.dumps(page).encode()) < PAGE_BYTES + 1024
     older = history_page(db, MAIN, home, before=page['history']['before'])
     assert older['messages'] and older['history']['before'] < page['history']['before']
+
+
+def test_silent_turn_rows_hidden_in_panel_history_preserving_llm_context(main_home):
+    from gateway.response_filters import hide_silent_turn_rows
+
+    home, db = main_home
+    before_count = len(db.get_messages(MAIN))
+    db.append_message(MAIN, 'user', 'Visible question')
+    db.append_message(MAIN, 'assistant', 'Visible answer')
+    uid = db.append_message(MAIN, 'user', '[AgentReady event]\n{"source":"agentready"}\n\npoll',
+                            display_kind='internal_notification')
+    aid_tc = db.append_message(MAIN, 'assistant', '', tool_calls=[
+        {'id': 'call-1', 'function': {'name': 'terminal', 'arguments': '{"command":"ls"}'}}])
+    tid = db.append_message(MAIN, 'tool', '{"exit_code":2}', tool_call_id='call-1', tool_name='terminal')
+    aid_nr = db.append_message(MAIN, 'assistant', 'NO_REPLY')
+    db.append_message(MAIN, 'user', 'Follow-up after silent tick')
+    # Legacy un-marked bare NO_REPLY is skipped, while prose mentioning NO_REPLY stays visible.
+    db.append_message(MAIN, 'assistant', 'NO_REPLY')
+    db.append_message(MAIN, 'assistant', 'Prose explaining NO_REPLY behavior stays visible.')
+
+    changed = hide_silent_turn_rows(db, MAIN, [uid, aid_tc, tid, aid_nr])
+    assert changed == 4
+    # LLM transcript retains active=1 alternation intact across the silent turn.
+    assert len(db.get_messages(MAIN)) == before_count + 9
+
+    page = history_page(db, MAIN, home)
+    texts = [row.get('text') for row in page['messages']]
+    assert 'Visible question' in texts
+    assert 'Visible answer' in texts
+    assert 'Follow-up after silent tick' in texts
+    assert 'Prose explaining NO_REPLY behavior stays visible.' in texts
+    assert 'NO_REPLY' not in texts
+    assert not any(row.get('role') == 'tool' for row in page['messages'])
+
+
+def test_panel_turn_runner_silence_buffer_and_interim_filter():
+    from types import SimpleNamespace
+    from gateway.config import Platform
+    from gateway.run_turn_runner import TurnRunner
+
+    published = []
+    authority = SimpleNamespace(
+        publish_execution=lambda sid, gen, etype, payload: published.append((etype, payload)) or True,
+    )
+    ctx = SimpleNamespace(
+        mute_notification_reply=False,
+        streaming_tts_consumer_holder=[None],
+        scheduled_heartbeat=False,
+        user_config={},
+        resolve_display_setting=lambda *_a: False,
+        interim_assistant_messages_enabled=True,
+        source=SimpleNamespace(platform=Platform.LOCAL, chat_id='agentready_home'),
+        _run_still_current=lambda: True,
+        progress_queue=None,
+        _status_adapter=None,
+        _status_thread_metadata=None,
+        result_holder=[None],
+    )
+    runner = SimpleNamespace(config=None, _delivery_adapter_for=lambda _s: None)
+
+    def make_turn():
+        published.clear()
+        tr = TurnRunner.__new__(TurnRunner)
+        tr._runner = runner
+        tr._ctx = ctx
+        tr._approval_owner = (authority, MAIN, 1)
+        tr._panel_silence_buf = []
+        tr._panel_silence_passed = False
+        _sc, delta_cb, interim_cb, _ = tr._setup_stream_consumer('local')
+        return tr, delta_cb, interim_cb
+
+    # Bare "NO" + "_REPLY" is buffered and dropped cleanly; interim "NO_REPLY" is ignored.
+    tr, delta_cb, interim_cb = make_turn()
+    delta_cb('NO')
+    delta_cb('_REPLY')
+    interim_cb('NO_REPLY')
+    assert published == []
+    tr._finish_stream_consumer({'final_response': 'NO_REPLY', 'messages': []}, [], None)
+    assert published == []
+
+    # Prefix "NO" followed by " problem" flushes together as normal prose.
+    tr, delta_cb, _ = make_turn()
+    delta_cb('NO')
+    assert published == []
+    delta_cb(' problem')
+    assert published == [('message.delta', {'text': 'NO problem'})]
+
+    # Single word "No" at stream finish flushes cleanly (not a silence marker).
+    tr, delta_cb, _ = make_turn()
+    delta_cb('No')
+    assert published == []
+    tr._finish_stream_consumer({'final_response': 'No', 'messages': []}, [], None)
+    assert published == [('message.delta', {'text': 'No'})]

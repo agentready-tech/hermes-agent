@@ -72,7 +72,7 @@ def automation_notification_metadata(metadata):
 
 
 def mailbox_wake_disposition(authority, ref, payload):
-    """Resolve a durable coordination wake against the addressed mailbox at execution time."""
+    """Resolve a durable coordination wake or already-read completion at execution time."""
     descriptor = payload.get('local_automation_v1') or (payload.get('native_text_v1') or {}).get('automation')
     if not descriptor or descriptor.get('owner') != ref.session_id:
         return None
@@ -80,14 +80,23 @@ def mailbox_wake_disposition(authority, ref, payload):
     ids = set()
     for identity in identities:
         try:
-            kind, mail_id, qualifier = json.loads(identity)
+            kind, item_id, qualifier = json.loads(identity)
         except (TypeError, ValueError):
             return None
-        if (kind != 'async_delegation' or qualifier != '' or not isinstance(mail_id, str)
-                or not re.fullmatch(r'agent-mail-[a-f0-9]{32}', mail_id)):
-            return None  # An older mixed admission may also contain a real child result.
-        ids.add(mail_id)
+        if kind != 'async_delegation' or qualifier != '' or not isinstance(item_id, str):
+            return None
+        ids.add(item_id)
     marks = ','.join('?' for _ in ids)
+    if all(re.fullmatch(r'project-msg-[a-f0-9]{32}', mid) for mid in ids):
+        rows = authority.db._read_all(
+            f"SELECT delegation_id, delivery_state FROM async_delegations WHERE delegation_id IN ({marks})",
+            tuple(ids),
+        )
+        if len(rows) == len(ids) and all(state == 'suppressed' for _, state in rows):
+            return 'consumed'
+        return None
+    if not all(re.fullmatch(r'agent-mail-[a-f0-9]{32}', mid) for mid in ids):
+        return None  # An older mixed admission may also contain a real child result.
     rows = authority.db._read_all(f"SELECT root_session_id, target_session_id, delivered_at FROM delegation_mail "
                                   f"WHERE kind='message' AND message_id IN ({marks})", tuple(ids))
     owner = ref.session_id
