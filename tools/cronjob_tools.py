@@ -718,6 +718,7 @@ def _action_create(a: dict[str, Any]) -> str:
             reasoning_effort=a["reasoning_effort"], interpreter=a["interpreter"],
             pinned=bool(a["pinned"]),
             failure_deliver=_resolve_cron_context_deliver(_normalize_deliver_param(a["failure_deliver"])),
+            assignment_id=a["assignment_id"], expires_at=a["expires_at"],
             **({"paused": a["paused"], "paused_reason": a["paused_reason"]}
                if a["paused"] is not False or a["paused_reason"] is not None else {}))
     except CronSchedulerRegistrationError as exc:
@@ -956,6 +957,10 @@ def _update_run_fields(job: dict[str, Any], a: dict[str, Any], updates: dict[str
         if job.get("state") != "paused":
             updates["state"] = "scheduled"
             updates["enabled"] = True
+    if a["assignment_id"] is not None:
+        updates["assignment_id"] = a["assignment_id"]
+    if a["expires_at"] is not None:
+        updates["expires_at"] = a["expires_at"]
     return None
 
 
@@ -1043,7 +1048,9 @@ def cronjob(
     paused: bool = False,
     paused_reason: Optional[str] = None,
     pinned: Optional[bool] = None,
-    interpreter: Optional[str] = None) -> str:
+    interpreter: Optional[str] = None,
+    assignment_id: Optional[str] = None,
+    expires_at: Optional[str] = None) -> str:
     """Unified cron job management tool."""
     a = dict(locals())
     del a["task_id"]  # unused but kept for handler signature compatibility
@@ -1083,6 +1090,14 @@ def _cronjob_schema_overrides() -> dict:
     if main_scheduling_enabled():
         for key in ("deliver", "failure_deliver"):
             params["properties"].pop(key, None)
+        params["properties"].setdefault("assignment_id", {
+            "type": "string",
+            "description": "Optional assignment ID (asgn-...) so this timer pauses, resumes, and cancels with the assignment.",
+        })
+        params["properties"].setdefault("expires_at", {
+            "type": "string",
+            "description": "Optional ISO-8601 timezone-aware deadline after which the timer stops automatically.",
+        })
         return {"parameters": params, "description":
                 "Manage schedules for the existing persistent main conversation. Use action='list' before "
                 "creating or changing jobs; action='create' needs prompt and schedule. The native timer "
@@ -1212,14 +1227,12 @@ def check_cronjob_requirements() -> bool:
 _HANDLER_FORWARDED_ARGS = (
     "job_id", "prompt", "schedule", "name", "repeat", "deliver", "failure_deliver", "skill", "skills", "reason",
     "script", "context_from", "continuity", "enabled_toolsets", "workdir", "no_agent", "attach_to_session",
-    "paused_reason", "pinned")
+    "paused_reason", "pinned", "assignment_id", "expires_at")
 
 
 def _cronjob_handler(args, **kw):
     """Model-tool dispatch: resolves the one model-facing ``monitor`` field into the stored
     ``monitor_script``/``monitor_url`` pair (legacy field names still accepted)."""
-    if "project_id" in args or "wait_id" in args:
-        return tool_error("External wait timers require the live owning main turn")
     _mon_script, _mon_url = _split_monitor_arg(args.get("monitor"), args.get("monitor_script"), args.get("monitor_url"))
     return cronjob(
         action=args.get("action", ""),

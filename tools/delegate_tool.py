@@ -495,6 +495,7 @@ def delegate_task(
     subagent_id: Optional[str] = None, message: Optional[str] = None, parent_agent=None,
     credentials_cfg: Optional[dict[str, Any]] = None,
     query: str = "", event_id: Optional[str] = None, ephemeral: bool = False, timeout_seconds: float = 30,
+    assignment_id: Optional[str] = None,
 ) -> str:
     """Spawn child agents (single ``goal`` or ``tasks=[...]`` batch) or control running ones. ``action``
     list/steer/stop run synchronously and bypass the pause gate, depth limit and async dispatch. ``role`` is legacy
@@ -505,15 +506,9 @@ def delegate_task(
 
     requested_background = is_truthy_value(background, default=False) if background is not None else None
     normalized_action = (action or "").strip().lower()
-    if ephemeral and normalized_action in ("", "spawn"):
-        from hermes_runtime.adapters.goal_turn import current_segment
-
-        segment = current_segment(parent_agent)
-        if segment is not None and segment.project_ids:
-            return tool_error("A Project Goal requires persistent workers")
     from tools.delegate_tool_control import control_action
     control = control_action(parent_agent, normalized_action, subagent_id, message, event_id, query, timeout_seconds,
-                             background=requested_background)
+                             background=requested_background, assignment_id=assignment_id)
     if control is not None:
         return control
     if normalized_action and normalized_action != "spawn":
@@ -582,7 +577,7 @@ def delegate_task(
                              for i, task in enumerate(task_list)]
             from tools.delegate_projects import project_action
             return json.dumps(project_action(parent_agent, "spawn", tasks=project_tasks, event_id=event_id,
-                                             background=background), ensure_ascii=False)
+                                             background=background, assignment_id=assignment_id), ensure_ascii=False)
         except (ValueError, TypeError) as exc:
             return tool_error(str(exc))
 
@@ -853,7 +848,7 @@ registry.register(
         background=_model_background_value(args, kw.get("parent_agent")), output_schema=args.get("output_schema"),
         images=args.get("images"), action=args.get("action"), subagent_id=args.get("subagent_id"), message=args.get("message"),
         query=args.get("query", ""), event_id=args.get("event_id"), ephemeral=args.get("ephemeral", False), timeout_seconds=args.get("timeout_seconds", 30),
-        parent_agent=kw.get("parent_agent"),
+        assignment_id=args.get("assignment_id"), parent_agent=kw.get("parent_agent"),
     ),
     check_fn=check_delegate_requirements,
     emoji="🔀",

@@ -5,18 +5,19 @@ import json
 from tools.registry import tool_error
 
 
-def control_action(parent, action, subagent_id, message, event_id, query, timeout_seconds, *, background=None):
+def control_action(parent, action, subagent_id, message, event_id, query, timeout_seconds, *, background=None, assignment_id=None):
+    from tools.assignments import is_assignment_id
     from tools.delegate_tool import _CONTROL_ACTIONS, _handle_control_action
-    from tools.delegate_projects import include_projects, project_action, require_wake_control_scope
+    from tools.delegate_projects import include_projects, project_action
     try:
-        if action in ("message", "steer") or (action == "stop" and not str(subagent_id or "").startswith("project-")):
-            require_wake_control_scope(parent, subagent_id)
         if action in ("message", "peers", "wait"):
             from tools.delegate_mail import mail_action
             return json.dumps(mail_action(parent, action, subagent_id, message, event_id, timeout_seconds), ensure_ascii=False)
-        if action in ("send", "read", "archive") or (action == "stop" and str(subagent_id or "").startswith("project-")):
+        if action in ("send", "read", "archive") or (
+            action == "stop" and (str(subagent_id or "").startswith("project-") or is_assignment_id(subagent_id))
+        ):
             return json.dumps(project_action(parent, action, subagent_id=subagent_id, message=message,
-                                             event_id=event_id, background=background), ensure_ascii=False)
+                                             event_id=event_id, background=background, assignment_id=assignment_id), ensure_ascii=False)
         if action == "list":
             payload = json.loads(_handle_control_action(action, subagent_id, message, parent))
             return json.dumps(include_projects(parent, payload, query), ensure_ascii=False)

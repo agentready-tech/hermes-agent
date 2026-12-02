@@ -699,6 +699,27 @@ CREATE TABLE IF NOT EXISTS code_execution_runs (
 );
 CREATE INDEX IF NOT EXISTS idx_code_execution_runs_call ON code_execution_runs(session_id,tool_call_uid);
 
+CREATE TABLE IF NOT EXISTS assignments (
+    assignment_id TEXT PRIMARY KEY,
+    parent_session_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    goal TEXT NOT NULL,
+    criteria TEXT NOT NULL DEFAULT '',
+    constraints TEXT NOT NULL DEFAULT '',
+    tracker_ref TEXT,
+    status TEXT NOT NULL DEFAULT 'active',
+    stage TEXT NOT NULL DEFAULT '',
+    blocker TEXT NOT NULL DEFAULT '',
+    unblock TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    closed_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_assignments_parent ON assignments(parent_session_id, status, updated_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_assignments_tracker
+    ON assignments(parent_session_id, tracker_ref)
+    WHERE tracker_ref IS NOT NULL AND status NOT IN ('done', 'cancelled');
+
 CREATE TABLE IF NOT EXISTS delegated_projects (
     subagent_id TEXT PRIMARY KEY,
     parent_session_id TEXT NOT NULL,
@@ -710,6 +731,7 @@ CREATE TABLE IF NOT EXISTS delegated_projects (
     paused INTEGER NOT NULL DEFAULT 0,
     workspace_json TEXT NOT NULL DEFAULT '{}',
     instruction TEXT,
+    assignment_id TEXT,
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL,
     UNIQUE(parent_session_id, project_key)
@@ -729,6 +751,7 @@ CREATE TABLE IF NOT EXISTS delegated_project_messages (
     completed_at REAL,
     result_json TEXT,
     published INTEGER NOT NULL DEFAULT 0,
+    assignment_id TEXT,
     UNIQUE(subagent_id, event_key)
 );
 CREATE INDEX IF NOT EXISTS delegated_project_inbox ON delegated_project_messages(subagent_id, state, accepted_at);
@@ -933,6 +956,8 @@ CREATE INDEX IF NOT EXISTS idx_sessions_effective_activity
 CREATE INDEX IF NOT EXISTS idx_sessions_local_created_started
     ON sessions(created_source, started_at DESC)
     WHERE source = 'local';
+CREATE INDEX IF NOT EXISTS idx_dp_assignment ON delegated_projects(assignment_id);
+CREATE INDEX IF NOT EXISTS idx_dpm_assignment ON delegated_project_messages(assignment_id, state);
 """
 
 

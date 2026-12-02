@@ -1,19 +1,18 @@
-"""Managed Panel projection and control of the owning main's Project Goals."""
+"""Managed Panel projection and control of the owning main's Assignments."""
 
 import asyncio
-from datetime import UTC, datetime
 from functools import partial
 import json
 import re
+from types import SimpleNamespace
 
 from hermes_runtime.adapters.main_subagents import _limit, _store, display_text, publish_change
 from hermes_state_runtime import RuntimeStoreError
-from tools.delegate_project_goal import close_goal, set_goal_paused
+from tools.assignments import AssignmentStore, canonical_assignment_id, migrate_legacy_goals
 
 _PREFIX = 'panel.subagents.'
 _ID = re.compile(r'[A-Za-z0-9_:-]{1,160}')
-_GOAL_ID = re.compile(r'project-[a-f0-9]{32}')
-_CLOSED = frozenset({'done', 'cancelled', 'inactive'})
+_GOAL_ID = re.compile(r'(?:asgn|project)-[a-f0-9]{32}')
 _CHILD_PAGE_SIZE = 6
 _FIELDS = {
     'assignments': {'before', 'limit'},
@@ -32,54 +31,68 @@ def _node_id(value):
 def _project_id(value):
     if not isinstance(value, str) or not _GOAL_ID.fullmatch(value):
         raise RuntimeStoreError('invalid_params')
-    return value
+    return canonical_assignment_id(value)
 
 
 def _lineage(store, sid):
     return store.db.get_compression_lineage(sid) or [sid]
 
 
+def _astore(store):
+    return AssignmentStore(SimpleNamespace(_session_db=store.db, session_id=store.parent_id))
+
+
+def _ensure_migrated(store):
+    with store.db._read_ctx() as conn:
+        has_table = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='assignments'").fetchone()
+    if not has_table:
+        return False
+    write = getattr(store.db, '_execute_write', None)
+    if callable(write):
+        write(migrate_legacy_goals)
+    return True
+
+
 def _goal_row(store, project_id):
-    _project_id(project_id)
-    row = store.db._read_one('SELECT * FROM delegated_projects WHERE subagent_id=?', (project_id,))
+    cid = _project_id(project_id)
     try:
-        row = store._owned(row)
+        with _astore(store) as astore:
+            return astore.get(cid)
     except ValueError as exc:
         raise RuntimeStoreError('not_found') from exc
-    if not isinstance(json.loads(row['workspace_json']).get('goal_state'), dict):
-        raise RuntimeStoreError('not_found')
-    return row
 
 
-def _next_run(project_id, wait):
-    from cron.wait_evidence import live_timer
-
-    job = live_timer(wait, project_id, datetime.now(UTC)) if isinstance(wait, dict) else None
-    return job.get('next_run_at') if job else None
-
-
-def _goal_card(row, *, detail=False):
-    project_id = row['subagent_id']
-    workspace = json.loads(row['workspace_json'])
-    goal = workspace['goal_state']
-    # A pending verification uses the existing Panel status for awaiting a check.
-    status = 'waiting' if goal['status'] == 'pending' else goal['status']
-    if status not in _CLOSED and status != 'closing':
-        status = 'inactive' if row['archived'] else 'paused' if row['paused'] else status
-    card = {'project_id': project_id, 'title': display_text(row['goal'], 300),
-            'status': status, 'stage': display_text(goal.get('stage'), 300),
-            'created_at': row['created_at']}
+def _goal_card(store, row, *, detail=False, astore=None):
+    aid = row['assignment_id']
+    raw_status = row['status']
+    status = raw_status
+    act = None
+    if raw_status == 'active' or (detail and raw_status == 'waiting'):
+        if astore is not None:
+            act = astore.activity(aid)
+        else:
+            with _astore(store) as owned_store:
+                act = owned_store.activity(aid)
+        if raw_status == 'active':
+            status = 'running' if act['running_workers'] else ('waiting' if act['active_timers'] else 'active')
+    card = {
+        'project_id': aid,
+        'title': display_text(row['title'], 300),
+        'status': status,
+        'stage': display_text(row['stage'], 300),
+        'created_at': row['created_at'],
+    }
     if detail:
-        contract = goal['contract']
-        source = goal.get('source') or {}
-        card.update(description=display_text(contract.get('outcome'), 3000),
-                    verification=display_text(contract.get('verification'), 2000),
-                    constraints=display_text(contract.get('constraints'), 2000),
-                    next_step=display_text(goal.get('next_step'), 1500),
-                    blocker=display_text(goal.get('blocker'), 1500),
-                    unblock=display_text(goal.get('unblock'), 1500),
-                    source=display_text(source.get('id'), 300) if source.get('kind') == 'tracker' else None,
-                    next_check_at=_next_run(project_id, workspace.get('external_wait')) if status == 'waiting' else None)
+        card.update(
+            description=display_text(row['goal'], 3000),
+            verification=display_text(row['criteria'], 2000),
+            constraints=display_text(row['constraints'], 2000),
+            next_step='',
+            blocker=display_text(row['blocker'], 1500),
+            unblock=display_text(row['unblock'], 1500),
+            source=display_text(row['tracker_ref'], 300) if row['tracker_ref'] else None,
+            next_check_at=act['next_check_at'] if act and status in ('active', 'waiting', 'running') else None,
+        )
     return card
 
 
@@ -91,21 +104,25 @@ def _assignments(store, params):
     tier, ordinal = (int(value) for value in before.split(':'))
     if ordinal > 2**63 - 1:
         raise RuntimeStoreError('invalid_params')
+    if not _ensure_migrated(store):
+        return {'goals': [], 'page': {'before': None, 'has_more': False}}
     parents = _lineage(store, store.parent_id)
     marks = ','.join('?' for _ in parents)
-    rows = store.db._read_all(
-        f"""WITH goals AS (
-          SELECT rowid AS ordinal, subagent_id, goal, workspace_json, archived, paused, created_at,
-            NOT (archived=1 OR json_extract(workspace_json, '$.goal_state.status') IN ('done','cancelled','inactive')) AS priority
-          FROM delegated_projects WHERE parent_session_id IN ({marks})
-            AND json_type(workspace_json, '$.goal_state')='object'
-        ) SELECT * FROM goals
-          WHERE priority<? OR (priority=? AND ordinal<?)
-          ORDER BY priority DESC,ordinal DESC LIMIT ?""",
-        (*parents, tier, tier, ordinal, limit + 1),
-    )
-    cards = [_goal_card(row) for row in rows[:limit]]
-    cursor = f"{rows[len(cards)-1]['priority']}:{rows[len(cards)-1]['ordinal']}" if cards else None
+    with store.db._read_ctx() as conn:
+        rows = conn.execute(
+            f"""WITH goals AS (
+              SELECT rowid AS ordinal, assignment_id, parent_session_id, title, goal, criteria, constraints,
+                     tracker_ref, status, stage, blocker, unblock, created_at, updated_at, closed_at,
+                     NOT (status IN ('done', 'cancelled')) AS priority
+              FROM assignments WHERE parent_session_id IN ({marks})
+            ) SELECT * FROM goals
+              WHERE priority<? OR (priority=? AND ordinal<?)
+              ORDER BY priority DESC, ordinal DESC LIMIT ?""",
+            (*parents, tier, tier, ordinal, limit + 1),
+        ).fetchall()
+    with _astore(store) as astore:
+        cards = [_goal_card(store, dict(row), astore=astore) for row in rows[:limit]]
+    cursor = f"{rows[len(cards) - 1]['priority']}:{rows[len(cards) - 1]['ordinal']}" if cards else None
     return {'goals': cards, 'page': {'before': cursor, 'has_more': len(rows) > limit}}
 
 
@@ -123,17 +140,6 @@ def _page(items, more):
     return {'before': f"{last['time']:.17f}|{last['id']}" if last else None, 'has_more': more}
 
 
-_ASSIGNMENT_SCOPE = """assignment_root(goal_id) AS (VALUES (?)), assignment_goals(goal_id) AS (
-    SELECT goal_id FROM assignment_root
-    UNION ALL SELECT subagent_id FROM delegated_projects
-      WHERE json_extract(workspace_json, '$.goal_state.parent_goal_id')=(SELECT goal_id FROM assignment_root)
-)"""
-_GOAL_LINK = """((SELECT goal_id FROM assignment_root) IS NULL
-    OR json_extract(d.workspace_json, '$.goal_owner_id') IN assignment_goals OR EXISTS (
-    SELECT 1 FROM delegated_project_messages m WHERE m.subagent_id=d.subagent_id
-      AND json_extract(m.origin_json, '$.goal_project_id') IN assignment_goals))"""
-
-
 def _nodes(store, parent_sid, project_scope, before, limit, *, identity=None):
     """An exact delegate creation or persistent worker; other session forks stay out."""
     from hermes_state_common import _sql_json_extract
@@ -144,14 +150,17 @@ def _nodes(store, parent_sid, project_scope, before, limit, *, identity=None):
     branch = _sql_json_extract('s.model_config', '$._branched_from')
     reset = _sql_json_extract('s.model_config', '$._reset_from')
     rows = store.db._read_all(
-        f"""WITH {_ASSIGNMENT_SCOPE}, delegates AS (
-          SELECT subagent_id AS id, session_id, project_key AS title, d.goal, created_at AS time,
-            'project' AS kind, archived, paused, NULL AS ended_at
-          FROM delegated_projects d WHERE parent_session_id IN ({marks})
-            AND json_type(d.workspace_json, '$.goal_state') IS NULL AND {_GOAL_LINK}
+        f"""WITH delegates AS (
+          SELECT d.subagent_id AS id, d.session_id, d.project_key AS title, d.goal, d.created_at AS time,
+            'project' AS kind, d.archived, d.paused, NULL AS ended_at
+          FROM delegated_projects d WHERE d.parent_session_id IN ({marks})
+            AND json_type(d.workspace_json, '$.goal_state') IS NULL
+            AND (? IS NULL OR d.assignment_id=? OR EXISTS (
+              SELECT 1 FROM delegated_project_messages m
+              WHERE m.subagent_id=d.subagent_id AND m.assignment_id=?))
           UNION ALL
           SELECT s.id,s.id,s.title,'',s.started_at,'session',0,0,s.ended_at
-          FROM sessions s WHERE (SELECT goal_id FROM assignment_root) IS NULL AND s.parent_session_id IN ({marks})
+          FROM sessions s WHERE ? IS NULL AND s.parent_session_id IN ({marks})
             AND {branch} IS NULL AND {reset} IS NULL
             AND ({delegator}=s.parent_session_id OR ({delegator} IS NULL AND s.source IN ('delegate','subagent') AND NOT EXISTS (
               SELECT 1 FROM sessions previous WHERE previous.id=s.parent_session_id AND previous.end_reason='compression'
@@ -159,7 +168,7 @@ def _nodes(store, parent_sid, project_scope, before, limit, *, identity=None):
             AND NOT EXISTS (SELECT 1 FROM delegated_projects d WHERE d.subagent_id=s.id OR d.session_id=s.id)
         ) SELECT * FROM delegates WHERE (? IS NULL OR id=?)
           AND (time,id)<(?,?) ORDER BY time DESC,id DESC LIMIT ?""",
-        (project_scope, *parents, *parents, identity, identity, *before, limit + 1),
+        (*parents, project_scope, project_scope, project_scope, project_scope, *parents, identity, identity, *before, limit + 1),
     )
     return [dict(row) for row in rows[:limit]], len(rows) > limit
 
@@ -170,14 +179,11 @@ def _children(store, parent, project_id, before, limit, *, identity=None):
 
 def _persistent_status(store, node, project_id):
     row = store.db._read_one(
-        f"""WITH {_ASSIGNMENT_SCOPE}
-           SELECT CASE WHEN state='completed' AND json_extract(result_json,'$.goal_attention')=1 THEN 'blocked'
-               WHEN state='completed' AND json_extract(result_json,'$.goal_continuing')=1 THEN 'waiting'
-               ELSE state END AS status
+        """SELECT state AS status
            FROM delegated_project_messages WHERE subagent_id=?
-           AND ((SELECT goal_id FROM assignment_root) IS NULL OR json_extract(origin_json, '$.goal_project_id') IN assignment_goals)
+           AND (? IS NULL OR assignment_id=?)
            ORDER BY CASE state WHEN 'running' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END, rowid DESC LIMIT 1""",
-        (project_id, node['id']),
+        (node['id'], project_id, project_id),
     )
     return row['status'] if row else 'idle'
 
@@ -229,8 +235,9 @@ def _root_node(store, identity, project_id):
 
 
 def _graph(store, params):
-    project_id = params.get('project_id')
-    detail = _goal_card(_goal_row(store, project_id), detail=True) if project_id is not None else None
+    raw_id = params.get('project_id')
+    project_id = _project_id(raw_id) if raw_id is not None else None
+    detail = _goal_card(store, _goal_row(store, project_id), detail=True) if project_id is not None else None
     parent_id = params.get('parent_id')
     default_limit = _CHILD_PAGE_SIZE if parent_id is not None else 12
     before, limit = _cursor(params.get('before')), min(_limit(params.get('limit'), default_limit), 12)
@@ -251,26 +258,28 @@ def _graph(store, params):
 
 
 def _control(connection, store, params):
-    from hermes_runtime.adapters.goal_turn import resume_paused_goal
     from hermes_runtime.sessions import HOME_SESSION_ID
 
-    project_id, action = params.get('project_id'), params.get('action')
-    row = _goal_row(store, project_id)
+    project_id = _project_id(params.get('project_id'))
+    action = params.get('action')
     if action not in ('pause', 'resume', 'cancel'):
         raise RuntimeStoreError('invalid_params')
-    if row['archived']:
+    row = _goal_row(store, project_id)
+    if row['status'] in ('done', 'cancelled'):
         raise RuntimeStoreError('invalid_transition')
     try:
-        if action == 'cancel':
-            close_goal(store, project_id, 'cancelled')
-        elif action == 'pause':
-            set_goal_paused(store, project_id, True)
-        else:
-            resume_paused_goal(store, project_id)
+        with _astore(store) as astore:
+            if action == 'cancel':
+                updated = astore.close(project_id, outcome='cancelled')
+            elif action == 'pause':
+                updated = astore.pause(project_id)
+            else:
+                updated = astore.resume(project_id)
+            card = _goal_card(store, updated, detail=True, astore=astore)
     except ValueError as exc:
         raise RuntimeStoreError('invalid_transition') from exc
     publish_change(connection.authority, HOME_SESSION_ID)
-    return {'goal': _goal_card(_goal_row(store, project_id), detail=True)}
+    return {'goal': card}
 
 
 def _run(connection, method, params):

@@ -214,15 +214,13 @@ def _persist_completion(event: dict[str, Any], result: dict[str, Any]) -> None:
     if remote := worker_ledger():
         return remote.complete(event, result)
     now = time.time()
-    # A report from a still-running orchestration belongs in its saved transcript.
-    continuing = result.get("goal_continuing") is True
     with _DB_LOCK, _transaction() as conn:
         conn.execute("""UPDATE async_delegations SET state=?, completed_at=?, updated_at=?,
                event_json=?, result_json=?, delivery_state=?
                WHERE delegation_id=?""",
             (event.get("status", "completed"), event.get("completed_at", now), now,
-             None if continuing else json.dumps(event), json.dumps(result),
-             "suppressed" if continuing else "pending", event["delegation_id"]))
+             json.dumps(event), json.dumps(result),
+             "pending", event["delegation_id"]))
         conn.execute("UPDATE delegated_project_messages SET published=1 WHERE message_id=?", (event["delegation_id"],))
 
 
@@ -1035,8 +1033,6 @@ def _push_completion_event(record: dict[str, Any], result: dict[str, Any], statu
     except Exception as exc:
         logger.error(f"Async delegation{label} %s: durable completion write failed; delivering in-memory "
                      "only (a restart may report this unit as unknown): %s", record.get("delegation_id"), exc)
-    if result.get("goal_continuing") is True:
-        return
     try:
         process_registry.completion_queue.put(evt)
     except Exception as exc:  # pragma: no cover

@@ -30,21 +30,17 @@ async def dispatch_project_mail(runner, event, parent_session):
 def _mail_dispatch_disposition(conn, row, project, mail_id):
     """Return None to proceed with dispatch, or a bool early disposition."""
     from tools.async_delegation import _MAX_DELIVERY_ATTEMPTS
-    from tools.delegate_child_goals import child_event_state, child_scope_for_mail
     from tools.delegate_mail_store import pending_mail_rows
-    from tools.delegate_project_store import _goal_input_state
+    from tools.delegate_project_store import _assignment_state
 
     mail_origin = json.loads(row["origin_json"])
+    aid = mail_origin.get("assignment_id") or project.get("assignment_id")
     if not pending_mail_rows(conn, message_ids=[mail_id]):
-        state = (child_event_state(conn, row["origin_json"]) if row["kind"] == "child_goal"
-                 else _goal_input_state(conn, mail_origin.get("message_goal_project_id")))
-        return state != "paused"
-    msg_goal = mail_origin.get("message_goal_project_id")
-    scope = child_scope_for_mail(conn, msg_goal, project)
-    if scope != msg_goal:
-        scope_state = _goal_input_state(conn, scope)
-        if scope_state != "open":
-            return scope_state != "paused"
+        return _assignment_state(conn, aid) != "paused"
+    if aid:
+        asgn_state = _assignment_state(conn, aid)
+        if asgn_state != "open":
+            return asgn_state != "paused"
     active = conn.execute(
         "SELECT 1 FROM delegated_project_messages WHERE subagent_id=? AND state IN ('pending','running') "
         "AND json_extract(options_json, '$.agent_mail_id')=? LIMIT 1",

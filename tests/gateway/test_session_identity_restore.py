@@ -134,10 +134,10 @@ def test_restored_lane_delivers_through_the_bot_that_received_it_never_the_defau
 
 
 @pytest.mark.asyncio
-async def test_goal_publication_restores_the_receiving_bot_on_cold_restart(mux):
+async def test_automation_route_restores_the_receiving_bot_on_cold_restart(mux):
     from gateway.session_authorities import SessionAuthorities, owner_scope
     from gateway.session_contract import SessionRef
-    from gateway.session_goal_publication import _route
+    from gateway.session_envelope import check_native_route
     from gateway.session_ingress_context import _binding
     from hermes_state_runtime import RuntimeStoreError
 
@@ -164,7 +164,7 @@ async def test_goal_publication_restores_the_receiving_bot_on_cold_restart(mux):
     envelope = {"source": {**routed.to_dict(), "is_bot": False}, "route": entry.session_key,
                 "timestamp": "1970-01-01T00:00:00+00:00", "event": {},
                 "automation": {"owner": entry.session_id}, "provenance": provenance}
-    admission = {"payload": {"text": "wake", "native_text_v1": envelope}}
+    payload = {"text": "wake", "native_text_v1": envelope}
 
     fresh = _runner(mux.home)
     authority = configure(fresh)
@@ -173,16 +173,22 @@ async def test_goal_publication_restores_the_receiving_bot_on_cold_restart(mux):
         saved = fresh.runner.session_store.lookup_by_session_key(entry.session_key)
         assert saved.transport_profile == "team_b"
         assert identity_of(saved.origin) is None
-        adapter, source, route = await _route(authority, ref, None, admission)
-        assert (adapter, route) == (fresh.team_b, entry.session_key)
+        available = fresh.team_b.build_source(chat_id="555", chat_type="dm", user_id="555")
+        resolve_identity(available, runner=fresh.runner, transport_profile="team_b")
+        source, route = await check_native_route(fresh.runner, payload, ref.session_id, available, fresh.team_b)
+        assert route == entry.session_key
+        assert fresh.runner._adapter_for_source(source) is fresh.team_b
         assert fresh.runner._adapter_profile_for_source(source) == "team_b"
 
-        fresh.team_b.config.extra.clear()
-        with pytest.raises(RuntimeStoreError, match="permission_denied"):
-            await _route(authority, ref, None, admission)
-        fresh.runner._profile_adapters["team_b"].clear()
+        with pytest.raises(RuntimeStoreError, match="admission_conflict"):
+            await check_native_route(fresh.runner, payload, ref.session_id, available, fresh.primary)
+        saved.suspended = True
         with pytest.raises(RuntimeStoreError, match="not_found"):
-            await _route(authority, ref, None, admission)
+            await check_native_route(fresh.runner, payload, ref.session_id, available, fresh.team_b)
+        saved.suspended = False
+        fresh.runner._profile_adapters["team_b"].clear()
+        with pytest.raises(RuntimeStoreError):
+            await check_native_route(fresh.runner, payload, ref.session_id, available, None)
 
 
 def test_standalone_gateway_persists_nothing_and_keys_stay_agent_main(tmp_path, monkeypatch):

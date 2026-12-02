@@ -1733,6 +1733,46 @@ def _normalize_reasoning_effort(value: Any) -> Optional[str]:
 
 # Normalizers for create_job (all fields) / update_job (present fields). Invalid values raise BEFORE
 # storing.
+def _normalize_assignment_id(value: Any) -> Optional[str]:
+    text = _normalize_job_optional_text(value)
+    if text is None:
+        return None
+    from tools.assignments import canonical_assignment_id, is_assignment_id
+
+    cid = canonical_assignment_id(text)
+    if not is_assignment_id(cid):
+        raise ValueError(f"Invalid assignment_id: {value!r}")
+    return cid
+
+
+def _normalize_expires_at(value: Any) -> Optional[str]:
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    if isinstance(value, datetime):
+        dt = value
+    elif isinstance(value, str):
+        raw = value.strip()
+        if raw.endswith("Z"):
+            raw = raw[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(raw)
+        except ValueError as exc:
+            raise ValueError(f"Invalid expires_at ISO-8601 timestamp: {value!r}") from exc
+    else:
+        raise ValueError("expires_at must be an ISO-8601 timezone-aware timestamp")
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        raise ValueError("expires_at must include a timezone offset (e.g. Z or +00:00)")
+    return dt.astimezone(UTC).isoformat()
+
+
+def _validate_future_expires_at(expires_at: Optional[str], now: datetime) -> None:
+    if not expires_at:
+        return
+    exp_dt = _parse_aware(expires_at)
+    if exp_dt is not None and _instant_at_or_before(exp_dt, now):
+        raise ValueError("expires_at must be in the future")
+
+
 _CREATE_FIELD_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
     "model": _normalize_job_optional_text,
     "provider": _normalize_job_optional_text,
@@ -1746,6 +1786,8 @@ _CREATE_FIELD_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
     "context_from": _normalize_context_from,
     "failure_deliver": _normalize_failure_deliver,
     "interpreter": _normalize_job_optional_text,
+    "assignment_id": _normalize_assignment_id,
+    "expires_at": _normalize_expires_at,
 }
 _UPDATE_FIELD_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
     # [] is an explicit zero-tool allowlist and must survive the update path as [] too (#82010).
@@ -1755,6 +1797,8 @@ _UPDATE_FIELD_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
     "monitor_url": _normalize_job_optional_text,
     "interpreter": _normalize_job_optional_text,
     "reasoning_effort": _normalize_reasoning_effort,
+    "assignment_id": _normalize_assignment_id,
+    "expires_at": _normalize_expires_at,
 }
 
 
@@ -1805,7 +1849,8 @@ def create_job(
     paused_reason: Optional[str] = None,
     pinned: bool = False,
     interpreter: Optional[str] = None,
-    _wait_timer: Optional[tuple[str, str, str]] = None,
+    assignment_id: Optional[str] = None,
+    expires_at: Optional[str] = None,
 ) -> dict[str, Any]:
     """Create a new cron job and return the stored record.
 
@@ -1832,11 +1877,13 @@ def create_job(
         repeat = 1
     if deliver is None:
         deliver = "origin" if origin else "local"
-    job_id = _wait_timer[0] if _wait_timer is not None else uuid.uuid4().hex[:12]
-    now = _hermes_now().isoformat()
+    job_id = uuid.uuid4().hex[:12]
+    now_dt = _hermes_now()
+    now = now_dt.isoformat()
 
     raw = locals()
     f = {key: norm(raw[key]) for key, norm in _CREATE_FIELD_NORMALIZERS.items()}
+    _validate_future_expires_at(f["expires_at"], now_dt)
     normalized_skills = _normalize_skill_list(skill, skills)
     normalized_attach = attach_to_session if isinstance(attach_to_session, bool) else None
     normalized_reasoning_effort = _normalize_reasoning_effort(reasoning_effort)
@@ -1904,13 +1951,11 @@ def create_job(
     for key, value in (
         ("attach_to_session", normalized_attach), ("reasoning_effort", normalized_reasoning_effort),
         ("failure_deliver", f["failure_deliver"]), ("interpreter", f["interpreter"]),
+        ("assignment_id", f["assignment_id"]), ("expires_at", f["expires_at"]),
     ):
         if value is not None:
             job[key] = value
 
-    if _wait_timer is not None:
-        from cron.wait_binding import stage_job
-        return stage_job(job, _wait_timer)
     with _jobs_lock():
         save_jobs(load_jobs() + [job])
     return job
@@ -2091,16 +2136,10 @@ def update_job(job_id: str, updates: dict[str, Any]) -> Optional[dict[str, Any]]
     def apply(jobs, i, job):
         _rederive_repeat_for_schedule_change(job, updates)
         _normalize_job_updates(job, updates)
+        if "expires_at" in updates and updates["expires_at"] is not None:
+            _validate_future_expires_at(updates["expires_at"], _hermes_now())
         _apply_pin_update(job, updates)
         updated = _apply_skill_fields({**job, **updates})
-        if "external_wait" in job:
-            from cron.wait_binding import validate_timer
-
-            validate_timer(updated)
-            if any(updated.get(field) != job.get(field) for field in ("prompt", "schedule", "repeat")):
-                raise ValueError("Close the exact external wait before changing its timer definition")
-            if job["external_wait"].get("state") == "staged" and is_job_runnable(updated):
-                raise ValueError("An external wait timer cannot run before binding")
         _reject_terminal_activation(job, updated, job_id)
         # Re-check on the MERGED record; scoped to changed fields so legacy records keep loading.
         if {"monitor_script", "monitor_url", "no_agent", "script"}.intersection(updates):
@@ -2859,6 +2898,149 @@ def _sweep_completed_oneshots(
     return removed
 
 
+def _job_assignment_id(job: dict[str, Any]) -> Optional[str]:
+    from tools.assignments import canonical_assignment_id, is_assignment_id
+
+    wait = job.get("external_wait")
+    legacy_pid = wait.get("project_id") if isinstance(wait, dict) else None
+    for candidate in (job.get("assignment_id"), legacy_pid):
+        if isinstance(candidate, str) and candidate.strip():
+            cid = canonical_assignment_id(candidate.strip())
+            if is_assignment_id(cid):
+                return cid
+    return None
+
+
+def _assignment_status_map(assignment_ids: Collection[str]) -> tuple[bool, dict[str, str]]:
+    """Return ``(assignments_table_exists, {assignment_id: status})`` from state.db."""
+    ids = list(dict.fromkeys(aid for aid in assignment_ids if isinstance(aid, str) and aid))
+    if not ids:
+        return False, {}
+    db_path = get_hermes_home() / "state.db"
+    if not db_path.exists():
+        return False, {}
+    import sqlite3
+
+    conn = sqlite3.connect(str(db_path), timeout=5.0)
+    try:
+        has_table = bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='assignments'").fetchone())
+        if not has_table:
+            return False, {}
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='delegated_projects'").fetchone():
+            from tools.assignments import migrate_legacy_goals
+
+            with conn:
+                migrate_legacy_goals(conn)
+        marks = ",".join("?" for _ in ids)
+        rows = conn.execute(
+            f"SELECT assignment_id, status FROM assignments WHERE assignment_id IN ({marks})",
+            tuple(ids),
+        ).fetchall()
+        return True, {str(row[0]): str(row[1]) for row in rows}
+    except sqlite3.Error:
+        logger.debug("Assignment status lookup deferred", exc_info=True)
+        return False, {}
+    finally:
+        conn.close()
+
+
+def _assignment_gate_action(
+    job: dict[str, Any], has_table: bool, statuses: dict[str, str], now: datetime
+) -> str:
+    """Return 'allow', 'skip', or 'disable' for expiry and linked-assignment checks."""
+    expires_at = job.get("expires_at")
+    exp_dt = _parse_aware(expires_at) if expires_at else None
+    if exp_dt is not None and _instant_at_or_before(exp_dt, now):
+        return "disable"
+    wait = job.get("external_wait")
+    if isinstance(wait, dict) and wait.get("state") == "staged":
+        return "disable"
+    aid = _job_assignment_id(job)
+    if not aid or not has_table:
+        return "allow"
+    status = statuses.get(aid)
+    if status is None or status in {"done", "cancelled"}:
+        return "disable"
+    if status in {"paused", "blocked"}:
+        return "skip"
+    return "allow"
+
+
+def list_assignment_jobs(assignment_id: str, *, active_only: bool = False) -> list[dict[str, Any]]:
+    """Return jobs linked to *assignment_id*."""
+    cid = _normalize_assignment_id(assignment_id)
+    if not cid:
+        return []
+    result = []
+    for job in load_jobs():
+        if _job_assignment_id(job) != cid:
+            continue
+        norm = _normalize_job_record(job)
+        if active_only and (is_terminal_job(norm) or not is_job_runnable(norm)):
+            continue
+        result.append(norm)
+    return result
+
+
+def remove_assignment_jobs(assignment_id: str) -> int:
+    """Remove all jobs linked to *assignment_id*."""
+    cid = _normalize_assignment_id(assignment_id)
+    if not cid:
+        return 0
+    ids = [job["id"] for job in load_jobs() if _job_assignment_id(job) == cid and job.get("id")]
+    return sum(1 for jid in ids if remove_job(jid))
+
+
+def set_assignment_jobs_paused(assignment_id: str, paused: bool) -> int:
+    """Pause or resume non-terminal jobs linked to *assignment_id*."""
+    cid = _normalize_assignment_id(assignment_id)
+    if not cid:
+        return 0
+    changed = 0
+    for job in load_jobs():
+        if _job_assignment_id(job) != cid or is_terminal_job(job) or not job.get("id"):
+            continue
+        if paused and is_job_runnable(job):
+            if pause_job(job["id"], reason="assignment_paused"):
+                changed += 1
+        elif not paused and not is_job_runnable(job):
+            try:
+                if resume_job(job["id"]):
+                    changed += 1
+            except ValueError:
+                logger.debug("Skipping past-grace assignment timer %s on resume", job["id"])
+    return changed
+
+
+def _filter_expired_and_assignment_jobs(
+    due: list[dict[str, Any]], snapshot: list[dict[str, Any]], now: datetime
+) -> list[dict[str, Any]]:
+    aids = [aid for job in snapshot if not is_terminal_job(job) and (aid := _job_assignment_id(job))]
+    has_table, statuses = _assignment_status_map(aids)
+    disable_ids = {
+        job["id"]
+        for job in snapshot
+        if not is_terminal_job(job)
+        and (job.get("enabled", True) or job.get("next_run_at") is not None)
+        and _assignment_gate_action(job, has_table, statuses, now) == "disable"
+    }
+    if disable_ids:
+        with _jobs_lock():
+            raw_jobs = load_jobs()
+            changed = False
+            for rj in raw_jobs:
+                if rj.get("id") in disable_ids and not is_terminal_job(rj):
+                    _complete_job_record(rj)
+                    changed = True
+            if changed:
+                save_jobs(raw_jobs)
+    return [
+        job for job in due
+        if job.get("id") not in disable_ids
+        and _assignment_gate_action(job, has_table, statuses, now) == "allow"
+    ]
+
+
 # --- Due scan ---
 
 def get_due_jobs() -> list[dict[str, Any]]:
@@ -2872,8 +3054,7 @@ def get_due_jobs() -> list[dict[str, Any]]:
     """
     with _jobs_lock():
         due, snapshot = _get_due_jobs_locked()
-    from cron.wait_binding import close_terminal_waits
-    return close_terminal_waits(due, snapshot, _hermes_now())
+    return _filter_expired_and_assignment_jobs(due, snapshot, _hermes_now())
 
 
 @dataclass

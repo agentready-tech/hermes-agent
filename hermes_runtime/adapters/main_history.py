@@ -62,7 +62,6 @@ def _records(db, target, before, scan):
 
 
 def history_page(db, target, profile_home, *, before=None, limit=PAGE_LIMIT):
-    from gateway.session_goal_publication import KIND
     from hermes_runtime.standalone.main_files import project_row
     from tui_gateway import server
 
@@ -75,7 +74,7 @@ def history_page(db, target, profile_home, *, before=None, limit=PAGE_LIMIT):
         row = project_row({key: value for key, value in row.items() if key not in _REASONING_KEYS})
         if row.get('role') == 'assistant' and not _has_message(row):
             continue
-        if (row.get('display_metadata') or {}).get(KIND):
+        if (row.get('display_metadata') or {}).get('goal_publication_v1'):
             # The original assistant row is the stable live/resume identity, including after compaction.
             row['row_id'] = row['history_index']
         if len(json.dumps(row, separators=(',', ':'))) > PAGE_BYTES:

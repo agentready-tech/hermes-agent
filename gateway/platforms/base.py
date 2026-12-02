@@ -4260,13 +4260,13 @@ class BasePlatformAdapter(ABC):
 
     async def send_final_ledgered(
         self, event: MessageEvent, session_key: str, text_content: str, metadata: dict[str, Any], *,
-        reply_to: Optional[str], is_ephemeral_response: bool = False, publication_id: str | None = None,
+        reply_to: Optional[str], is_ephemeral_response: bool = False,
     ) -> "tuple[SendResult, BasePlatformAdapter]":
         from gateway.delivery_ledger import send_final_ledgered
 
         return await send_final_ledgered(
             self, event, session_key, text_content, metadata, reply_to=reply_to,
-            is_ephemeral_response=is_ephemeral_response, publication_id=publication_id)
+            is_ephemeral_response=is_ephemeral_response)
 
     async def _release_turn_marker(self, event: MessageEvent) -> None:
         """Clear the crash marker handed to this delivery lifecycle only once the final reply is ledgered or

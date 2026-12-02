@@ -61,12 +61,12 @@ def test_scheduling_policy_is_mandatory_only_for_the_main_owner(runtime, monkeyp
         assert (MAIN_SCHEDULE_INSTRUCTIONS in text) == (kind == "main")
         assert "Existing host instructions" in text
         for rule in (
-            "stable project_id and wait_id",
-            "Retry the same arguments for an unresolved receipt",
-            "future next_run_at",
-            "returns a thread ID per message",
-            "For sources without a reply_probe",
-            "The wake is not evidence of a reply",
+            "execution_scope=main",
+            "linked with assignment_id",
+            "expires_at deadline",
+            "respond with NO_REPLY",
+            "delegate_task(action='assignment', op='open'",
+            "Assignment IDs (asgn-...) and worker IDs (project-...)",
         ):
             assert (rule in text) == (kind == "main")
         if kind == "main":

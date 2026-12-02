@@ -35,17 +35,18 @@ def mail_action(actor, action, recipient=None, message=None, event_id=None, time
 
 def _republish_subagent_mail(conn, row):
     from hermes_runtime.adapters.hermes import enabled
-    from tools.delegate_child_goals import _same_session
+    from tools.delegate_mail_store import same_session
 
     if not enabled():
         return False
     target = row["target_session_id"]
-    if _same_session(conn, target, row["root_session_id"]):
+    if same_session(conn, target, row["root_session_id"]):
         return False
     projects = conn.execute(
-        "SELECT subagent_id, session_id, paused, archived FROM delegated_projects",
+        "SELECT subagent_id, session_id, paused, archived FROM delegated_projects "
+        "WHERE json_type(workspace_json, '$.goal_state') IS NULL",
     ).fetchall()
-    recipient = next((p for p in projects if _same_session(conn, p[1], target)), None)
+    recipient = next((p for p in projects if same_session(conn, p[1], target)), None)
     if recipient is None or recipient[2] or recipient[3]:
         return False
     return conn.execute(

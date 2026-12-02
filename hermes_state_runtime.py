@@ -112,7 +112,6 @@ def begin_runtime_epoch(db, *, instance_id: str) -> int:
 
 # Main's busy-queue cap (GatewayRunner._BUSY_QUEUE_MAX_PENDING): queued inputs one session holds.
 ADMISSION_QUEUE_MAX = 32
-GOAL_PUBLICATION_PRINCIPAL = "internal:goal-publication"
 
 
 def admit_session_input(db, *, epoch: int, principal_id: str, session_id: str,
@@ -126,8 +125,6 @@ def admit_session_input(db, *, epoch: int, principal_id: str, session_id: str,
     """
     for value in (principal_id, session_id, request_id):
         _text(value)
-    if principal_id == GOAL_PUBLICATION_PRINCIPAL:
-        raise RuntimeStoreError('permission_denied')
     if intent not in ('queue', 'steer', 'redirect'):
         raise RuntimeStoreError('invalid_params')
     encoded = _json(payload)
@@ -147,7 +144,7 @@ def admit_session_input(db, *, epoch: int, principal_id: str, session_id: str,
                 raise RuntimeStoreError('admission_conflict')
             return _row(old)
         queued = conn.execute('''SELECT COUNT(*) FROM session_admissions WHERE target_session_id=?
-            AND status='queued' AND principal_id!=?''', (session_id, GOAL_PUBLICATION_PRINCIPAL)).fetchone()[0]
+            AND status='queued' AND principal_id!='internal:goal-publication' ''', (session_id,)).fetchone()[0]
         # Main's cap holds in both states: a FIFO paused behind an unknown turn runs every accepted
         # input after Discard, so it must not grow without bound while nobody resolves it.
         if queued >= ADMISSION_QUEUE_MAX:
@@ -210,8 +207,8 @@ def claim_session_input(db, *, epoch: int, session_id: str, _guard=None, head=_A
         if blocked or workers:
             return None
         row = conn.execute("""SELECT * FROM session_admissions WHERE target_session_id=? AND status='queued'
-                           AND principal_id!=? ORDER BY seq LIMIT 1""",
-                           (session_id, GOAL_PUBLICATION_PRINCIPAL)).fetchone()
+                           AND principal_id!='internal:goal-publication' ORDER BY seq LIMIT 1""",
+                           (session_id,)).fetchone()
         if head is not _ANY_HEAD and (row['admission_id'] if row is not None else None) != head:
             return False
         if row is None:
@@ -255,8 +252,6 @@ def cancel_session_input(db, *, epoch: int, admission_id: str) -> dict:
     def write(conn):
         _epoch(conn, epoch)
         row = _admission(conn, admission_id)
-        if row['principal_id'] == GOAL_PUBLICATION_PRINCIPAL:
-            raise RuntimeStoreError('permission_denied')
         if row['status'] == 'unknown':
             raise RuntimeStoreError('unknown_execution')
         if row['status'] == 'started':

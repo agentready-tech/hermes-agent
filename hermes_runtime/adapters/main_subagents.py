@@ -78,13 +78,26 @@ def _has_projects(store):
         return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='delegated_projects'").fetchone() is not None
 
 
+def _migrate_projects(store):
+    from tools.assignments import migrate_legacy_goals
+
+    write = getattr(store.db, '_execute_write', None)
+    if callable(write):
+        write(migrate_legacy_goals)
+
+
 def _owned(store, identity):
     if not isinstance(identity, str) or not re.fullmatch(r'project-[a-f0-9]{32}', identity):
         raise RuntimeStoreError('invalid_params')
     if not _has_projects(store):
         raise RuntimeStoreError('not_found')
+    _migrate_projects(store)
     with store.db._read_ctx() as conn:
-        row = conn.execute(f'SELECT {_PROJECT_COLUMNS} FROM delegated_projects WHERE subagent_id=?', (identity,)).fetchone()
+        row = conn.execute(
+            f"SELECT {_PROJECT_COLUMNS} FROM delegated_projects "
+            f"WHERE subagent_id=? AND json_type(workspace_json, '$.goal_state') IS NULL",
+            (identity,),
+        ).fetchone()
     try:
         return store._owned(row)
     except ValueError as exc:
@@ -131,12 +144,14 @@ def _list(connection, params):
             states.append({key: card[key] for key in ('subagent_id', 'status', 'last_status', 'updated_at')})
         if not _has_projects(store):
             return {'subagents': [], 'tracked': states, 'page': {'before': '0:0', 'has_more': False}}
+        _migrate_projects(store)
         lineage = store.db.get_compression_lineage(store.parent_id) or [store.parent_id]
         marks = ','.join('?' for _ in lineage)
         with store.db._read_ctx() as conn:
             rows = conn.execute(f'WITH owned AS (SELECT rowid AS cursor,{_PROJECT_COLUMNS},EXISTS(SELECT 1 FROM delegated_project_messages m '
                                 "WHERE m.subagent_id=delegated_projects.subagent_id AND m.state IN ('pending','running')) AS priority "
-                                f'FROM delegated_projects WHERE parent_session_id IN ({marks})) '
+                                f"FROM delegated_projects WHERE parent_session_id IN ({marks}) "
+                                f"AND json_type(workspace_json, '$.goal_state') IS NULL) "
                                 'SELECT * FROM owned WHERE priority<? OR (priority=? AND cursor<?) '
                                 'ORDER BY priority DESC,cursor DESC LIMIT ?',
                                 (*lineage, tier, tier, cursor, limit + 1)).fetchall()

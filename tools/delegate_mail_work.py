@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 from tools.async_delegation import _owner_liveness
 from tools.delegate_mail_store import MailStore, pending_mail_rows
-from tools.delegate_project_store import _transaction, mail_wake_satisfied, project_input_state
+from tools.delegate_project_store import _assignment_state, _transaction, mail_wake_satisfied, message_assignment_id
 
 
 class MailboxDeferred(ValueError):
@@ -67,31 +67,24 @@ def ensure_mail_input(parent, projects, project, *, mail_id=None):
         if first is None:
             return
         from tools.async_delegation import _MAX_DELIVERY_ATTEMPTS
-        from tools.delegate_child_goals import child_scope_for_mail
-        from tools.delegate_project_store import _goal_input_state
 
         with _transaction() as conn:
-            scope = child_scope_for_mail(conn, first['goal_project_id'], project)
-            if scope != first['goal_project_id'] and _goal_input_state(conn, scope) != 'open':
-                return
             prior_attempts = mail_wake_attempts(conn, project["subagent_id"], first["message_id"])
         if prior_attempts >= _MAX_DELIVERY_ATTEMPTS:
             return
         event_key = (f"mail-wake:{first['message_id']}" if prior_attempts == 0
                      else f"mail-wake:{first['message_id']}:retry:{prior_attempts}")
         receipt_origin = json.loads(first["origin_json"])
-        event = receipt_origin.get("child_goal_event") if first["kind"] == "child_goal" else None
-        child_mail = event is not None or scope != first["goal_project_id"]
         nested_owner = getattr(parent, "_delegate_depth", 0)
         from tools.delegate_projects import _origin
 
         # A synchronous first dispatch can still have a later, explicitly routed continuation.
         mail_origin = getattr(parent, "_project_mail_origin", None)
-        direct = bool(mail_origin and not scope)
-        if direct or (mail_origin and nested_owner):
+        aid = receipt_origin.get("assignment_id") or project.get("assignment_id")
+        if mail_origin and (nested_owner or not aid):
             origin = {**mail_origin, "wake": False}
-        elif not nested_owner and receipt_origin.get("wake") and (child_mail or mail_origin):
-            origin = {**(mail_origin or {}), **receipt_origin}
+        elif not nested_owner and receipt_origin.get("wake") and mail_origin:
+            origin = {**mail_origin, **receipt_origin}
         else:
             origin = json.loads(previous[0]) if previous else _origin()
             if mail_origin:
@@ -101,22 +94,16 @@ def ensure_mail_input(parent, projects, project, *, mail_id=None):
         for key in ("goal_project_id", "child_goal_event", "child_goal_mail", "message_goal_project_id",
                     "mail_results", "mail_project_message_id"):
             origin.pop(key, None)
-        if scope:
-            origin['goal_project_id'] = scope
+        if aid:
+            origin["assignment_id"] = aid
         options = {'agent_mail_wake': True, 'agent_mail_id': first['message_id']}
-        if child_mail:
-            origin["child_goal_mail"] = True
-        if scope != first["goal_project_id"] and mail.tip(first["target_session_id"]) != mail.tip(project["session_id"]):
-            options["child_goal_carrier"] = first["goal_project_id"]
-        if event is not None:
-            origin['child_goal_event'] = event
         if nested_owner:
             origin = {**origin, "wake": False}
-        if not origin.get("wake") and not direct:
+        if not origin.get("wake") and not mail_origin:
             origin["mail_results"] = True
         return projects.enqueue(project, "Continue your existing task and handle pending agent messages. "
                          "Their contents will enter your conversation at a safe boundary.", origin,
-                         event_key, options)
+                         event_key, options, assignment_id=aid)
 
 
 def _blocks_mail(conn, row):
@@ -124,17 +111,12 @@ def _blocks_mail(conn, row):
         alive = _owner_liveness()
         if alive is None or alive(row['owner_pid'], row['owner_started_at']):
             return True
-    return project_input_state(conn, row) == 'open' and not mail_wake_satisfied(conn, row)
+    return _assignment_state(conn, message_assignment_id(row)) == 'open' and not mail_wake_satisfied(conn, row)
 
 
 def prepare_result_mail(parent, project, message, result):
-    from tools.delegate_project_store import project_input_goal_id
-
-    if result.get("goal_continuing"):
-        return None
     origin = json.loads(message["origin_json"])
-    goal_id = result.get("child_goal_id") or project_input_goal_id(message)
-    if not goal_id and not origin.get("mail_results"):
+    if not origin.get("mail_results"):
         return None
     actor = SimpleNamespace(session_id=result.get("session_id") or project["session_id"], _session_db=parent._session_db)
     body = (f"Your child {project['subagent_id']} finished input {message['message_id']} "
@@ -145,26 +127,17 @@ def prepare_result_mail(parent, project, message, result):
         parent_sid = mail.parent(mail.self_id)
         if not parent_sid or mail.nodes.get(parent_sid, {}).get("archived"):
             return None
-        prepared = {}
-        if goal_id:
-            prepared["child"] = mail.prepare_send("parent", body, event_id, kind="result", wake=True, goal_project_id=goal_id)
-        if origin.get("mail_results"):
-            prepared["quiet"] = mail.prepare_send("parent", body, event_id, kind="result", wake=False)
-        return prepared or None
+        aid = message_assignment_id(message) or project.get("assignment_id")
+        return {"quiet": mail.prepare_send("parent", body, event_id, kind="result", wake=False, assignment_id=aid)}
 
 
-def write_result_mail(conn, message, result, prepared, *, detached=False):
+def write_result_mail(conn, message, _result, prepared, *, detached=False):
     from tools.delegate_mail_store import write_mail_row
 
-    if not prepared or result.get("goal_continuing"):
+    if not prepared or "quiet" not in prepared:
         return False
     origin = json.loads(message["origin_json"])
-    if result.get("child_goal_id"):
-        if not (detached or origin.get("project_mail_root")) or "child" not in prepared:
-            return False
-        write_mail_row(conn, prepared["child"])
-        return True
-    if not origin.get("mail_results") or "quiet" not in prepared:
+    if not origin.get("mail_results"):
         return False
     write_mail_row(conn, prepared["quiet"])
     return False
@@ -175,23 +148,18 @@ def result_mail(parent, project, message, result, *, detached=False):
     if not prepared:
         return
     with _transaction() as conn:
-        wake = write_result_mail(conn, message, result, prepared, detached=detached)
-    if wake:
-        from tools.delegate_mail import publish_pending_mail
-
-        publish_pending_mail()
+        write_result_mail(conn, message, result, prepared, detached=detached)
 
 
 def recover_result_mail(parent, store, project):
     with _transaction() as conn:
-        rows = conn.execute("SELECT message_id,result_json FROM delegated_project_messages WHERE subagent_id=? "
+        rows = conn.execute(
+            "SELECT message_id,result_json FROM delegated_project_messages WHERE subagent_id=? "
             "AND state NOT IN ('pending','running') "
-            "AND COALESCE(json_extract(result_json,'$.goal_continuing'),0)=0 "
-            "AND ((json_extract(result_json,'$.child_goal_id') IS NULL AND json_extract(origin_json,'$.mail_results')=1) "
-            "     OR (json_extract(result_json,'$.child_goal_id') IS NOT NULL "
-            "         AND json_extract(origin_json,'$.project_mail_root') IS NOT NULL)) "
+            "AND json_extract(origin_json,'$.mail_results')=1 "
             "AND NOT EXISTS(SELECT 1 FROM delegation_mail WHERE event_key='result:' || delegated_project_messages.message_id)",
-            (project["subagent_id"],)).fetchall()
+            (project["subagent_id"],),
+        ).fetchall()
     for identity, raw in rows:
         if raw:
             result_mail(parent, project, store.message(identity), json.loads(raw))
@@ -207,10 +175,8 @@ def stage_mail_input(child, message, history):
         if row is None:
             if first_id:
                 with _transaction() as conn:
-                    if project_input_state(conn, message) != "open" or mail_wake_satisfied(conn, message):
+                    if _assignment_state(conn, message_assignment_id(message)) != "open" or mail_wake_satisfied(conn, message):
                         raise MailboxDeferred
-            if json.loads(message["origin_json"]).get("child_goal_event") and not options.get("child_goal_carrier"):
-                raise MailboxDeferred(pending_delivery=True)
             return message["content"], None
         metadata = {**row['display_metadata'], 'agent_mail_delivery_id': row['message_id']}
         return row["content"], metadata

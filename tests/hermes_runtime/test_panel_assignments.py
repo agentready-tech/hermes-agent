@@ -1,4 +1,4 @@
-"""Panel reads only owned delegation histories and controls the exact AGE-6 Goal."""
+"""Panel reads only owned delegation histories and controls Assignments."""
 from dataclasses import replace
 import json
 from types import SimpleNamespace
@@ -7,26 +7,33 @@ from unittest.mock import Mock
 import pytest
 
 from hermes_runtime.sessions import HOME_SESSION_ID
-from tests.hermes_runtime.test_external_wait_timer import _timer
 from tests.hermes_runtime.test_panel_main_bootstrap import resume, runtime
 from tests.hermes_runtime.test_panel_subagents import call
-from tests.hermes_runtime.test_project_goal import _actor, _open
-from tests.tools.test_delegate_external_wait import _args, _call
+from tools.assignments import AssignmentStore
 from tools.delegate_project_store import ProjectStore
 
 pytest_plugins = ['tests.hermes_runtime.test_main_schedule_tools']
 
 
-def _worker(store, db, name, creator):
-    node = store.create(name, name, '', workspace={'goal_owner_id': creator})
+def _actor(db, sid=HOME_SESSION_ID, **extra):
+    return SimpleNamespace(_session_db=db, session_id=sid, **extra)
+
+
+def _open(actor, title, *, criteria='Return a verified result', tracker_ref=None):
+    with AssignmentStore(actor) as store:
+        return store.open(title=title, goal=title, criteria=criteria, tracker_ref=tracker_ref)['assignment_id']
+
+
+def _worker(store, db, name, assignment_id=None):
+    node = store.create(name, name, '', assignment_id=assignment_id)
     child = node['session_id']
     db.create_session(child, source='delegate', parent_session_id=store.parent_id,
                       model_config={'_delegate_from': store.parent_id})
     return node
 
 
-def _dispatch(store, db, node, goal, text):
-    message = store.enqueue(node, text, {'goal_project_id': goal})
+def _dispatch(store, db, node, assignment_id, text):
+    message = store.enqueue(node, text, {'assignment_id': assignment_id}, assignment_id=assignment_id)
     claimed = store.claim(node)
     assert claimed['message_id'] == message
     child = node['session_id']
@@ -44,42 +51,36 @@ async def _call_panel(connection, operation, **payload):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("explicit_block", [True, False])
-async def test_graph_marks_a_stopped_orchestrator_as_blocked(main_home, monkeypatch, explicit_block):
-    from tests.hermes_runtime.test_child_goals import _child_actor
-    from tests.hermes_runtime.test_project_goal import _goal
-
+async def test_graph_surfaces_blocked_assignment_and_worker_status(main_home, monkeypatch):
     home, db = main_home
     main = _actor(db)
     assignment = _open(main, "Complete the review and QA")
+    with AssignmentStore(main) as astore:
+        astore.update(assignment, status="blocked", blocker="QA access is missing",
+                      unblock="The stand owner authorizes access")
     with ProjectStore(main) as store:
         coordinator = _worker(store, db, "orchestrator", assignment)
-        owner = _child_actor(db, coordinator, assignment)
-        stage = _open(owner, "Run QA")
-        message_id = store.enqueue(coordinator, "Coordinate QA", {"goal_project_id": assignment, "wake": True})
-        message = store.claim(coordinator)
-        owner._project_goal_segment.input_id = message_id
-        if explicit_block:
-            _goal(owner, "block", project_id=stage, blocker="QA access is missing",
-                  unblock="The stand owner authorizes access", notify=True)
-        assert store.settle(coordinator, message, {"status": "completed", "summary": "QA is outstanding."})
+        store.enqueue(coordinator, "Coordinate QA", {"assignment_id": assignment, "wake": True},
+                      assignment_id=assignment)
 
     _, connection = runtime(home, db, monkeypatch)
     assert "error" not in await resume(connection)
     graph = await _call_panel(connection, "graph", project_id=assignment)
+    assert graph["goal"]["status"] == "blocked"
+    assert graph["goal"]["blocker"] == "QA access is missing"
+    assert graph["goal"]["unblock"] == "The stand owner authorizes access"
     [node] = [node for node in graph["nodes"] if node["id"] == coordinator["subagent_id"]]
-    assert node["status"] == "blocked"
+    assert node["status"] == "pending"
 
 
 @pytest.mark.asyncio
 async def test_owned_graph_and_paged_timeline_use_exact_dispatch_receipts(main_home, monkeypatch):
-    from tests.hermes_runtime.test_child_goals import _child_actor
     from tools.delegate_mail import mail_action
 
     home, db = main_home
     actor = _actor(db)
-    first = _open(actor, 'First assignment', slot=1)
-    second = _open(actor, 'Second assignment', slot=2)
+    first = _open(actor, 'First assignment')
+    second = _open(actor, 'Second assignment')
     with ProjectStore(actor) as store:
         shared = _worker(store, db, 'shared worker', first)
         _dispatch(store, db, shared, first, 'first dispatched')
@@ -87,16 +88,14 @@ async def test_owned_graph_and_paged_timeline_use_exact_dispatch_receipts(main_h
         dedicated = _worker(store, db, 'dedicated worker', first)
         _dispatch(store, db, dedicated, first, 'orchestrate')
         _dispatch(store, db, dedicated, second, 'orchestrate second')
-    coordinator = _child_actor(db, dedicated, first)
-    other_coordinator = _child_actor(db, dedicated, second)
-    child_goal = _open(coordinator, 'Scoped role goal')
-    other_child_goal = _open(other_coordinator, 'Other role goal')
+    coordinator = _actor(db, dedicated['session_id'], _assignment_id=first)
+    other_coordinator = _actor(db, dedicated['session_id'], _assignment_id=second)
     with ProjectStore(coordinator) as store:
         leaf = _worker(store, db, 'leaf-first', first)
         _dispatch(store, db, leaf, first, 'Secondary')
-        role = _worker(store, db, 'role worker', child_goal)
-        _dispatch(store, db, role, child_goal, 'Scoped role')
-        _dispatch(store, db, role, other_child_goal, 'Other role')
+        role = _worker(store, db, 'role worker', first)
+        _dispatch(store, db, role, first, 'Scoped role')
+        _dispatch(store, db, role, second, 'Other role')
     mail_action(coordinator, 'message', role['subagent_id'], 'First role coordination', 'first-role-mail')
     mail_action(other_coordinator, 'message', role['subagent_id'], 'Other role coordination', 'other-role-mail')
     db.create_session('root-one-shot', source='subagent', parent_session_id=HOME_SESSION_ID)
@@ -130,25 +129,24 @@ async def test_owned_graph_and_paged_timeline_use_exact_dispatch_receipts(main_h
 
 
 @pytest.mark.asyncio
-async def test_pause_resume_and_cancel_preserve_exact_timer_and_other_goals(main_home, monkeypatch):
+async def test_pause_resume_and_cancel_sync_linked_timers_and_isolate_other_assignments(main_home, monkeypatch):
     from cron.jobs import get_job
-    from cron.wait_binding import admitted_binding
-    from hermes_runtime.adapters.goal_turn import finish_segment
+    from hermes_runtime.standalone.events import admit_cron
+    from tools.cronjob_tools import cronjob
 
     home, db = main_home
     actor = _actor(db)
-    first = _open(actor, 'Wait for supplier', slot=1)
-    other = _open(actor, 'Keep working', slot=2)
-    wait = _call(actor, **_args(first))
-    timer_id = _timer(actor, {'action': 'create', 'project_id': first, 'wait_id': wait['wait_id'],
-                             'schedule': 'every 15m', 'prompt': 'Check the supplier thread'})['job_id']
-    # Leave both targets durable but only evaluate the selected wait.
-    actor._agentready_active_turn.goal_segment.project_ids = {first}
-    finish_segment(actor, 'Waiting.')
+    first = _open(actor, 'Wait for supplier')
+    other = _open(actor, 'Keep working')
+    timer = json.loads(cronjob(
+        action='create', assignment_id=first, schedule='every 15m', prompt='Check the supplier thread',
+    ))
+    assert timer['success'] is True
+    timer_id = timer['job_id']
     with ProjectStore(actor) as store:
         worker = _worker(store, db, 'shared', first)
-        held = store.enqueue(worker, 'waited task', {'goal_project_id': first})
-        unaffected = store.enqueue(worker, 'unaffected task', {'goal_project_id': other})
+        held = store.enqueue(worker, 'waited task', {'assignment_id': first}, assignment_id=first)
+        unaffected = store.enqueue(worker, 'unaffected task', {'assignment_id': other}, assignment_id=other)
     _, connection = runtime(home, db, monkeypatch)
     await resume(connection)
     owner = connection.actor
@@ -157,12 +155,13 @@ async def test_pause_resume_and_cancel_preserve_exact_timer_and_other_goals(main
     connection.actor = owner
 
     card = (await _call_panel(connection, 'graph', project_id=first))['goal']
-    assert card['status'] == 'waiting' and card['next_check_at'] == get_job(timer_id)['next_run_at']
+    assert card['status'] == 'running' and card['next_check_at'] == get_job(timer_id)['next_run_at']
     paused = await _call_panel(connection, 'control', project_id=first, action='pause')
     assert paused['goal']['status'] == 'paused'
     job = get_job(timer_id)
-    with pytest.raises(ValueError), admitted_binding(job):
-        raise AssertionError('Paused timer reached admission')
+    assert job['enabled'] is False and job['state'] == 'paused'
+    admitted = admit_cron(job, execution_id='paused-check')
+    assert admitted[0] is False and admitted[3] == 'assignment_paused'
     with ProjectStore(actor) as store:
         active = store.claim(worker)
         assert active['message_id'] == unaffected
@@ -170,13 +169,8 @@ async def test_pause_resume_and_cancel_preserve_exact_timer_and_other_goals(main
         assert store.claim(worker) is None and store.message(held)['state'] == 'pending'
 
     resumed = await _call_panel(connection, 'control', project_id=first, action='resume')
-    assert resumed['goal']['project_id'] == first
-    with ProjectStore(actor) as store:
-        from tools.delegate_project_goal import read_goal
-        wake = read_goal(store, first)['wake_id']
-        assert wake
-    with admitted_binding(job):
-        assert get_job(timer_id)['id'] == timer_id
+    assert resumed['goal']['project_id'] == first and resumed['goal']['status'] == 'running'
+    assert get_job(timer_id)['enabled'] is True
     with ProjectStore(actor) as store:
         active = store.claim(worker)
         assert active['message_id'] == held
@@ -199,8 +193,8 @@ async def test_nested_worker_inherits_each_accepted_dispatch_and_recovered_input
 
     home, db = main_home
     owner = _actor(db)
-    first = _open(owner, 'First', slot=1)
-    second = _open(owner, 'Second', slot=2)
+    first = _open(owner, 'First')
+    second = _open(owner, 'Second')
     monkeypatch.setattr(delegate_tool, '_load_config', dict)
     monkeypatch.setattr(delegate_tool, '_resolve_delegation_credentials', lambda *_: {
         'provider': 'custom', 'base_url': None, 'api_key': None, 'api_mode': None,
@@ -214,21 +208,24 @@ async def test_nested_worker_inherits_each_accepted_dispatch_and_recovered_input
 
     with ProjectStore(owner) as store:
         worker = _worker(store, db, 'shared coordinator', first)
-        gone_id = store.enqueue(worker, 'First dispatch', {'goal_project_id': first})
+        gone_id = store.enqueue(worker, 'First dispatch', {'assignment_id': first}, assignment_id=first)
         assert store.claim(worker)['message_id'] == gone_id
         db.append_message(worker['session_id'], 'user', 'First dispatch', platform_message_id=gone_id)
-        next_input = store.enqueue(worker, 'Second dispatch', {'goal_project_id': second})
+        next_input = store.enqueue(worker, 'Second dispatch', {'assignment_id': second}, assignment_id=second)
         recovering = store.claim(worker)
         assert recovering['recovering'] and recovering['message_id'] == gone_id
         child, _ = delegate_projects._build_child(owner, store, worker, recovering)
+        assert child._assignment_id == first
         first_child = delegate_projects.project_action(child, 'spawn', tasks=task)['projects'][0]
-        assert child._delegate_replaying_input
+        assert first_child['assignment_id'] == first
         assert delegate_projects.project_action(child, 'spawn', tasks=task)['projects'][0]['message_id'] == first_child['message_id']
         store.settle(worker, recovering, {'status': 'completed', 'summary': 'First queued'})
         fresh = store.claim(worker)
         assert fresh['message_id'] == next_input
         child, _ = delegate_projects._build_child(owner, store, worker, fresh)
+        assert child._assignment_id == second
         second_child = delegate_projects.project_action(child, 'spawn', tasks=task)['projects'][0]
+        assert second_child['assignment_id'] == second
         store.settle(worker, fresh, {'status': 'completed', 'summary': 'Second queued'})
         assert first_child['subagent_id'] == second_child['subagent_id']
         assert first_child['message_id'] != second_child['message_id']
@@ -246,8 +243,8 @@ async def test_nested_worker_inherits_each_accepted_dispatch_and_recovered_input
         assert active['message_id'] == second_child['message_id']
         store.settle(nested, active, {'status': 'completed', 'summary': 'Second done'})
         assert store.claim(nested) is None
-        assert json.loads(store.message(first_child['message_id'])['origin_json'])['goal_project_id'] == first
-        assert json.loads(store.message(second_child['message_id'])['origin_json'])['goal_project_id'] == second
+        assert store.message(first_child['message_id'])['assignment_id'] == first
+        assert store.message(second_child['message_id'])['assignment_id'] == second
     await _call_panel(connection, 'control', project_id=first, action='cancel')
     with ProjectStore(child) as store:
         assert store.message(first_child['message_id'])['state'] == 'cancelled'
@@ -255,73 +252,30 @@ async def test_nested_worker_inherits_each_accepted_dispatch_and_recovered_input
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('live_owner', [True, False])
-async def test_recovery_wake_obeys_pause_and_resumes_only_abandoned_running_input(main_home, monkeypatch, live_owner):
-    from hermes_runtime.adapters import goal_turn
-    from tools.delegate_project_goal import read_goal
+async def test_recovery_wake_obeys_assignment_pause_and_resume(main_home, monkeypatch):
     from tools.delegate_project_recovery import publish_recovery_wakeups
 
     home, db = main_home
     actor = _actor(db)
-    target = _open(actor, 'Resume this specific assignment', slot=1)
-    other = _open(actor, 'Continue independently', slot=2)
+    target = _open(actor, 'Resume this specific assignment')
+    other = _open(actor, 'Continue independently')
+    with AssignmentStore(actor) as astore:
+        astore.pause(target)
     with ProjectStore(actor) as store:
-        worker = _worker(store, db, 'shared worker', target)
-        linked = store.enqueue(worker, 'Abandoned dispatch', {'goal_project_id': target, 'wake': True})
-        assert store.claim(worker)['message_id'] == linked
-        unrelated_worker = _worker(store, db, 'other worker', other)
-        unrelated = store.enqueue(unrelated_worker, 'Other pending work', {'goal_project_id': other, 'wake': True})
+        worker = _worker(store, db, 'paused worker', target)
+        store.enqueue(worker, 'Paused dispatch', {'assignment_id': target, 'wake': True}, assignment_id=target)
+        unrelated_worker = _worker(store, db, 'active worker', other)
+        unrelated = store.enqueue(unrelated_worker, 'Active pending work', {'assignment_id': other, 'wake': True}, assignment_id=other)
     monkeypatch.setattr('tools.delegate_project_recovery._owner_liveness', lambda: lambda *_: False)
-    monkeypatch.setattr('tools.delegate_project_store._owner_liveness', lambda: lambda *_: live_owner)
-    assert publish_recovery_wakeups() == 2
+    assert publish_recovery_wakeups() == 1
     recovery_events = [json.loads(row['event_json']) for row in db._read_all(
         "SELECT event_json FROM async_delegations WHERE delegation_id LIKE 'project-recovery-%'")]
-    early = next(event for event in recovery_events if event['goal_project_id'] == target)
-    neighbor = next(event for event in recovery_events if event['goal_project_id'] == other)
+    assert len(recovery_events) == 1 and unrelated in recovery_events[0]['summary']
+
     _, connection = runtime(home, db, monkeypatch)
     await resume(connection)
-
-    def admission(event):
-        return {'admission_id': 'recovery-admission', 'payload': {'local_automation_v1': {
-            'identity': json.dumps(['async_delegation', event['delegation_id'], ''])}}}
-
-    async def assert_quiet(action):
-        await _call_panel(connection, 'control', project_id=target, action=action)
-        token = goal_turn.admitted_input.set(admission(early))
-        try:
-            model = Mock(side_effect=AssertionError('Obsolete recovery must not call the model'))
-            result = goal_turn.run_segment(actor, SimpleNamespace(), model, early['summary'])
-            assert result['completed'] and result['_notification_reply_muted']
-            model.assert_not_called()
-        finally:
-            goal_turn.admitted_input.reset(token)
-
-    await assert_quiet('pause')
-    token = goal_turn.admitted_input.set(admission(neighbor))
-    try:
-        segment, stale = goal_turn._input_segment(actor, {}, [])
-        assert not stale and segment.bound_project_ids == {other}
-    finally:
-        goal_turn.admitted_input.reset(token)
-
-    # The same abandoned receipt cannot be published again. Resume from a new
-    # native Goal wake when the claim has died, and let a live owner report normally.
-    assert publish_recovery_wakeups() == 0
-    wakes = Mock()
-    monkeypatch.setattr('hermes_runtime.standalone.events._admit_scheduled_prompt', wakes)
     await _call_panel(connection, 'control', project_id=target, action='resume')
-    with ProjectStore(actor) as store:
-        goal = read_goal(store, target)
-        assert store.message(unrelated)['state'] == 'pending'
-        if live_owner:
-            assert goal['status'] == 'running' and goal['wake_id'] is None
-            wakes.assert_not_called()
-            assert store.claim(worker) is None
-        else:
-            assert goal['status'] == 'ready' and goal['wake_id'] != early['delegation_id']
-            assert wakes.call_args.args[1:] == (goal['wake_id'], {'project_id': target})
-            assert store.claim(worker)['message_id'] == linked
-    await assert_quiet('cancel')
+    assert publish_recovery_wakeups() == 1
 
 
 def _deliver_mail(db, receiver, suffix=''):
@@ -341,20 +295,20 @@ async def test_assignment_mail_recovers_persisted_body_and_projects_exact_scope(
 
     home, db = main_home
     actor = _actor(db)
-    first = _open(actor, 'First', slot=1)
-    other = _open(actor, 'Other', slot=2)
+    first = _open(actor, 'First')
+    other = _open(actor, 'Other')
     with ProjectStore(actor) as store:
         shared = _worker(store, db, 'shared worker', first)
         _dispatch(store, db, shared, first, 'First dispatch')
         _dispatch(store, db, shared, other, 'Other dispatch')
         peer = _worker(store, db, 'peer', first)
         _dispatch(store, db, peer, first, 'Peer dispatch')
-    actor._agentready_active_turn.goal_segment.touch(first)
+    actor._assignment_id = first
     sent = mail_action(actor, 'message', shared['subagent_id'], 'First mail after ack', 'first-mail')
-    actor._agentready_active_turn.goal_segment.touch(other)
+    actor._assignment_id = other
     mail_action(actor, 'message', shared['subagent_id'], 'Other private assignment', 'other-mail')
-    shared_agent = SimpleNamespace(_session_db=db, session_id=shared['session_id'], _project_input_goal_id=first)
-    peer_agent = SimpleNamespace(_session_db=db, session_id=peer['session_id'])
+    shared_agent = _actor(db, shared['session_id'], _assignment_id=first)
+    peer_agent = _actor(db, peer['session_id'])
     peer_message = mail_action(shared_agent, 'message', peer['subagent_id'], 'Sibling conversation', 'peer-mail')
     with MailStore(peer_agent) as store:
         store.send(shared['subagent_id'], 'Synthetic service result', kind='result', wake=False)
@@ -413,7 +367,7 @@ async def test_child_pagination_uses_equal_pages_without_overlap(main_home, monk
     goal = _open(actor, 'Page secondary delegates')
     with ProjectStore(actor) as store:
         root = _worker(store, db, 'coordinator', goal)
-    with ProjectStore(SimpleNamespace(_session_db=db, session_id=root['session_id'])) as store:
+    with ProjectStore(_actor(db, root['session_id'])) as store:
         for index in range(14):
             _worker(store, db, f'node-{index}', goal)
     _, connection = runtime(home, db, monkeypatch)

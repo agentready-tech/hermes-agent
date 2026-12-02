@@ -1,0 +1,286 @@
+"""Focused regressions for Clean Assignments, cron expiration, and deterministic stop-gate nudges."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from hermes_runtime.adapters.assignments_turn import review_open_assignments, run_turn_segment
+from hermes_runtime.sessions import HOME_SESSION_ID
+from tools.assignments import AssignmentStore, dispatch, is_assignment_id, migrate_legacy_goals
+from tools.delegate_project_store import ProjectStore, _transaction
+from tools.delegate_projects import project_action
+
+pytest_plugins = ["tests.hermes_runtime.test_main_schedule_tools"]
+
+
+def _actor(db, sid=HOME_SESSION_ID, **extra):
+    defaults = {
+        "_session_db": db,
+        "session_id": sid,
+        "platform": "gateway",
+        "side_agent": False,
+        "_persist_disabled": False,
+        "_interrupt_requested": False,
+        "ephemeral_system_prompt": "",
+        "valid_tool_names": ("delegate_task", "cronjob_manage"),
+        "enabled_toolsets": ["delegation", "cronjob"],
+        "disabled_toolsets": [],
+        "_delegate_depth": 0,
+    }
+    defaults.update(extra)
+    return SimpleNamespace(**defaults)
+
+
+def test_subagent_and_cron_wakes_never_mute_assistant_replies(main_home):
+    from gateway.run_notifications import _watch_notification_metadata
+    from gateway.config import Platform
+
+    _, db = main_home
+    actor = _actor(db)
+    with AssignmentStore(actor) as astore:
+        asgn = astore.open(title="Slotegrator check", goal="Check API health", criteria="Report status")
+    aid = asgn["assignment_id"]
+    with ProjectStore(actor) as pstore:
+        worker = pstore.create("slot-worker", "Run check", "", assignment_id=aid)
+        mid = pstore.enqueue(worker, "Check endpoint", {"assignment_id": aid, "wake": True}, assignment_id=aid)
+
+    # Local notification metadata no longer suppresses cards or tags project_goal
+    meta = _watch_notification_metadata(
+        {"parent_session_id": HOME_SESSION_ID, "session_key": "home", "goal": "Run check"},
+        SimpleNamespace(platform=Platform.LOCAL),
+    )
+    assert meta.get("notification_category") != "project_goal"
+    assert meta.get("display_kind") == "async_result" or "notification_category" not in meta
+
+    # run_turn_segment never sets _mute_notification_reply and attaches assignment state cleanly
+    seen = {}
+
+    def proceed(msg, **kw):
+        seen["prompt"] = msg
+        seen["persist_user_message"] = kw.get("persist_user_message")
+        seen["muted"] = getattr(actor, "_mute_notification_reply", False)
+        return {"final_response": "Endpoint returned 200 OK.", "messages": [], "completed": True}
+
+    raw_wake = f"[ASYNC DELEGATION COMPLETE — {mid}]\nWorker finished."
+    res = run_turn_segment(actor, proceed, raw_wake)
+    assert res["final_response"] == "Endpoint returned 200 OK."
+    assert seen["muted"] is False
+    assert seen["persist_user_message"] == raw_wake
+    assert aid in seen["prompt"] and "Slotegrator check" in seen["prompt"]
+    assert aid in actor._touched_assignment_ids
+
+
+def test_strict_id_separation_and_subagent_list_filtering(main_home):
+    _, db = main_home
+    actor = _actor(db)
+    opened = json.loads(dispatch(actor, {
+        "action": "assignment",
+        "op": "open",
+        "title": "Audit partner logs",
+        "goal": "Inspect errors and summarize",
+    }))
+    assert opened["success"] is True
+    aid = opened["assignment"]["assignment_id"]
+    assert is_assignment_id(aid)
+
+    for action in ("send", "read", "stop", "archive"):
+        with pytest.raises(ValueError, match="assignment ID, not a subagent worker ID"):
+            project_action(actor, action, subagent_id=aid, message="hello")
+
+    listed = project_action(actor, "list")
+    assert all(row["subagent_id"] != aid for row in listed["projects"])
+
+
+def test_legacy_goal_migration_heals_hybrid_slotegrator_rows_and_pub_admissions(main_home):
+    _, db = main_home
+    hybrid_id = "project-" + "a" * 32
+    pure_goal_id = "project-" + "b" * 32
+    expected_hybrid_asgn = "asgn-" + "a" * 32
+    expected_pure_asgn = "asgn-" + "b" * 32
+    worker_id = "project-" + "c" * 32
+
+    with _transaction() as conn:
+        now = 1700000000.0
+        # 1. Pure legacy Goal row
+        conn.execute(
+            "INSERT INTO delegated_projects(subagent_id,parent_session_id,project_key,session_id,goal,"
+            "archived,paused,workspace_json,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (pure_goal_id, HOME_SESSION_ID, "goal:slotegrator", pure_goal_id, "Investigate Slotegrator webhook",
+             0, 0, json.dumps({
+                 "goal_state": {
+                     "status": "running",
+                     "stage": "Checking API",
+                     "contract": {"outcome": "Fix webhook retries", "verification": "200 ACK observed", "constraints": "No prod writes"},
+                     "source": {"kind": "tracker", "id": "SLOT-42"},
+                 }
+             }), now, now),
+        )
+        # 2. Hybrid row (Slotegrator bug: row had both goal_state AND real subagent messages)
+        conn.execute(
+            "INSERT INTO delegated_projects(subagent_id,parent_session_id,project_key,session_id,goal,"
+            "archived,paused,workspace_json,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (hybrid_id, HOME_SESSION_ID, "hybrid-worker", hybrid_id, "Check partner queue",
+             0, 0, json.dumps({
+                 "cwd": "/tmp",
+                 "goal_state": {"status": "waiting", "stage": "Pending verification", "contract": {"outcome": "Verify queue"}},
+             }), now, now),
+        )
+        conn.execute(
+            "INSERT INTO delegated_project_messages(message_id,subagent_id,content,origin_json,accepted_at,state) "
+            "VALUES (?,?,?,?,?,?)",
+            ("project-msg-" + "d" * 32, hybrid_id, "Run partner check",
+             json.dumps({"goal_project_id": pure_goal_id, "wake": True}), now, "completed"),
+        )
+        # 3. Child worker owned by pure legacy Goal
+        conn.execute(
+            "INSERT INTO delegated_projects(subagent_id,parent_session_id,project_key,session_id,goal,"
+            "archived,paused,workspace_json,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (worker_id, HOME_SESSION_ID, "real-worker", worker_id, "Fetch logs",
+             0, 0, json.dumps({"goal_owner_id": pure_goal_id}), now, now),
+        )
+        # 4. Stale internal:goal-publication admission
+        conn.execute(
+            "INSERT INTO session_admissions(admission_id,request_id,principal_id,target_session_id,"
+            "lineage_json,payload_json,payload_digest,intent,status,owner_epoch) VALUES (?,?,?,?,?,?,?,'queue','queued',1)",
+            ("pub-adm-1", "pub-req-1", "internal:goal-publication", HOME_SESSION_ID,
+             json.dumps([HOME_SESSION_ID]), json.dumps({"text": "checkpoint"}), "digest-1"),
+        )
+
+    actor = _actor(db)
+    with AssignmentStore(actor) as astore:
+        asgns = {row["assignment_id"]: row for row in astore.list(include_closed=True)}
+        assert expected_pure_asgn in asgns
+        assert asgns[expected_pure_asgn]["tracker_ref"] == "SLOT-42"
+        assert asgns[expected_pure_asgn]["criteria"] == "200 ACK observed"
+        assert expected_hybrid_asgn in asgns
+        assert asgns[expected_hybrid_asgn]["status"] == "waiting"
+
+    # Second call is a clean no-op
+    with _transaction() as conn:
+        assert migrate_legacy_goals(conn) is False
+        adm_status = conn.execute("SELECT status, outcome FROM session_admissions WHERE admission_id='pub-adm-1'").fetchone()
+        assert tuple(adm_status) == ("terminal", "cancelled")
+
+    # Hybrid worker keeps its messages while losing goal_state so it shows up as a real worker
+    with ProjectStore(actor) as pstore:
+        sub_ids = {p["subagent_id"]: p for p in pstore.projects()}
+        assert pure_goal_id not in sub_ids
+        assert hybrid_id in sub_ids
+        assert worker_id in sub_ids and sub_ids[worker_id]["assignment_id"] == expected_pure_asgn
+
+
+def test_deterministic_stop_gate_nudges_once_for_stalled_active_assignment(main_home):
+    from agent.turn_stop_gates import apply_stop_gates
+    from tools.cronjob_tools import cronjob
+
+    _, db = main_home
+    actor = _actor(
+        db,
+        _flush_messages_to_session_db=lambda *_a, **_kw: True,
+        _emit_interim_assistant_message=lambda *_a, **_kw: None,
+        _interim_content_was_streamed=lambda *_a, **_kw: False,
+        model="gpt-4.1",
+        max_iterations=10,
+        iteration=1,
+    )
+    with AssignmentStore(actor) as astore:
+        aid = astore.open(title="Finish deployment check", goal="Verify health")["assignment_id"]
+
+    # Case 1: Active, touched, 0 workers, 0 timers -> nudges ONCE via apply_stop_gates
+    actor._touched_assignment_ids = {aid}
+    actor._assignment_nudges = 0
+    msgs = [{"role": "user", "content": "Do it"}]
+    final_msg = {"role": "assistant", "content": "Checking..."}
+    verdict = apply_stop_gates(
+        actor, final_msg, final_response="Checking...", messages=msgs, conversation_history=[],
+        pending_verification_response=None, pending_verification_response_previewed=False,
+    )
+    assert verdict.continue_turn is True
+    assert aid in msgs[-1]["content"]
+    assert actor._assignment_nudges == 1
+
+    # Second stop in same turn does NOT nudge again
+    verdict2 = apply_stop_gates(
+        actor, final_msg, final_response="Done now.", messages=msgs, conversation_history=[],
+        pending_verification_response=None, pending_verification_response_previewed=False,
+    )
+    assert verdict2.continue_turn is False
+    assert verdict2.final_response == "Done now."
+
+    # Case 2: Running worker suppresses nudge
+    actor._assignment_nudges = 0
+    with ProjectStore(actor) as pstore:
+        worker = pstore.create("bg-worker", "Work", "", assignment_id=aid)
+        mid = pstore.enqueue(worker, "Do work", {"assignment_id": aid}, assignment_id=aid)
+    assert review_open_assignments(actor) is None
+
+    # Complete worker, add active timer -> suppresses nudge
+    with _transaction() as conn:
+        conn.execute("UPDATE delegated_project_messages SET state='completed' WHERE message_id=?", (mid,))
+    cron_res = json.loads(cronjob(action="create", assignment_id=aid, schedule="every 15m", prompt="Poll partner"))
+    assert cron_res["success"] is True
+    assert review_open_assignments(actor) is None
+
+    # Close assignment -> cron job removed and no nudge
+    with AssignmentStore(actor) as astore:
+        astore.close(aid, outcome="done")
+    assert review_open_assignments(actor) is None
+
+
+def test_cron_expires_at_and_assignment_sync_plus_no_reply(main_home, monkeypatch):
+    from cron import jobs as cron_jobs
+    from gateway.response_filters import is_intentional_silence_agent_result, silence_allowed
+    from hermes_runtime.standalone.events import admit_cron
+    from tools.cronjob_tools import cronjob
+
+    _, db = main_home
+    actor = _actor(db)
+    with AssignmentStore(actor) as astore:
+        aid = astore.open(title="Wait for webhook", goal="Poll status until confirmed")["assignment_id"]
+
+    # Naive or past expires_at rejected
+    past = (datetime.now(UTC) - timedelta(minutes=5)).isoformat()
+    with pytest.raises(ValueError, match="timezone"):
+        cron_jobs.create_job("Poll", "every 5m", expires_at="2030-01-01T00:00:00")
+    with pytest.raises(ValueError, match="future"):
+        cron_jobs.create_job("Poll", "every 5m", expires_at=past)
+
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    monkeypatch.setattr(cron_jobs, "_hermes_now", lambda: now)
+    monkeypatch.setattr("hermes_time.now", lambda: now)
+
+    deadline = (now + timedelta(minutes=20)).isoformat()
+    res = json.loads(cronjob(
+        action="create", assignment_id=aid, schedule="every 5m", prompt="Check status", expires_at=deadline,
+    ))
+    assert res["success"] is True
+    job_id = res["job_id"]
+    assert res["job"]["assignment_id"] == aid
+    assert res["job"]["expires_at"].startswith("2026-06-01T12:20:00")
+
+    # Move past deadline -> get_due_jobs auto-disables job and returns []
+    later = now + timedelta(minutes=25)
+    monkeypatch.setattr(cron_jobs, "_hermes_now", lambda: later)
+    monkeypatch.setattr("hermes_time.now", lambda: later)
+    due = cron_jobs.get_due_jobs()
+    assert all(j["id"] != job_id for j in due)
+    expired = cron_jobs.get_job(job_id)
+    assert expired["enabled"] is False and expired["state"] == "completed"
+    admitted = admit_cron(expired, execution_id="late-check")
+    assert admitted[0] is False
+
+    # Quiet poll NO_REPLY is preserved as intentional silence for automation wakes
+    assert silence_allowed("async_delegation_complete", False) is True
+    assert is_intentional_silence_agent_result({"final_response": "NO_REPLY"}, "NO_REPLY") is True
+
+
+def test_nested_child_cannot_manage_assignments_and_inherits_assignment_id(main_home):
+    _, db = main_home
+    aid = "asgn-" + "e" * 32
+    child = _actor(db, session_id="child-worker", platform="subagent", _delegate_depth=1, _assignment_id=aid)
+    res = json.loads(dispatch(child, {"action": "assignment", "op": "open", "title": "Child"}))
+    assert "error" in res

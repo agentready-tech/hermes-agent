@@ -2428,9 +2428,8 @@ class GatewayTurnMixin(GatewayTurnPrepareMixin, GatewayTurnHygieneMixin, Gateway
         interrupt_monitor = spawn(self._run_agent_monitor_for_interrupt(turn_ctx, _interrupt_detected))
         # Periodic "still working" notifications so the user knows the agent hasn't died.
         _executor_task_holder: list = [None]  # bound once the executor future exists (see below)
-        _background_goal = (turn_ctx.persist_user_display_metadata or {}).get("notification_category") == "project_goal"
         _notify_task = (
-            None if (scheduled_heartbeat or turn_ctx.mute_notification_reply or _background_goal)
+            None if (scheduled_heartbeat or turn_ctx.mute_notification_reply)
             else spawn(self._run_agent_notify_long_running(disp, turn_ctx, _executor_task_holder))
         )
 

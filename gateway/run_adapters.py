@@ -930,8 +930,6 @@ class GatewayAdapterLifecycleMixin:
             platform.value, exc_info=True,
         ):
             await self._redeliver_failed_obligations_for_platform(platform)
-            from gateway.session_goal_publication import publish_reconnected
-            await publish_reconnected(self, platform)
         # Rebuild channel directory with the new adapter
         with suppress(Exception):
             from gateway.channel_directory import build_channel_directory
@@ -1489,8 +1487,6 @@ class GatewayAdapterLifecycleMixin:
                             await self._redeliver_failed_obligations_for_platform(
                                 platform, profile=profile_name
                             )
-                            from gateway.session_goal_publication import publish_reconnected
-                            await publish_reconnected(self, platform, profile_name)
                             # What a primary reconnect replays too: the owed notice spans served profiles' home
                             # channels, and sessions boot skipped for this offline adapter wait for this call.
                             self._schedule_planned_restart_replay()
