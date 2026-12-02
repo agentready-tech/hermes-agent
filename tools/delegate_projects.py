@@ -394,10 +394,20 @@ def _spawn_keys(store, tasks):
 
 def _project_action(parent, store, action, tasks, subagent_id, message, query, event_id, background=None, *, assignment_id=None):
     if action == "list":
+        from tools.async_delegation import suppress_read_completions
+
         projects = store.projects(query)
         fields = ("subagent_id", "session_id", "project_key", "goal", "assignment_id",
                   "status", "last_status", "last_summary", "last_message_id")
-        return {"projects": [{k: p[k] for k in fields if k in p} for p in projects[:50]], "project_count": len(projects)}
+        returned = projects[:50]
+        read_ids = [
+            p["last_message_id"] for p in returned
+            if p.get("status") not in ("pending", "running") and p.get("last_message_id")
+            and p.get("last_summary") is not None
+        ]
+        if read_ids:
+            suppress_read_completions(store.db, read_ids, parent_session_id=store.parent_id)
+        return {"projects": [{k: p[k] for k in fields if k in p} for p in returned], "project_count": len(projects)}
     if action in ("stop", "archive"):
         store.get(subagent_id)
         store.pause(subagent_id, archive=action == "archive")
@@ -405,7 +415,17 @@ def _project_action(parent, store, action, tasks, subagent_id, message, query, e
         interrupt_subagent(subagent_id)
         return {"subagent_id": subagent_id, "status": "archived" if action == "archive" else "paused"}
     if action == "read":
+        from tools.async_delegation import suppress_read_completions
+
         project = store.get(subagent_id)
+        with _transaction() as conn:
+            done_rows = conn.execute(
+                "SELECT message_id FROM delegated_project_messages WHERE subagent_id=? AND state NOT IN ('pending', 'running')",
+                (subagent_id,),
+            ).fetchall()
+        read_ids = [r[0] for r in done_rows if r and r[0]]
+        if read_ids:
+            suppress_read_completions(store.db, read_ids, parent_session_id=store.parent_id)
         sid = store.resolve(project["session_id"])
         history = store.history(sid) if store.session_exists(sid) else []
         return {"project": {k: v for k, v in project.items() if k != "instruction"}, "messages": [{"role": m["role"], "content": str(m.get("content") or "")[:2000]} for m in history[-12:]],

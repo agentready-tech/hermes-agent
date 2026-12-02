@@ -472,6 +472,36 @@ def mark_completion_delivered(delegation_id: str) -> bool:
            WHERE delegation_id=? AND delivery_state!='delivered'""", (now, now, delegation_id))
 
 
+def suppress_read_completions(db: Any, delegation_ids: Any, *, parent_session_id: Optional[str] = None) -> int:
+    """Suppress redundant completion wakes for terminal project dispatches the parent already read."""
+    ids = list(dict.fromkeys(str(did) for did in (delegation_ids or ()) if isinstance(did, str) and did.strip()))
+    if db is None or not ids:
+        return 0
+    now = time.time()
+    placeholders = ",".join("?" for _ in ids)
+    parent_clause = " AND parent_session_id = ?" if parent_session_id else ""
+    params: list[Any] = [now, *ids]
+    if parent_session_id:
+        params.append(parent_session_id)
+
+    def _write(conn):
+        if not conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='async_delegations'"
+        ).fetchone():
+            return 0
+        cur = conn.execute(
+            f"""UPDATE async_delegations
+                   SET delivery_state='suppressed', updated_at=?, delivery_claim=NULL
+                 WHERE delegation_id IN ({placeholders})
+                   AND state NOT IN ('running', 'finalizing')
+                   AND delivery_state IN ('pending', 'delivered'){parent_clause}""",
+            params,
+        )
+        return int(cur.rowcount or 0)
+
+    return db._execute_write(_write)
+
+
 def claim_completion_delivery(delegation_id: str, claim_id: str) -> bool:
     """Claim one pending completion across competing consumers/processes."""
     if remote := worker_ledger():

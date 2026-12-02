@@ -284,3 +284,78 @@ def test_nested_child_cannot_manage_assignments_and_inherits_assignment_id(main_
     child = _actor(db, session_id="child-worker", platform="subagent", _delegate_depth=1, _assignment_id=aid)
     res = json.loads(dispatch(child, {"action": "assignment", "op": "open", "title": "Child"}))
     assert "error" in res
+
+
+def test_read_and_closed_completions_dedupe_wakes(main_home):
+    from types import SimpleNamespace
+    from gateway.session_automation import mailbox_wake_disposition
+    from tools.async_delegation import _initialize_schema
+    from tools.delegate_project_store import ProjectStore
+    from tools.delegate_projects import project_action
+
+    _, db = main_home
+    with _transaction() as conn:
+        _initialize_schema(conn)
+    actor = _actor(db)
+    with AssignmentStore(actor) as astore:
+        aid = astore.open(title="Dedupe check", goal="Run worker and finish once")["assignment_id"]
+    with ProjectStore(actor) as pstore:
+        running = pstore.create("still-running", "Work", None, assignment_id=aid)
+        running_mid = "project-msg-" + "1" * 32
+        done_list = pstore.create("done-via-list", "Done 1", None, assignment_id=aid)
+        done_list_mid = "project-msg-" + "2" * 32
+        done_read = pstore.create("done-via-read", "Done 2", None, assignment_id=aid)
+        done_read_mid = "project-msg-" + "3" * 32
+        done_close = pstore.create("done-via-close", "Done 3", None, assignment_id=aid)
+        done_close_mid = "project-msg-" + "4" * 32
+
+    now = 1700000000.0
+    with _transaction() as conn:
+        for proj, mid, state, dstate in (
+            (running, running_mid, "running", "pending"),
+            (done_list, done_list_mid, "completed", "pending"),
+            (done_read, done_read_mid, "completed", "delivered"),
+            (done_close, done_close_mid, "completed", "pending"),
+        ):
+            rjson = json.dumps({"status": "completed", "summary": f"Summary {mid[-4:]}"}) if state == "completed" else None
+            conn.execute(
+                "INSERT INTO delegated_project_messages(message_id,subagent_id,content,origin_json,options_json,"
+                "state,accepted_at,completed_at,result_json,assignment_id) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (mid, proj["subagent_id"], "go", json.dumps({"assignment_id": aid}), "{}", state, now, now, rjson, aid),
+            )
+            conn.execute(
+                "INSERT INTO async_delegations(delegation_id,origin_session,origin_ui_session_id,"
+                "parent_session_id,origin_session_id,state,dispatched_at,updated_at,delivery_state) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
+                (mid, "agentready:home", "agentready_home", "agentready_home", "agentready_home", state, now, now, dstate),
+            )
+
+    authority = SimpleNamespace(db=db, logical_owner=lambda sid: sid)
+    ref = SimpleNamespace(session_id="agentready_home")
+
+    def wake_state(mid):
+        payload = {"local_automation_v1": {
+            "owner": "agentready_home",
+            "identity": json.dumps(["async_delegation", mid, ""], separators=(",", ":")),
+        }}
+        return mailbox_wake_disposition(authority, ref, payload)
+
+    # Reading done-via-read directly suppresses only its completion; running & unread stay awake.
+    project_action(actor, "read", subagent_id=done_read["subagent_id"])
+    assert wake_state(done_read_mid) == "consumed"
+    assert wake_state(running_mid) is None
+    assert wake_state(done_list_mid) is None
+
+    # Listing summarizes done-via-list (and skips running worker).
+    project_action(actor, "list")
+    assert wake_state(done_list_mid) == "consumed"
+    assert wake_state(running_mid) is None
+
+    # Mark done-via-close unread again, then close assignment -> suppresses remaining terminal completion.
+    with _transaction() as conn:
+        conn.execute("UPDATE async_delegations SET delivery_state='delivered' WHERE delegation_id=?", (done_close_mid,))
+    assert wake_state(done_close_mid) is None
+    with AssignmentStore(actor) as astore:
+        astore.close(aid, outcome="done")
+    assert wake_state(done_close_mid) == "consumed"
+    assert wake_state(running_mid) is None

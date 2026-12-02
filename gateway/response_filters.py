@@ -6,6 +6,7 @@ not what should be persisted in conversation history.
 
 from __future__ import annotations
 
+import json
 import unicodedata
 from typing import Any, Optional
 
@@ -172,3 +173,38 @@ def is_partial_silence_marker(text: Any) -> bool:
         c and any(marker.startswith(c) for marker in LIVE_GATEWAY_SILENT_MARKERS)
         for c in _canonical_silence_candidates(text)
     )
+
+
+def hide_silent_turn_rows(db: Any, session_id: str, row_ids: Any) -> int:
+    """Mark a silent turn's committed transcript rows hidden/model-only in display views
+    while keeping ``active=1`` intact for LLM role alternation."""
+    ids = list(dict.fromkeys(int(r) for r in (row_ids or ()) if type(r) is int and r > 0))
+    if db is None or not session_id or not ids:
+        return 0
+    from agent.context_compressor import MODEL_ONLY_DISPLAY_METADATA_KEY
+
+    placeholders = ",".join("?" for _ in ids)
+
+    def _write(conn):
+        rows = conn.execute(
+            f"SELECT id, display_metadata FROM messages WHERE session_id = ? AND active = 1 AND id IN ({placeholders})",
+            (session_id, *ids),
+        ).fetchall()
+        updated = 0
+        for row in rows:
+            rid = row[0] if isinstance(row, tuple) else row["id"]
+            raw_meta = row[1] if isinstance(row, tuple) else row["display_metadata"]
+            try:
+                parsed = json.loads(raw_meta) if raw_meta else {}
+            except (ValueError, TypeError):
+                parsed = {}
+            meta = dict(parsed) if isinstance(parsed, dict) else {}
+            meta[MODEL_ONLY_DISPLAY_METADATA_KEY] = True
+            conn.execute(
+                "UPDATE messages SET display_kind = 'hidden', display_metadata = ? WHERE id = ?",
+                (json.dumps(meta, ensure_ascii=False), rid),
+            )
+            updated += 1
+        return updated
+
+    return db._execute_write(_write)

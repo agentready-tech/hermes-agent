@@ -105,12 +105,22 @@ def history_page(db, target, profile_home, *, before=None, limit=PAGE_LIMIT):
 
 
 def _has_message(row):
-    return (row.get('role') in {'user', 'assistant'}
+    if not (row.get('role') in {'user', 'assistant'}
             and row.get('display_kind') not in {'hidden', 'internal_notification'}
-            and (row.get('display_metadata') or {}).get('notification_category') != 'diagnostic'
-            and bool(str(row.get('text') or '').strip()
-                     or row.get('display_commentary') or row.get('attachments')
-                     or row.get('attachment_error')))
+            and (row.get('display_metadata') or {}).get('notification_category') != 'diagnostic'):
+        return False
+    has_body = bool(str(row.get('text') or '').strip()
+                    or row.get('display_commentary') or row.get('attachments')
+                    or row.get('attachment_error'))
+    if not has_body:
+        return False
+    if row.get('role') == 'assistant' and not (
+        row.get('display_commentary') or row.get('attachments') or row.get('attachment_error')
+    ):
+        from gateway.response_filters import is_intentional_silence_response
+        if is_intentional_silence_response(row.get('text')):
+            return False
+    return True
 
 
 async def rpc(connection, ref, params):

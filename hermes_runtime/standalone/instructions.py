@@ -112,7 +112,10 @@ MAIN_ASSIGNMENT_INSTRUCTIONS = (
     "When awaiting a user decision, set status='blocked' with blocker and unblock and ask clearly in this conversation. "
     "Close finished or cancelled work with op='close' (outcome='done'|'cancelled'), which stops linked timers.\n"
     "Speak directly to the user in your normal response: completions, cron wakes, and assignment results "
-    "deliver automatically through this shared conversation without checkpoints or special publication calls."
+    "deliver automatically through this shared conversation without checkpoints or special publication calls. "
+    "Always reply normally to direct human messages (for example, confirming an opened assignment or schedule); "
+    "use NO_REPLY only during background cron or duplicate completion wake turns when nothing new happened "
+    "or you already delivered the result."
 )
 
 

@@ -344,6 +344,23 @@ class AssignmentStore:
                 from tools.delegate_project_store import cancel_assignment_inputs
 
                 cancel_assignment_inputs(conn, cid)
+            msg_rows = conn.execute(
+                "SELECT message_id FROM delegated_project_messages WHERE assignment_id=? AND state NOT IN ('pending', 'running')",
+                (cid,),
+            ).fetchall()
+            done_ids = [r[0] for r in msg_rows if r and r[0]]
+            if done_ids and conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='async_delegations'"
+            ).fetchone():
+                placeholders = ",".join("?" for _ in done_ids)
+                conn.execute(
+                    f"""UPDATE async_delegations
+                           SET delivery_state='suppressed', updated_at=?, delivery_claim=NULL
+                         WHERE delegation_id IN ({placeholders})
+                           AND state NOT IN ('running', 'finalizing')
+                           AND delivery_state IN ('pending', 'delivered')""",
+                    (now, *done_ids),
+                )
             row = conn.execute(f"SELECT {', '.join(_COLUMNS)} FROM assignments WHERE assignment_id=?", (cid,)).fetchone()
         self._remove_cron_jobs(cid)
         return _row_to_dict(row)
