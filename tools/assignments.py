@@ -323,7 +323,7 @@ class AssignmentStore:
         updated = _row_to_dict(row)
         if status == "paused" and current["status"] != "paused":
             self._sync_cron_pause(cid, True)
-        elif current["status"] == "paused" and status in {"active", "waiting"}:
+        elif current["status"] in {"paused", "blocked"} and status in {"active", "waiting"}:
             self._sync_cron_pause(cid, False)
         return updated
 
@@ -340,10 +340,9 @@ class AssignmentStore:
                 "WHERE assignment_id=?",
                 (outcome, stage_val, now, now, cid),
             )
-            if outcome == "cancelled":
-                from tools.delegate_project_store import cancel_assignment_inputs
+            from tools.delegate_project_store import cancel_assignment_inputs
 
-                cancel_assignment_inputs(conn, cid)
+            cancel_assignment_inputs(conn, cid)
             msg_rows = conn.execute(
                 "SELECT message_id FROM delegated_project_messages WHERE assignment_id=? AND state NOT IN ('pending', 'running')",
                 (cid,),
@@ -454,9 +453,25 @@ def _handle_update(agent: Any, store: AssignmentStore, args: dict[str, Any]) -> 
             fields[key] = _text(args, key, limit=limit)
     if "status" in args and args["status"] is not None:
         fields["status"] = _text(args, "status", required=True, limit=64)
+    prev_status = store.get(aid)["status"]
     saved = store.update(aid, **fields)
     _touch(agent, saved["assignment_id"])
+    if prev_status in {"paused", "blocked"} and saved["status"] in {"active", "waiting"}:
+        _recover_held_inputs(agent, saved["assignment_id"])
     return {"success": True, "assignment": saved}
+
+
+def _recover_held_inputs(agent: Any, assignment_id: str) -> None:
+    """Start worker inputs the claim loop held while the assignment was paused or blocked."""
+    from tools.delegate_projects import recover_project_work
+
+    with _transaction() as conn:
+        rows = conn.execute(
+            "SELECT DISTINCT subagent_id FROM delegated_project_messages WHERE assignment_id=? AND state='pending'",
+            (assignment_id,),
+        ).fetchall()
+    if rows:
+        recover_project_work(agent, {row[0] for row in rows})
 
 
 def _handle_close(agent: Any, store: AssignmentStore, args: dict[str, Any]) -> dict[str, Any]:

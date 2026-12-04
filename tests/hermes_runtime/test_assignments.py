@@ -359,3 +359,186 @@ def test_read_and_closed_completions_dedupe_wakes(main_home):
         astore.close(aid, outcome="done")
     assert wake_state(done_close_mid) == "consumed"
     assert wake_state(running_mid) is None
+
+
+def _inline_workers(monkeypatch):
+    """Run project inputs inline with a canned completion; the claim/settle path stays real."""
+    from tools import delegate_projects
+
+    ran = []
+
+    def run(_parent, store, project, message, _child, text, *, sync_join=None):
+        ran.append(text)
+        result = {"status": "completed", "summary": "done: " + text, "subagent_id": project["subagent_id"],
+                  "session_id": project["session_id"], "message_id": message["message_id"]}
+        store.settle(project, message, result, sync_join=sync_join)
+        return result
+
+    monkeypatch.setattr(delegate_projects, "_origin", lambda: {"wake": False})
+    monkeypatch.setattr(delegate_projects, "_build_child",
+                        lambda _p, _s, _proj, message: (SimpleNamespace(close=lambda: None), message["content"]))
+    monkeypatch.setattr(delegate_projects, "_run", run)
+    return ran
+
+
+def _block(actor, aid):
+    with AssignmentStore(actor) as astore:
+        return astore.update(aid, status="blocked", blocker="Need the partner key", unblock="User sends the key")
+
+
+def _pending_rows(aid):
+    with _transaction() as conn:
+        return conn.execute(
+            "SELECT COUNT(*) FROM delegated_project_messages WHERE assignment_id=? AND state='pending'", (aid,),
+        ).fetchone()[0]
+
+
+@pytest.mark.parametrize("route", ["explicit", "project_fallback"])
+def test_send_to_blocked_assignment_reactivates_and_runs(main_home, monkeypatch, route):
+    _, db = main_home
+    actor = _actor(db)
+    ran = _inline_workers(monkeypatch)
+    with AssignmentStore(actor) as astore:
+        aid = astore.open(title="Slotegrator webhook", goal="Fix webhook retries")["assignment_id"]
+    spawned = project_action(actor, "spawn", tasks=[{"goal": "Inspect webhook", "project": "slot"}], assignment_id=aid)
+    sub = spawned["projects"][0]["subagent_id"]
+    _block(actor, aid)
+
+    explicit = aid if route == "explicit" else None
+    sent = project_action(actor, "send", subagent_id=sub, message="Here is the key", assignment_id=explicit)
+
+    entry = sent["projects"][0]
+    assert entry["assignment_id"] == aid
+    assert entry["status"] == "completed" and "pending_reason" not in entry
+    assert ran[-1] == "Here is the key"
+    with AssignmentStore(actor) as astore:
+        saved = astore.get(aid)
+    assert (saved["status"], saved["blocker"], saved["unblock"]) == ("active", "", "")
+
+
+@pytest.mark.parametrize("status", ["blocked", "waiting"])
+def test_spawn_on_blocked_or_waiting_assignment_reactivates_and_runs(main_home, monkeypatch, status):
+    _, db = main_home
+    actor = _actor(db)
+    ran = _inline_workers(monkeypatch)
+    with AssignmentStore(actor) as astore:
+        aid = astore.open(title="Partner logs", goal="Summarize errors")["assignment_id"]
+        astore.update(aid, status=status, blocker="x", unblock="y")
+
+    spawned = project_action(actor, "spawn", tasks=[{"goal": "Fetch logs", "project": "logs"}], assignment_id=aid)
+
+    assert spawned["projects"][0]["status"] == "completed"
+    assert ran == ["Fetch logs"]
+    with AssignmentStore(actor) as astore:
+        assert astore.get(aid)["status"] == "active"
+
+
+def test_paused_assignment_rejects_spawn_and_send_without_queueing(main_home, monkeypatch):
+    _, db = main_home
+    actor = _actor(db)
+    _inline_workers(monkeypatch)
+    with AssignmentStore(actor) as astore:
+        aid = astore.open(title="Paused work", goal="Hold")["assignment_id"]
+    sub = project_action(actor, "spawn", tasks=[{"goal": "First", "project": "p"}], assignment_id=aid)["projects"][0]["subagent_id"]
+    with AssignmentStore(actor) as astore:
+        astore.pause(aid)
+
+    with pytest.raises(ValueError, match="paused"):
+        project_action(actor, "spawn", tasks=[{"goal": "Second", "project": "q"}], assignment_id=aid)
+    with pytest.raises(ValueError, match="paused"):
+        project_action(actor, "send", subagent_id=sub, message="More")
+    assert _pending_rows(aid) == 0
+    with AssignmentStore(actor) as astore:
+        assert astore.get(aid)["status"] == "paused"
+
+
+def test_invalid_spawn_or_send_leaves_blocked_assignment_blocked(main_home, monkeypatch):
+    _, db = main_home
+    actor = _actor(db)
+    _inline_workers(monkeypatch)
+    with AssignmentStore(actor) as astore:
+        aid = astore.open(title="Blocked", goal="Wait for user")["assignment_id"]
+    sub = project_action(actor, "spawn", tasks=[{"goal": "First", "project": "p"}], assignment_id=aid)["projects"][0]["subagent_id"]
+    _block(actor, aid)
+
+    with pytest.raises(ValueError, match="nonempty goal"):
+        project_action(actor, "spawn", tasks=[{"goal": "  "}], assignment_id=aid)
+    with pytest.raises(ValueError, match="nonempty project message"):
+        project_action(actor, "send", subagent_id=sub, message="  ", assignment_id=aid)
+    with AssignmentStore(actor) as astore:
+        saved = astore.get(aid)
+    assert (saved["status"], saved["blocker"]) == ("blocked", "Need the partner key")
+
+
+def test_unclaimed_input_reports_pending_reason_and_warns(main_home, monkeypatch, caplog):
+    from tools import delegate_tool_registry
+
+    _, db = main_home
+    actor = _actor(db)
+    _inline_workers(monkeypatch)
+    sub = project_action(actor, "spawn", tasks=[{"goal": "First", "project": "busy"}])["projects"][0]["subagent_id"]
+    with _transaction() as conn:
+        conn.execute("UPDATE delegated_project_messages SET state='running',owner_pid=NULL WHERE subagent_id=?", (sub,))
+    monkeypatch.setattr("tools.delegate_project_store._owner_liveness", lambda: (lambda *_: True))
+
+    with caplog.at_level("WARNING", logger="tools.delegate_projects"):
+        busy = project_action(actor, "send", subagent_id=sub, message="Second")["projects"][0]
+    assert (busy["status"], busy["pending_reason"]) == ("pending", "subagent_busy")
+    assert any("subagent_busy" in r.getMessage() and busy["message_id"] in r.getMessage() for r in caplog.records)
+
+    monkeypatch.setattr(delegate_tool_registry, "_spawn_paused", True)
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="tools.delegate_projects"):
+        paused = project_action(actor, "spawn", tasks=[{"goal": "Other", "project": "idle"}])["projects"][0]
+    assert (paused["status"], paused["pending_reason"]) == ("pending", "spawn_paused")
+    assert any("spawn_paused" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize("held", ["blocked", "paused"])
+def test_resuming_held_assignment_starts_pending_inputs_and_cron(main_home, monkeypatch, held):
+    from cron import jobs as cron_jobs
+    from tools.cronjob_tools import cronjob
+
+    _, db = main_home
+    actor = _actor(db)
+    ran = _inline_workers(monkeypatch)
+    with AssignmentStore(actor) as astore:
+        aid = astore.open(title="Held", goal="Resume later")["assignment_id"]
+        astore.update(aid, status=held)
+    job_id = json.loads(cronjob(action="create", assignment_id=aid, schedule="every 15m", prompt="Poll"))["job_id"]
+    cron_jobs.set_assignment_jobs_paused(aid, True)
+    with ProjectStore(actor) as pstore:
+        worker = pstore.create("held-worker", "Work", None, assignment_id=aid)
+        mid = pstore.enqueue(worker, "Held input", {"wake": False}, assignment_id=aid)
+
+    res = json.loads(dispatch(actor, {"action": "assignment", "op": "update", "assignment_id": aid, "status": "active"}))
+
+    assert res["success"] is True
+    assert ran == ["Held input"]
+    with ProjectStore(actor) as pstore:
+        assert pstore.message(mid)["state"] == "completed"
+    assert cron_jobs.get_job(job_id)["enabled"] is True
+
+
+def test_close_done_cancels_only_this_assignments_pending_inputs(main_home):
+    _, db = main_home
+    actor = _actor(db)
+    with AssignmentStore(actor) as astore:
+        aid = astore.open(title="Closing", goal="Finish")["assignment_id"]
+        other = astore.open(title="Other", goal="Keep going")["assignment_id"]
+    with ProjectStore(actor) as pstore:
+        worker = pstore.create("closing-worker", "Work", None, assignment_id=aid)
+        pending = pstore.enqueue(worker, "Late input", {"wake": False}, assignment_id=aid)
+        finished = pstore.enqueue(worker, "Done input", {"wake": False}, assignment_id=aid)
+        sibling = pstore.create("other-worker", "Work", None, assignment_id=other)
+        kept = pstore.enqueue(sibling, "Other input", {"wake": False}, assignment_id=other)
+    with _transaction() as conn:
+        conn.execute("UPDATE delegated_project_messages SET state='completed' WHERE message_id=?", (finished,))
+
+    with AssignmentStore(actor) as astore:
+        astore.close(aid, outcome="done")
+
+    with ProjectStore(actor) as pstore:
+        assert pstore.message(pending)["state"] == "cancelled"
+        assert pstore.message(finished)["state"] == "completed"
+        assert pstore.message(kept)["state"] == "pending"
