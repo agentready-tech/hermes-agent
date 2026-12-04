@@ -18,6 +18,14 @@ then the physical session id — normalized through ``_cache_scope_from_session_
 one job share a scope. Auxiliary calls (compression, titles, vision, MoA) have no session handle and
 resolve the ambient value, so they stay on the conversation's backend too (#70820).
 
+* ``X-AgentSee-Session-Id`` — always sent to the profile's managed AgentSee inference address
+  (``{autonomous.panel.url}/app/api/agents/{environment_id}/inference/v1``, served by the AgentSee
+  inference proxy). The proxy keeps one upstream session per BRANCH, so the
+  value is namespaced: ``main:<conversation key>`` for the main chat, ``subagent:<subagent_id>`` for a
+  delegated child of any depth (stable across tool calls, compaction and project resume), and an
+  ephemeral ``oneshot:<uuid>`` for calls without any session context. It replaces the generic
+  custom-provider header for that URL, whose shared root would merge a parent and its subagents.
+
 Every request — main turn on any transport, auxiliary calls — goes through
 :func:`merge_session_affinity_headers` so the headers cannot drift per code path.
 """
@@ -128,6 +136,26 @@ def custom_provider_session_affinity_headers(
     return {header: key} if key else {}
 
 
+def agentsee_session_id(session_id: Optional[str] = None) -> str:
+    """The branch identity the AgentSee inference proxy routes on (see module docstring)."""
+    from agent.portal_tags import get_subagent_scope
+
+    subagent = get_subagent_scope()
+    if subagent:
+        return f"subagent:{subagent}"
+    key = resolve_affinity_key(session_id)
+    return f"main:{key}" if key else f"oneshot:{uuid.uuid4()}"
+
+
+def agentsee_session_headers(base_url: Optional[str], session_id: Optional[str] = None) -> dict[str, str]:
+    """Return ``{"X-AgentSee-Session-Id": <branch>}`` for the profile's managed inference URL, else ``{}``."""
+    from providers.opencode_go import MANAGED_SESSION_HEADER, is_managed_inference_endpoint
+
+    if not is_managed_inference_endpoint(base_url):
+        return {}
+    return {MANAGED_SESSION_HEADER: agentsee_session_id(session_id)}
+
+
 def merge_session_affinity_headers(
     kwargs: dict[str, Any],
     provider: Optional[str],
@@ -140,7 +168,8 @@ def merge_session_affinity_headers(
     Targets with neither source configured are left untouched.
     """
     headers = opencode_session_headers(provider, base_url, session_id)
-    headers.update(custom_provider_session_affinity_headers(base_url, session_id))
+    managed = agentsee_session_headers(base_url, session_id)
+    headers.update(managed or custom_provider_session_affinity_headers(base_url, session_id))
     if headers:
         existing = kwargs.get("extra_headers")
         merged = dict(existing) if isinstance(existing, dict) else {}
