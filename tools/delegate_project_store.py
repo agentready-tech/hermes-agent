@@ -350,6 +350,15 @@ class ProjectStore:
             conn.execute("UPDATE delegated_projects SET instruction=COALESCE(instruction,?) WHERE subagent_id=?", (proposed, subagent_id))
             return conn.execute("SELECT instruction FROM delegated_projects WHERE subagent_id=?", (subagent_id,)).fetchone()[0]
 
+    def existing_message_id(self, subagent_id, event_key):
+        """The input already accepted under this idempotency key, if any."""
+        if event_key is None:
+            return None
+        with self.db._read_ctx() as conn:
+            row = conn.execute("SELECT message_id FROM delegated_project_messages WHERE subagent_id=? AND event_key=?",
+                               (subagent_id, event_key)).fetchone()
+        return row[0] if row else None
+
     def pending_reason(self, message):
         """Name the durable state that kept a pending input from being claimed."""
         with _transaction() as conn:

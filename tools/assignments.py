@@ -457,21 +457,26 @@ def _handle_update(agent: Any, store: AssignmentStore, args: dict[str, Any]) -> 
     saved = store.update(aid, **fields)
     _touch(agent, saved["assignment_id"])
     if prev_status in {"paused", "blocked"} and saved["status"] in {"active", "waiting"}:
-        _recover_held_inputs(agent, saved["assignment_id"])
+        _recover_held_inputs(agent, store, saved["assignment_id"])
     return {"success": True, "assignment": saved}
 
 
-def _recover_held_inputs(agent: Any, assignment_id: str) -> None:
-    """Start worker inputs the claim loop held while the assignment was paused or blocked."""
+def _recover_held_inputs(agent: Any, store: AssignmentStore, assignment_id: str) -> None:
+    """Start worker inputs the claim loop held while the assignment was paused or blocked.
+
+    Best effort: the status update is already committed, and inputs stay saved for the next
+    turn's recovery. Like the turn-start recovery, inputs without a wake route run inline here."""
     from tools.delegate_projects import recover_project_work
 
-    with _transaction() as conn:
-        rows = conn.execute(
+    try:
+        rows = store.db._read_all(
             "SELECT DISTINCT subagent_id FROM delegated_project_messages WHERE assignment_id=? AND state='pending'",
             (assignment_id,),
-        ).fetchall()
-    if rows:
-        recover_project_work(agent, {row[0] for row in rows})
+        )
+        if rows:
+            recover_project_work(agent, {row[0] for row in rows})
+    except sqlite3.Error:
+        logger.warning("Could not start held inputs for assignment %s", assignment_id, exc_info=True)
 
 
 def _handle_close(agent: Any, store: AssignmentStore, args: dict[str, Any]) -> dict[str, Any]:

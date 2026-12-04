@@ -376,7 +376,7 @@ def _inline_workers(monkeypatch):
 
     monkeypatch.setattr(delegate_projects, "_origin", lambda: {"wake": False})
     monkeypatch.setattr(delegate_projects, "_build_child",
-                        lambda _p, _s, _proj, message: (SimpleNamespace(close=lambda: None), message["content"]))
+                        lambda _p, _s, _proj, message: (SimpleNamespace(close=lambda: None, model=None), message["content"]))
     monkeypatch.setattr(delegate_projects, "_run", run)
     return ran
 
@@ -542,3 +542,128 @@ def test_close_done_cancels_only_this_assignments_pending_inputs(main_home):
         assert pstore.message(pending)["state"] == "cancelled"
         assert pstore.message(finished)["state"] == "completed"
         assert pstore.message(kept)["state"] == "pending"
+
+
+def test_rejected_dispatch_reports_its_error_as_pending_reason(main_home, monkeypatch, caplog):
+    from tools import delegate_projects
+
+    _, db = main_home
+    actor = _actor(db)
+    _inline_workers(monkeypatch)
+    error = "Async delegation capacity reached (3)"
+    monkeypatch.setattr(delegate_projects, "_dispatch_origin", lambda _parent, _background: {"wake": True})
+    monkeypatch.setattr("tools.async_delegation.dispatch_async_delegation",
+                        lambda **_kw: {"status": "rejected", "error": error})
+
+    with caplog.at_level("WARNING", logger="tools.delegate_projects"):
+        entry = project_action(actor, "spawn", tasks=[{"goal": "Busy pool", "project": "pool"}])["projects"][0]
+
+    assert (entry["status"], entry["pending_reason"]) == ("pending", error)
+    assert any(error in r.getMessage() for r in caplog.records)
+
+
+def test_replayed_send_or_spawn_keeps_blocked_assignment_blocked(main_home, monkeypatch):
+    _, db = main_home
+    actor = _actor(db)
+    _inline_workers(monkeypatch)
+    with AssignmentStore(actor) as astore:
+        aid = astore.open(title="Replay", goal="Retry safely")["assignment_id"]
+    task = {"goal": "Inspect webhook", "project": "replay"}
+    first = project_action(actor, "spawn", tasks=[task], assignment_id=aid)["projects"][0]
+    sent = project_action(actor, "send", subagent_id=first["subagent_id"], message="Go", event_id="evt-1")["projects"][0]
+    _block(actor, aid)
+
+    assert project_action(actor, "spawn", tasks=[task], assignment_id=aid)["projects"][0]["message_id"] == first["message_id"]
+    replay = project_action(actor, "send", subagent_id=first["subagent_id"], message="Go", event_id="evt-1")
+    assert replay["projects"][0]["message_id"] == sent["message_id"]
+    with AssignmentStore(actor) as astore:
+        saved = astore.get(aid)
+    assert (saved["status"], saved["blocker"], saved["unblock"]) == ("blocked", "Need the partner key", "User sends the key")
+
+
+def test_send_to_archived_project_leaves_blocked_assignment_blocked(main_home, monkeypatch):
+    _, db = main_home
+    actor = _actor(db)
+    _inline_workers(monkeypatch)
+    with AssignmentStore(actor) as astore:
+        aid = astore.open(title="Archived worker", goal="Wait")["assignment_id"]
+    sub = project_action(actor, "spawn", tasks=[{"goal": "First", "project": "old"}], assignment_id=aid)["projects"][0]["subagent_id"]
+    project_action(actor, "archive", subagent_id=sub)
+    _block(actor, aid)
+
+    with pytest.raises(ValueError, match="archived"):
+        project_action(actor, "send", subagent_id=sub, message="More", assignment_id=aid)
+    with AssignmentStore(actor) as astore:
+        assert astore.get(aid)["status"] == "blocked"
+
+
+@pytest.mark.parametrize("held", ["blocked", "paused"])
+def test_nested_subagent_work_never_changes_held_assignment(main_home, monkeypatch, held):
+    _, db = main_home
+    actor = _actor(db)
+    _inline_workers(monkeypatch)
+    with AssignmentStore(actor) as astore:
+        aid = astore.open(title="Nested", goal="Parent decides")["assignment_id"]
+        astore.update(aid, status=held)
+    child = _actor(db, session_id="child-worker", platform="subagent", _delegate_depth=1, _assignment_id=aid)
+
+    entry = project_action(child, "spawn", tasks=[{"goal": "Child work", "project": "nested"}])["projects"][0]
+
+    assert (entry["status"], entry["pending_reason"]) == ("pending", "assignment_paused")
+    with AssignmentStore(actor) as astore:
+        assert astore.get(aid)["status"] == held
+
+
+def test_unblocking_resumes_only_assignment_paused_cron_jobs(main_home):
+    from cron import jobs as cron_jobs
+    from tools.cronjob_tools import cronjob
+
+    _, db = main_home
+    actor = _actor(db)
+    with AssignmentStore(actor) as astore:
+        aid = astore.open(title="Timers", goal="Poll")["assignment_id"]
+    manual = json.loads(cronjob(action="create", assignment_id=aid, schedule="every 15m", prompt="Manual"))["job_id"]
+    auto = json.loads(cronjob(action="create", assignment_id=aid, schedule="every 15m", prompt="Auto"))["job_id"]
+    cron_jobs.pause_job(manual, reason="user asked")
+    cron_jobs.set_assignment_jobs_paused(aid, True)
+    _block(actor, aid)
+
+    dispatch(actor, {"action": "assignment", "op": "update", "assignment_id": aid, "status": "active"})
+
+    assert cron_jobs.is_job_runnable(cron_jobs.get_job(auto)) is True
+    assert cron_jobs.is_job_runnable(cron_jobs.get_job(manual)) is False
+
+
+def test_legacy_project_id_resume_starts_held_inputs(main_home, monkeypatch):
+    _, db = main_home
+    actor = _actor(db)
+    ran = _inline_workers(monkeypatch)
+    with AssignmentStore(actor) as astore:
+        aid = astore.open(title="Legacy", goal="Old id")["assignment_id"]
+    _block(actor, aid)
+    with ProjectStore(actor) as pstore:
+        worker = pstore.create("legacy-worker", "Work", None, assignment_id=aid)
+        pstore.enqueue(worker, "Held legacy input", {"wake": False}, assignment_id=aid)
+
+    legacy = "project-" + aid.removeprefix("asgn-")
+    res = json.loads(dispatch(actor, {"action": "assignment", "op": "update", "assignment_id": legacy, "status": "active"}))
+
+    assert res["assignment"]["status"] == "active"
+    assert ran == ["Held legacy input"]
+
+
+def test_pending_reason_names_paused_and_archived_workers(main_home, monkeypatch):
+    _, db = main_home
+    actor = _actor(db)
+    _inline_workers(monkeypatch)
+    sub = project_action(actor, "spawn", tasks=[{"goal": "First", "project": "stopped"}])["projects"][0]["subagent_id"]
+    project_action(actor, "stop", subagent_id=sub)
+
+    entry = project_action(actor, "spawn", tasks=[{"goal": "Again", "project": "stopped"}])["projects"][0]
+    assert (entry["status"], entry["pending_reason"]) == ("pending", "subagent_paused")
+
+    with ProjectStore(actor) as pstore:
+        receipt = pstore.message(entry["message_id"])
+        with _transaction() as conn:
+            conn.execute("UPDATE delegated_projects SET archived=1 WHERE subagent_id=?", (sub,))
+        assert pstore.pending_reason(receipt) == "subagent_archived"
