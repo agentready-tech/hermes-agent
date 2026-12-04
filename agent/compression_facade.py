@@ -255,17 +255,18 @@ class CompressionFacadeMixin:
         reset_context_compression_timeout_outcome(self)
         from agent.portal_tags import (
             get_affinity_scope, get_conversation_context, reset_affinity_scope, reset_conversation_context,
-            set_affinity_scope, set_conversation_context,
+            reset_subagent_scope, set_affinity_scope, set_conversation_context, set_subagent_scope,
         )
         from agent.prompt_cache_scope import declared_conversation_scope_safe
         # Out-of-turn compaction (/compact, gateway /compress, partial head compression) runs outside
         # run_conversation's ambient scope; publish the root as a fallback so the summarizer's call carries
         # the conversation tag. No-op for in-turn callers. Same for the ROUTING scope when declared.
-        token = None
+        token = subagent_token = None
         if get_conversation_context() is None:
             root = self._conversation_root_id()
             if root:
                 token = set_conversation_context(root)
+            subagent_token = set_subagent_scope(getattr(self, "_subagent_id", None))
         # Initialized alongside `token`: the turn-lease timeout/interrupt early returns leave the try block
         # before set_affinity_scope() runs, and the finally reads this name unconditionally
         # (UnboundLocalError otherwise — the 4 red cross-process lease tests on PR #97158).
@@ -337,3 +338,5 @@ class CompressionFacadeMixin:
                 reset_conversation_context(token)
             if affinity_token is not None:
                 reset_affinity_scope(affinity_token)
+            if subagent_token is not None:
+                reset_subagent_scope(subagent_token)
