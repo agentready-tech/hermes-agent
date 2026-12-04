@@ -29,6 +29,12 @@ _conversation_id: ContextVar[Optional[str]] = ContextVar("nous_portal_conversati
 _affinity_scope: ContextVar[Optional[str]] = ContextVar("hermes_affinity_scope", default=None)
 
 
+# Ambient delegated-branch identity: the running subagent's own ``subagent_id`` (None on the main
+# chat). Conversation root and affinity scope are shared by a whole delegate tree; a router that
+# keeps one upstream session per branch (the AgentSee inference proxy) needs the branch itself.
+_subagent_scope: ContextVar[Optional[str]] = ContextVar("hermes_subagent_scope", default=None)
+
+
 def _reset_var(var: ContextVar, token) -> None:
     """Reset ``var``; a token from another Context (reset on a different thread)
     falls back to clearing rather than raising in cleanup paths."""
@@ -50,6 +56,19 @@ def reset_affinity_scope(token) -> None:
 
 def get_affinity_scope() -> Optional[str]:
     return _affinity_scope.get()
+
+
+def set_subagent_scope(subagent_id: Optional[str]):
+    """Publish the running branch's ``subagent_id`` (None for the main chat); returns the token."""
+    return _subagent_scope.set(subagent_id if isinstance(subagent_id, str) and subagent_id else None)
+
+
+def reset_subagent_scope(token) -> None:
+    _reset_var(_subagent_scope, token)
+
+
+def get_subagent_scope() -> Optional[str]:
+    return _subagent_scope.get()
 
 
 def set_conversation_context(conversation_id: Optional[str]):

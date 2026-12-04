@@ -9,6 +9,8 @@ CAPABILITY = "opencode-go-v1"
 RUNTIME_SOURCE = "panel-opencode-go"
 _MODEL_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._/\[\]:-]{0,159}")
 _API_KEY = re.compile(r"[!-~]{1,4096}")
+# The AgentSee inference proxy behind the managed Panel address routes each conversation branch on this header.
+MANAGED_SESSION_HEADER = "X-AgentSee-Session-Id"
 
 
 class PanelGoCredentialError(ValueError):
@@ -34,13 +36,32 @@ def panel_managed_inference(config: dict) -> dict | None:
     return route if isinstance(route, dict) and route else None
 
 
-def managed_panel_route(config: dict) -> dict | None:
+def managed_inference_base_url(config: dict) -> str | None:
+    """The profile's own managed inference address, ``{panel}/app/api/agents/{environment}/inference/v1``."""
     panel = panel_settings(config)
     url, environment = panel.get("url"), panel.get("environment_id")
     if not isinstance(url, str) or not url.strip() or not isinstance(environment, str) or not environment:
         return None
-    route = panel.get("managed_inference") or config.get("model")
-    expected = f"{url.rstrip('/')}/app/api/agents/{environment}/inference/v1"
+    return f"{url.rstrip('/')}/app/api/agents/{environment}/inference/v1"
+
+
+def is_managed_inference_endpoint(base_url: str | None, config: dict | None = None) -> bool:
+    """True when *base_url* is this profile's managed inference address."""
+    if not base_url:
+        return False
+    if config is None:
+        from hermes_cli.config import load_config_readonly
+
+        config = load_config_readonly()
+    expected = managed_inference_base_url(config)
+    return expected is not None and str(base_url).rstrip("/") == expected
+
+
+def managed_panel_route(config: dict) -> dict | None:
+    expected = managed_inference_base_url(config)
+    if expected is None:
+        return None
+    route = panel_settings(config).get("managed_inference") or config.get("model")
     if (isinstance(route, dict) and route.get("provider") == "custom" and route.get("base_url") == expected
             and route.get("key_env") == "AGENTSEE_INFERENCE_KEY" and valid_model_id(route.get("default"))):
         return route

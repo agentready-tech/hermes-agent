@@ -80,8 +80,8 @@ class TurnFacadeMixin:
         from agent.auxiliary_client import scoped_runtime_main
         from agent.conversation_loop import run_conversation
         from agent.portal_tags import (
-            reset_affinity_scope, reset_conversation_context, set_affinity_scope,
-            set_conversation_context,
+            reset_affinity_scope, reset_conversation_context, reset_subagent_scope, set_affinity_scope,
+            set_conversation_context, set_subagent_scope,
         )
         from agent.prompt_cache_scope import declared_conversation_scope_safe
         from agent.relay_cwd import resolve_relay_scope_cwds
@@ -109,7 +109,7 @@ class TurnFacadeMixin:
         relay_lease = relay_turn = lease = None
         # Scope tokens start None: early returns leave the try before the set_*() calls and
         # the finally resets each one unconditionally.
-        token = affinity_token = acct_token = None
+        token = affinity_token = acct_token = subagent_token = None
         task_started = task_finished = False
         relay_outcome = "failed"
 
@@ -168,6 +168,8 @@ class TurnFacadeMixin:
             # affinity scope falls back to it; accounting handles route aux usage to the session.
             token = set_conversation_context(self._conversation_root_id())
             affinity_token = set_affinity_scope(declared_conversation_scope_safe(self))
+            # Each delegated branch keeps its own identity even though it shares the root above.
+            subagent_token = set_subagent_scope(getattr(self, "_subagent_id", None))
             # Publish the session accounting handles the same way so auxiliary calls record their token
             # usage into session_model_usage (task dimension) — the fix for aux spend being invisible in
             # analytics (issue #23270).
@@ -252,6 +254,8 @@ class TurnFacadeMixin:
                         reset_conversation_context(token)
                     if affinity_token is not None:
                         reset_affinity_scope(affinity_token)
+                    if subagent_token is not None:
+                        reset_subagent_scope(subagent_token)
                     # Balance note_turn_started so the idle queue's live-turn count cannot leak.
                     with suppress(Exception):
                         _review_queue.note_turn_finished()
