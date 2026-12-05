@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "defaultRuntimeVersion": "2026.12.2.1",
+  "defaultRuntimeVersion": "2026.12.5.1",
   "versions": {
     "af0266796d58-mail-replies": {
       "image": "ghcr.io/agentready-tech/agentsee-hermes-kubernetes@sha256:e2abde50c28c20919210f766546a0857f4620f077a476433ee14d558718da7ef",
@@ -5695,6 +5695,43 @@
         "releaseRegressionTestsPassed": 354
       },
       "description": "Replace the Goal/ExternalWait stack with Clean Assignments: asgn- IDs, active status, assignment mail and Panel queue.",
+      "sandboxImage": "ghcr.io/agentready-tech/agentsee-sandbox@sha256:d2fcb117ec8673d601a01804941ce3b34974d91a12f4434129e45a48145bc6a2",
+      "publisherRecipe": "agentready-tech/AgentReady:.github/workflows/agentsee-hermes-release.yml"
+    },
+    "2026.12.5.1": {
+      "image": "ghcr.io/agentready-tech/agentsee-hermes-runtime@sha256:41290ecd4d92a67a0d0b7eb46bb47a571fd563daea4d1dcdba5823aff436b6f1",
+      "tag": "ghcr.io/agentready-tech/agentsee-hermes-runtime:2026.12.5.1",
+      "configDigest": "sha256:adc38f7506d4fa466376eb17fa61b5b4fa414e799a010427066492a4c39745e9",
+      "platform": "linux/amd64",
+      "sourceRevision": "2aef8f45f2dc3fc742e0f9a50be82e6ce636180f",
+      "runtimePolicy": "shared-per-worker",
+      "distribution": {
+        "registryImage": "ghcr.io/agentready-tech/agentsee-hermes-runtime@sha256:41290ecd4d92a67a0d0b7eb46bb47a571fd563daea4d1dcdba5823aff436b6f1",
+        "registryTag": "ghcr.io/agentready-tech/agentsee-hermes-runtime:2026.12.5.1",
+        "digest": "sha256:41290ecd4d92a67a0d0b7eb46bb47a571fd563daea4d1dcdba5823aff436b6f1",
+        "configDigest": "sha256:adc38f7506d4fa466376eb17fa61b5b4fa414e799a010427066492a4c39745e9",
+        "sourceRevision": "2aef8f45f2dc3fc742e0f9a50be82e6ce636180f",
+        "sourceRepository": "agentready-tech/hermes-agent",
+        "packagePublisherRepository": "agentready-tech/AgentReady",
+        "private": true,
+        "packageVisibility": "private",
+        "pullVerified": true,
+        "runtimePolicy": "shared-per-worker",
+        "fullSourceBuild": true,
+        "workflowRunId": 47493453337,
+        "workflowAttempt": 1,
+        "delivery": "kubernetes-native-ghcr-pull",
+        "ordinaryRolloutReadiness": true,
+        "productionTestsPerformed": false,
+        "previousRuntimeImage": "ghcr.io/agentready-tech/agentsee-hermes-runtime@sha256:9b8abddb7fd70046ba8773d96702fd0eb005a4e327ad51749436120ebc374f52",
+        "deployRunId": 47494642170
+      },
+      "validation": {
+        "runtimeReady": true,
+        "futureDefaultConfigured": true,
+        "releaseRegressionTestsPassed": 372
+      },
+      "description": "Auto-activate blocked assignments when a worker is dispatched and report pending_reason, so a reply after user input resumes without a manual status flip.",
       "sandboxImage": "ghcr.io/agentready-tech/agentsee-sandbox@sha256:d2fcb117ec8673d601a01804941ce3b34974d91a12f4434129e45a48145bc6a2",
       "publisherRecipe": "agentready-tech/AgentReady:.github/workflows/agentsee-hermes-release.yml"
     }
