@@ -307,6 +307,7 @@ def _recover_project(parent, store, project, *, sync_join=None):
             if handle["status"] != "dispatched":
                 child.close()
                 store.release(message)
+                handle = {**handle, "message_id": message["message_id"]}
             outcomes.append(handle)
             break
         result = _run(parent, store, project, message, child, text, sync_join=sync_join)
@@ -333,7 +334,7 @@ def _resolve_assignment_id(parent, assignment_id, *, fallback=None):
     raw = assignment_id if assignment_id is not None else (getattr(parent, "_assignment_id", None) or fallback)
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         return None
-    from tools.assignments import OPEN_STATUSES, AssignmentStore, canonical_assignment_id, is_assignment_id, owns_main
+    from tools.assignments import TERMINAL_STATUSES, AssignmentStore, canonical_assignment_id, is_assignment_id, owns_main
 
     cid = canonical_assignment_id(raw.strip() if isinstance(raw, str) else raw)
     if not is_assignment_id(cid):
@@ -341,9 +342,30 @@ def _resolve_assignment_id(parent, assignment_id, *, fallback=None):
     if owns_main(parent):
         with AssignmentStore(parent) as astore:
             asgn = astore.get(cid)
-        if asgn["status"] not in OPEN_STATUSES:
+        if asgn["status"] in TERMINAL_STATUSES:
             raise ValueError(f"Assignment {cid} is {asgn['status']} and cannot accept new work")
+        if asgn["status"] == "paused":
+            raise ValueError(
+                f"Assignment {cid} is paused; resume it with action='assignment', op='update', "
+                "status='active' before spawning or messaging workers"
+            )
     return cid
+
+
+def _activate_assignment(parent, assignment_id):
+    """Explicit new work on a blocked/waiting assignment is the parent's decision to continue it.
+
+    Called only after the spawn/send arguments are validated, so a rejected call never
+    mutates the assignment; without it the claim loop would hold the input forever."""
+    from tools.assignments import AssignmentStore, _touch, owns_main
+
+    if not assignment_id or not owns_main(parent):
+        return
+    with AssignmentStore(parent) as astore:
+        if astore.get(assignment_id)["status"] not in ("blocked", "waiting"):
+            return
+        astore.update(assignment_id, status="active")
+    _touch(parent, assignment_id)
 
 
 def _touch_parent_assignment(parent, assignment_id):
@@ -392,6 +414,70 @@ def _spawn_keys(store, tasks):
     return keys
 
 
+def _spawn_seed(aid, task):
+    text = task["goal"] + ("\n\n" + task["context"] if task.get("context") else "")
+    options = {k: task[k] for k in ("images", "output_schema") if task.get(k) is not None}
+    stable = [aid, text, options] if aid else [text, options]
+    return text, options, "spawn:" + hashlib.sha256(json.dumps(stable, sort_keys=True).encode()).hexdigest()
+
+
+def _enqueue_spawn(parent, store, tasks, origin, assignment_id):
+    from tools.delegate_tool_progress import _resolve_workspace_hint
+
+    aid = _resolve_assignment_id(parent, assignment_id)
+    keys = _spawn_keys(store, tasks)
+    plans = [(task, key, *_spawn_seed(aid, task)) for task, key in zip(tasks, keys, strict=True)]
+    existing = {p["project_key"]: p["subagent_id"] for p in store.projects()}
+    # A replayed identical spawn adds no work, so it must not unblock the assignment.
+    if any(key not in existing or store.existing_message_id(existing[key], seed) is None
+           for _, key, _, _, seed in plans):
+        _activate_assignment(parent, aid)
+    entries = []
+    for task, key, text, options, seed in plans:
+        project = store.create(key, task["goal"], task.get("context"), _resolve_workspace_hint(parent),
+                               assignment_id=aid)
+        mid = store.enqueue(project, text, origin, seed, options, assignment_id=aid)
+        entries.append({"subagent_id": project["subagent_id"], "session_id": project["session_id"],
+                        "project": project["project_key"], "message_id": mid, "assignment_id": aid})
+    _touch_parent_assignment(parent, aid)
+    return entries
+
+
+def _enqueue_send(parent, store, subagent_id, message, origin, event_id, assignment_id):
+    project = store.get(subagent_id)
+    aid = _resolve_assignment_id(parent, assignment_id, fallback=project.get("assignment_id"))
+    if not isinstance(message, str) or not message.strip():
+        raise ValueError("A nonempty project message is required")
+    if project["archived"]:
+        raise ValueError("Project is archived")
+    # A retried event_id is the same input: report it without unblocking or unpausing anything.
+    mid = store.existing_message_id(subagent_id, event_id)
+    if mid is None:
+        _activate_assignment(parent, aid)
+        store.pause(subagent_id, False)
+        mid = store.enqueue(project, message, origin, event_id, assignment_id=aid)
+    _touch_parent_assignment(parent, aid)
+    return [{"subagent_id": project["subagent_id"], "session_id": project["session_id"],
+             "message_id": mid, "assignment_id": aid}]
+
+
+def _explain_pending(store, action, entry, receipt, results):
+    """An accepted input that no worker claimed must say why instead of looking queued."""
+    from tools.delegate_tool import is_spawn_paused
+
+    mid = entry["message_id"]
+    rejected = next((r for r in results if r.get("message_id") == mid and r.get("status") != "dispatched"), None)
+    if is_spawn_paused():
+        reason = "spawn_paused"
+    elif rejected is not None:
+        reason = rejected.get("reason") or rejected.get("error") or rejected.get("status") or "not_claimed"
+    else:
+        reason = store.pending_reason(receipt)
+    entry["pending_reason"] = reason
+    logger.warning("Project input stayed pending: subagent_id=%s message_id=%s action=%s reason=%s assignment_id=%s",
+                   entry["subagent_id"], mid, action, reason, entry.get("assignment_id"))
+
+
 def _project_action(parent, store, action, tasks, subagent_id, message, query, event_id, background=None, *, assignment_id=None):
     if action == "list":
         from tools.async_delegation import suppress_read_completions
@@ -431,30 +517,10 @@ def _project_action(parent, store, action, tasks, subagent_id, message, query, e
         return {"project": {k: v for k, v in project.items() if k != "instruction"}, "messages": [{"role": m["role"], "content": str(m.get("content") or "")[:2000]} for m in history[-12:]],
                 "note": "Recent conversation excerpt; use session_search with this session_id for older evidence."}
     origin = _dispatch_origin(parent, background)
-    entries = []
     if action == "spawn":
-        aid = _resolve_assignment_id(parent, assignment_id)
-        keys = _spawn_keys(store, tasks)
-        for task, key in zip(tasks, keys, strict=True):
-            from tools.delegate_tool_progress import _resolve_workspace_hint
-            project = store.create(key, task["goal"], task.get("context"), _resolve_workspace_hint(parent),
-                                   assignment_id=aid)
-            text = task["goal"] + ("\n\n" + task["context"] if task.get("context") else "")
-            options = {k: task[k] for k in ("images", "output_schema") if task.get(k) is not None}
-            stable = [aid, text, options] if aid else [text, options]
-            seed = "spawn:" + hashlib.sha256(json.dumps(stable, sort_keys=True).encode()).hexdigest()
-            mid = store.enqueue(project, text, origin, seed, options, assignment_id=aid)
-            entries.append({"subagent_id": project["subagent_id"], "session_id": project["session_id"],
-                            "project": project["project_key"], "message_id": mid, "assignment_id": aid})
-        _touch_parent_assignment(parent, aid)
+        entries = _enqueue_spawn(parent, store, tasks, origin, assignment_id)
     elif action == "send":
-        project = store.get(subagent_id)
-        aid = _resolve_assignment_id(parent, assignment_id, fallback=project.get("assignment_id"))
-        store.pause(subagent_id, False)
-        mid = store.enqueue(project, message, origin, event_id, assignment_id=aid)
-        entries.append({"subagent_id": project["subagent_id"], "session_id": project["session_id"],
-                        "message_id": mid, "assignment_id": aid})
-        _touch_parent_assignment(parent, aid)
+        entries = _enqueue_send(parent, store, subagent_id, message, origin, event_id, assignment_id)
     else:
         raise ValueError("Unknown project action")
     token = _collect_project_results.set(True)
@@ -467,6 +533,8 @@ def _project_action(parent, store, action, tasks, subagent_id, message, query, e
         entry["status"] = receipt["state"]
         if receipt["result_json"]:
             entry["result"] = json.loads(receipt["result_json"])
+        if entry["status"] == "pending":
+            _explain_pending(store, action, entry, receipt, results)
     order = {entry["message_id"]: index for index, entry in enumerate(entries)}
     results.sort(key=lambda result: order.get(result.get("message_id") or result.get("delegation_id"), len(order)))
     return {"projects": entries, "results": results}

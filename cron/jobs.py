@@ -3003,7 +3003,8 @@ def set_assignment_jobs_paused(assignment_id: str, paused: bool) -> int:
         if paused and is_job_runnable(job):
             if pause_job(job["id"], reason="assignment_paused"):
                 changed += 1
-        elif not paused and not is_job_runnable(job):
+        elif not paused and not is_job_runnable(job) and job.get("paused_reason") == "assignment_paused":
+            # Only undo our own pause; a timer the user stopped stays stopped.
             try:
                 if resume_job(job["id"]):
                     changed += 1
