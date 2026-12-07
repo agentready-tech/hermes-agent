@@ -72,13 +72,18 @@ def retire_shared_profile(root: Path, name: str, *, keep_home: bool = False,
     host = _unserve(root, name, deadline)
     if host != "absent":
         _purge_on_host(root, name)
-    if home.is_dir():
-        from hermes_cli.profiles_remove import wait_profile_unowned
-        if not wait_profile_unowned(home, timeout=max(0.0, deadline - time.monotonic())):
-            raise OwnerStillHolds(f"gateway.lock of {name} is still held after {owner_timeout:g}s")
     if host == "absent":
-        # No host holds the routing index in memory and the lock is free: the durable purge is safe here.
-        _purge_identity_offline(Path(root), name)
+        # The host's stores are rewritten here only while its own gateway.lock is ours: a host that
+        # is up but silent on the socket keeps that lock, and none can start mid-purge.
+        from gateway.runtime_ownership import OwnershipConflict, exclusive_maintenance
+        try:
+            with exclusive_maintenance([Path(root)]):
+                _wait_unowned(home, name, deadline, owner_timeout)
+                _purge_identity_offline(Path(root), name)
+        except OwnershipConflict as exc:
+            raise HostRefused("the host holds gateway.lock of the root but did not answer") from exc
+    else:
+        _wait_unowned(home, name, deadline, owner_timeout)
     if not keep_home and home.exists():
         from hermes_cli.profiles_remove import _rmtree_make_writable, _rmtree_with_retry
         _rmtree_with_retry(home, _rmtree_make_writable)
@@ -141,17 +146,24 @@ def _purge_on_host(root: Path, name: str) -> None:
         raise HostRefused(f"purge-profile-identity failed: {reason}")
 
 
-def _purge_identity_offline(root: Path, name: str) -> None:
-    """What the ``purge-profile-identity`` verb does on a live host, done on its durable stores.
+def _wait_unowned(home: Path, name: str, deadline: float, owner_timeout: float) -> None:
+    if home.is_dir():
+        from hermes_cli.profiles_remove import wait_profile_unowned
+        if not wait_profile_unowned(home, timeout=max(0.0, deadline - time.monotonic())):
+            raise OwnerStillHolds(f"gateway.lock of {name} is still held after {owner_timeout:g}s")
 
-    ``SessionDB.purge_profile_state`` on the host's ``state.db`` (routing rows, heartbeats, delivery
-    obligations, topic bindings) — the primitive ``purge_profile_identity`` uses offline. That
-    function is not called itself: it also opens ``profiles/<name>/state.db``, which the store guard
-    refuses under a tombstone, so it always fails here; that database leaves with the home.
-    Then the host's routing index, whose ``sessions/sessions.json`` mirror the database purge misses
-    and the next host start would import back: loading the host's own ``SessionStore`` and calling
-    ``purge_profile_routing`` rewrites both, as the verb does in memory. Only safe while no host runs:
-    the caller has proven ``gateway.lock`` free.
+
+def _purge_identity_offline(root: Path, name: str) -> None:
+    """What the ``purge-profile-identity`` verb does on a live host, done on its durable stores,
+    touching only ``agent:<name>:*`` and the rows naming the profile.
+
+    ``SessionDB.purge_profile_state`` on the host's ``state.db`` (routing rows by key prefix,
+    heartbeats, delivery obligations, topic bindings) — the primitive ``purge_profile_identity``
+    uses offline. That function is not called itself: it also opens ``profiles/<name>/state.db``,
+    which the store guard refuses under a tombstone; that database leaves with the home.
+    The routing index's legacy mirror ``sessions/sessions.json`` is filtered as raw JSON: the next
+    host start imports keys the database lacks, so a key left there comes back. Every other entry
+    is kept byte-for-byte as data, whatever platform it names. Caller holds the root's gateway.lock.
     """
     db_path = root / "state.db"
     if db_path.exists():
@@ -161,19 +173,15 @@ def _purge_identity_offline(root: Path, name: str) -> None:
             db.purge_profile_state(name)
         finally:
             release_or_close(db)
-    from gateway.config import load_gateway_config
-    from gateway.session import SessionStore
-    from hermes_runtime.adapters.main_transport import register_platform
-    # As the host does before its store loads: an undecodable ``agentready`` entry is skipped on
-    # load, so the rewrite below would drop the home lanes of every other profile.
-    register_platform()
-    config = load_gateway_config()
-    store = SessionStore(config.sessions_dir, config)
-    try:
-        store.list_sessions()  # loads the index: gateway_routing first, then the sessions.json import
-        store.purge_profile_routing(name)
-    finally:
-        store.close_all_db_handles()
+    mirror = root / "sessions" / "sessions.json"
+    if not mirror.is_file():
+        return
+    entries = json.loads(mirror.read_text(encoding="utf-8-sig"))
+    prefix = f"agent:{name}:"
+    kept = {key: value for key, value in entries.items() if not key.startswith(prefix)}
+    if len(kept) != len(entries):
+        from utils import atomic_json_write
+        atomic_json_write(mirror, kept, mode=0o600)  # as the host writes its mirror
 
 
 def _parse(argv: list[str] | None) -> argparse.Namespace:

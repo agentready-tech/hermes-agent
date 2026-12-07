@@ -48,25 +48,25 @@ def _entry(key: str) -> dict:
                                                  "profile": key.split(":")[1]}}
 
 
-def _seed_routing(root: Path, *keys: str) -> None:
+def _seed_routing(root: Path, entries: dict[str, dict]) -> None:
     """Rows in the host's ``gateway_routing`` and its legacy ``sessions/sessions.json`` mirror."""
     from hermes_state import SessionDB
     db = SessionDB(db_path=root / "state.db")
     scope = str((root / "sessions").resolve())  # the host store's scope: its resolved sessions_dir
     try:
-        for key in keys:
-            db.save_gateway_routing_entry(key, json.dumps(_entry(key)), scope=scope)
+        for key, entry in entries.items():
+            db.save_gateway_routing_entry(key, json.dumps(entry), scope=scope)
     finally:
         db.close()
     (root / "sessions").mkdir(exist_ok=True)
-    (root / "sessions" / "sessions.json").write_text(json.dumps({key: _entry(key) for key in keys}))
+    (root / "sessions" / "sessions.json").write_text(json.dumps({"_README": "mirror", **entries}))
 
 
-def _routing_keys(root: Path) -> tuple[list[str], list[str]]:
+def _stores(root: Path) -> tuple[dict[str, str], dict]:
+    """``gateway_routing`` rows and the raw ``sessions.json`` document."""
     with sqlite3.connect(root / "state.db") as conn:
-        rows = sorted(row[0] for row in conn.execute("SELECT session_key FROM gateway_routing"))
-    mirror = json.loads((root / "sessions" / "sessions.json").read_text())
-    return rows, sorted(k for k in mirror if not k.startswith("_"))
+        rows = dict(conn.execute("SELECT session_key, entry_json FROM gateway_routing"))
+    return rows, json.loads((root / "sessions" / "sessions.json").read_text())
 
 
 def _run(root: Path, *args: str) -> tuple[int, str, str]:
@@ -103,20 +103,78 @@ def test_missing_profiles_root_exits_2(tmp_path):
     assert not (root / "profiles").exists()
 
 
-def test_absent_host_retires_purges_local_identity_and_repeats_clean(root):
+OTHER = "env_" + "b" * 32
+# Another profile's lane on a platform this process has never registered (a plugin's): it must
+# survive as data in both stores, never be decoded and dropped.
+FOREIGN_KEY = f"agent:{OTHER}:plugin-chat:dm:7"
+FOREIGN = {**_entry(FOREIGN_KEY), "platform": "plugin-chat",
+           "origin": {"platform": "plugin-chat", "chat_id": "7", "chat_type": "dm", "profile": OTHER}}
+
+
+def _seed_victim_and_foreign(root: Path) -> dict[str, dict]:
+    entries = {f"agent:{NAME}:agentready:home": _entry(f"agent:{NAME}:agentready:home"),
+               f"agent:{NAME}:telegram:dm:1": _entry(f"agent:{NAME}:telegram:dm:1"),
+               f"agent:{OTHER}:agentready:home": _entry(f"agent:{OTHER}:agentready:home"),
+               FOREIGN_KEY: FOREIGN}
+    _seed_routing(root, entries)
+    return entries
+
+
+def test_absent_host_purges_only_the_victims_keys_and_repeats_clean(root):
     home = _profile(root)
-    other = "agent:env_" + "b" * 32 + ":agentready:home"
-    _seed_routing(root, f"agent:{NAME}:agentready:home", f"agent:{NAME}:telegram:dm:1", other)
+    entries = _seed_victim_and_foreign(root)
+    rows_before, mirror_before = _stores(root)
 
     code, out, err = _run(root, NAME)
     assert code == 0, err
     assert json.loads(out.strip().splitlines()[-1]) == {
         "profile": NAME, "tombstoned": True, "host": "absent", "identity": "local", "home_removed": True}
     assert not home.exists() and (root / "profiles" / ".deleted" / NAME).is_file()
-    assert _routing_keys(root) == ([other], [other])
+    rows, mirror = _stores(root)
+    survivors = [k for k in entries if not k.startswith(f"agent:{NAME}:")]
+    assert rows == {k: rows_before[k] for k in survivors}
+    assert mirror == {k: mirror_before[k] for k in ["_README", *survivors]}
+    assert (root / "sessions" / "sessions.json").stat().st_mode & 0o777 == 0o600
 
     code, out, _ = _run(root, NAME)  # already retired: tombstone present, directory gone
     assert code == 0 and json.loads(out.strip().splitlines()[-1])["home_removed"] is True
+    assert _stores(root) == (rows, mirror)
+
+
+def test_offline_purge_opens_no_other_profiles_store(root, monkeypatch):
+    _profile(root)
+    other = _profile(root, OTHER)
+    from hermes_state import SessionDB
+    SessionDB(db_path=other / "state.db").close()
+    _seed_victim_and_foreign(root)
+    opened = []
+    real_init = SessionDB.__init__
+
+    def spy(self, db_path=None, *args, **kwargs):
+        opened.append(Path(db_path).resolve() if db_path else None)
+        real_init(self, db_path, *args, **kwargs)
+
+    monkeypatch.setattr(SessionDB, "__init__", spy)
+    profile_retire.retire_shared_profile(root, NAME)
+    assert opened and set(opened) == {(root / "state.db").resolve()}
+
+
+def test_silent_host_holding_the_root_lock_exits_4_and_rewrites_nothing(root):
+    home = _profile(root)
+    _seed_victim_and_foreign(root)
+    before = _stores(root)
+    holder = subprocess.Popen([sys.executable, "-c", _HOLDER, str(root)], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, text=True, cwd=str(REPO))
+    try:
+        assert holder.stdout.readline().strip() == "held"  # a host owns the root, its socket is gone
+        code, out, err = _run(root, "--owner-timeout", "1", NAME)
+        assert code == 4 and out == "" and "gateway.lock" in err
+        assert _stores(root) == before and home.is_dir()
+    finally:
+        holder.stdin.write("\n")
+        holder.stdin.flush()
+        assert holder.wait(timeout=10) == 0
+    assert _run(root, NAME)[0] == 0
 
 
 def test_keep_home_then_full_retire(root):

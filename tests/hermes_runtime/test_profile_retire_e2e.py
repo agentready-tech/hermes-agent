@@ -114,8 +114,9 @@ def _routing_keys(root: Path, name: str) -> tuple[list[str], list[str]]:
     return sorted(k for k in rows if k.startswith(prefix)), sorted(k for k in mirror if k.startswith(prefix))
 
 
-def _retire(state, name: str) -> dict:
-    proc = subprocess.run([sys.executable, "-m", "hermes_runtime.profile_retire", "--root", str(state["root"]), name],
+def _retire(state, name: str, *flags: str) -> dict:
+    proc = subprocess.run([sys.executable, "-m", "hermes_runtime.profile_retire", "--root", str(state["root"]),
+                           *flags, name],
                           cwd=str(REPO), env=state["env"], capture_output=True, text=True, timeout=180, check=False)
     assert proc.returncode == 0, (proc.stdout, proc.stderr, _tail(state))
     return json.loads(proc.stdout.strip().splitlines()[-1])
@@ -143,14 +144,24 @@ def test_retired_profile_is_not_recreated_by_live_writers_or_a_restart(host):
     for name in (SURVIVOR, ONLINE, OFFLINE):
         wait_until(lambda: all(_routing_keys(root, name)), timeout=30, interval=0.2, what=f"{name} routed")
 
-    # Online: the host serves the profile and holds its routing index in memory.
-    assert _retire(host, ONLINE) == {"profile": ONLINE, "tombstoned": True, "host": "unserved",
+    # The live host owns the root's gateway.lock: an offline purge can never run beside it.
+    from gateway.runtime_ownership import OwnershipConflict, exclusive_maintenance
+    with pytest.raises(OwnershipConflict), exclusive_maintenance([root]):
+        pass
+
+    # Online, as the deletion Job runs it: --keep-home first (the sandbox namespace goes in between),
+    # then the full retire. The host serves the profile and holds its routing index in memory.
+    assert _retire(host, ONLINE, "--keep-home") == {"profile": ONLINE, "tombstoned": True, "host": "unserved",
+                                                    "identity": "purged", "home_removed": False}
+    assert (root / "profiles" / ONLINE).is_dir() and ONLINE not in _served(_control(root, "identify") or {})
+    assert _retire(host, ONLINE) == {"profile": ONLINE, "tombstoned": True, "host": "not_served",
                                      "identity": "purged", "home_removed": True}
     retired_at = time.time()
-    assert ONLINE not in _served(_control(root, "identify") or {})
     _assert_retired(root, ONLINE)
     # The host's writers keep running: a full cron tick over the survivor, past one profile rescan.
-    wait_until(lambda: _heartbeat(root, SURVIVOR) > retired_at and time.time() > retired_at + 31,
+    from gateway.run_profile_reconcile import _PROFILE_RESCAN_INTERVAL_SECS
+    wait_until(lambda: _heartbeat(root, SURVIVOR) > retired_at
+               and time.time() > retired_at + _PROFILE_RESCAN_INTERVAL_SECS + 1,
                timeout=150, interval=0.5, what="a survivor cron tick and a profile rescan after the retire")
     _assert_retired(root, ONLINE)
     assert host["proc"].poll() is None, _tail(host)
