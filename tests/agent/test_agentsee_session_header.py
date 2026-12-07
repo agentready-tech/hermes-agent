@@ -186,3 +186,30 @@ def test_profile_without_panel_binding_sends_no_managed_header(tmp_path, monkeyp
     headers = merge_session_affinity_headers({}, "custom", PROXY, "root-session")
     assert HEADER not in (headers.get("extra_headers") or {})
 
+
+def test_gateway_title_call_shares_the_chats_main_key(managed_home, out_of_turn, tmp_path):
+    """One main chat, one ``main:*``: the background title call reuses the turn's declared gateway scope."""
+    from agent import title_generator
+    from agent.opencode_affinity import merge_session_affinity_headers
+    from hermes_state import SessionDB
+
+    db = SessionDB(db_path=tmp_path / "state.db")
+    agent = _agent("gw-response-1")
+    agent._session_db = db
+    agent._gateway_session_key = "agent:main:telegram:dm:42"
+    agent.platform = "telegram"
+    titled = []
+
+    def fake_call_llm(*, main_runtime=None, **_kwargs):
+        titled.append(merge_session_affinity_headers({}, "custom", PROXY, (main_runtime or {}).get("session_id"))
+                      ["extra_headers"][HEADER])
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content='{"title": "Greeting"}'))])
+
+    try:
+        with patch.object(title_generator, "call_llm", fake_call_llm):
+            turn = set(_sent(agent, "please summarise the quarterly report"))
+            title_generator.wait_for_title_upgrades()
+    finally:
+        db.close()
+    assert len(turn) == 1 and next(iter(turn)).startswith("main:gwk_")
+    assert titled == list(turn)
