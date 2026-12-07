@@ -18,6 +18,7 @@ from providers.base import ProviderProfile
 from .protocol import _message, _tool_catalog, encode, pack_prompt, prepare, validate_result
 
 logger = logging.getLogger(__name__)
+RECEIVE_LIMIT = 120  # seconds per model step; a caller's timeout can only shorten it
 _PRIVATE_DIAGNOSTIC = re.compile(
     r"https?://[^\s\"'<>]+|(?:ya29\.|1//|4/0)[A-Za-z0-9._/~+-]+"
     r"|(?<![\w.+-])[\w.+-]{1,64}@[\w.-]{1,253}\.[A-Za-z]{2,63}",
@@ -53,9 +54,11 @@ class Client:
 
     cancel = close
 
-    def for_request(self):
+    def for_request(self, *, cancelled=None):
         self.require_current()
-        child = Client(self.home, self.authority, self.generation, self._cancelled)
+        # A summary follows its compaction fence instead of the chat turn's soft interrupt.
+        cancel_check = self._cancelled if cancelled is None else lambda: self.closed.is_set() or cancelled()
+        child = Client(self.home, self.authority, self.generation, cancel_check)
         child.selection = self.selection
         return child
 
@@ -72,13 +75,14 @@ class Client:
     def _cancelled(self):
         return self.closed.is_set() or self.cancelled()
 
-    def create(self, *, model, messages, tools=None, stream=False, response_format=None, **kwargs):
+    def create(self, *, model, messages, tools=None, stream=False, response_format=None, timeout_s=None, **kwargs):
+        """``timeout_s`` shortens the request deadline (auxiliary calls); other sampling knobs are not ACP's."""
         require_model(model)
         if response_format is not None or kwargs.get("modalities") not in (None, ["text"]):
             raise AgyError("unsupported_input")
         if self._cancelled():
             raise AgyError("cancelled")
-        result = self._request_acp(model, messages, tools)
+        result = self._request_acp(model, messages, tools, timeout_s)
         self.require_current()
         return _completion(result, model, stream)
 
@@ -92,7 +96,7 @@ class Client:
             self.selection.require_saved()
         return authority
 
-    def _request_acp(self, model, messages, tools):
+    def _request_acp(self, model, messages, tools, timeout_s=None):
         from hermes_cli.config import config_write_lock
 
         scope = acp_scope.get()
@@ -116,7 +120,7 @@ class Client:
                 self.require_current()
                 _, validators = _tool_catalog(tools)
                 session.resume(messages)
-            row = session.receive(cancelled, validators)
+            row = session.receive(cancelled, validators, timeout_s)
             if row["type"] == "final":
                 session.close()
                 scope.session = None
@@ -171,8 +175,8 @@ class AcpTurn:
                 return
         raise AgyError("protocol")
 
-    def receive(self, cancelled, validators):
-        deadline = time.monotonic() + 120
+    def receive(self, cancelled, validators, timeout_s=None):
+        deadline = time.monotonic() + (RECEIVE_LIMIT if timeout_s is None else min(timeout_s, RECEIVE_LIMIT))
         row = {}
         try:
             row = self.peer.receive(lambda: deadline, cancelled)

@@ -49,6 +49,9 @@ def broker(steps, require_store):
             return 42
         if mode == "nonzero":
             return 42
+        if mode == "silent":  # never answers; only the host's deadline or cancel ends it
+            incoming.read()
+            return 0
         if mode == "partial":
             sys.stdout.write(response[:-1])
             return 0

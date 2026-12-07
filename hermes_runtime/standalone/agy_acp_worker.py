@@ -41,7 +41,7 @@ def emit(row):
 
 
 def model_catalog(options):
-    """``(models, default)``: the account's selectable models and the one a fresh session starts on."""
+    """``(models, default)``: the account's selectable models and the one a fresh session starts on (or None)."""
     model = next((option for option in options if option.get("id") == "model"), {})
     queue = list(reversed(model.get("options", [])))
     result = {}
@@ -51,10 +51,9 @@ def model_catalog(options):
         if valid_model_id(name):
             result[name] = label[:160] if isinstance(label, str) and label else name
         queue.extend(reversed(entry.get("options", [])))
-    default = model.get("currentValue")
-    if not result or default not in result:
+    if not result:
         raise AgyError("protocol")
-    return result, default
+    return result, model.get("currentValue") if model.get("currentValue") in result else None
 
 
 class Session:
@@ -188,7 +187,8 @@ class Session:
 
     def models(self, workdir):
         models, default = model_catalog(self.open(workdir, []))
-        return [{"id": name, "label": label} for name, label in list(models.items())[:200]], default
+        shown = [{"id": name, "label": label} for name, label in list(models.items())[:200]]
+        return shown, default if any(row["id"] == default for row in shown) else None
 
     def prompt(self, messages, model, workdir, endpoints):
         options = self.open(workdir, endpoints)

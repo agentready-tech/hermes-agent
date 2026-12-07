@@ -105,8 +105,8 @@ def test_acp_keeps_one_worker_for_both_durable_tool_calls_and_steer(native, mode
         agent.close()
 
 
-def test_acp_compacts_large_history_on_the_lightest_catalog_model(native, monkeypatch):
-    """Compression is an auxiliary task: one rule for all of them (AGE-35), not the chat model."""
+def test_acp_compacts_large_history_through_the_selected_model(native, monkeypatch):
+    """Unlike other auxiliary tasks (AGE-35), the summary stays on the chat model."""
     from agent.model_metadata import estimate_messages_tokens_rough
 
     start, calls, db, _, session = native
@@ -136,7 +136,7 @@ def test_acp_compacts_large_history_on_the_lightest_catalog_model(native, monkey
 
         assert result["final_response"] == "Проверено ACP ☃", result.get("error")
         summary, chat = requests
-        assert (summary["model"], chat["model"]) == ("gemini-4-hydrogen", model)
+        assert summary["model"] == chat["model"] == model
         assert summary["tools"] == [] and chat["tools"]
         summary_input = summary["messages"][0]["content"]
         assert "Original archived decision." in summary_input

@@ -8144,8 +8144,11 @@ def _call_llm_impl(
     stream_options: dict | None = None, route_info: Optional[dict[str, str]] = None,
 ) -> Any:
     """Resolve and invoke a sync auxiliary route; streaming callers own validation and recovery."""
+    from providers.agy_policy import is_agy
+    if task == "compression" and is_agy((main_runtime or {}).get("provider")):
+        return agy_turn.summarize_for_compaction(main_runtime["model"], messages, route_info)
     if (gemini := agy_turn.auxiliary_route(task, provider, model, base_url, api_key, main_runtime)) is not None:
-        return agy_turn.auxiliary_completion(task, *gemini, messages, tools, stream, route_info)
+        return agy_turn.auxiliary_completion(task, *gemini, messages, tools, stream, route_info, timeout)
     req, retry_kwargs, candidate_kwargs = _plan_aux_call(
         task, async_mode=False, provider=provider, model=model, base_url=base_url,
         api_key=api_key, main_runtime=main_runtime, messages=messages,
@@ -8329,7 +8332,7 @@ async def _async_call_llm_impl(
     """Centralized asynchronous LLM call; see call_llm() for full documentation.
     No per-request header / api_mode override on the async entry point."""
     if (gemini := agy_turn.auxiliary_route(task, provider, model, base_url, api_key, main_runtime)) is not None:
-        return await agy_turn.auxiliary_completion_async(task, *gemini, messages, tools, route_info)
+        return await agy_turn.auxiliary_completion_async(task, *gemini, messages, tools, route_info, timeout)
     req, retry_kwargs, candidate_kwargs = _plan_aux_call(
         task, async_mode=True, provider=provider, model=model, base_url=base_url,
         api_key=api_key, main_runtime=main_runtime, messages=messages,

@@ -1,22 +1,27 @@
 """Hermes auxiliary tasks on a Gemini Antigravity main route (regression for AGE-35).
 
-Every auxiliary task runs through Gemini Antigravity on the lightest model of the account's live catalog;
-an unusable catalog is an explicit refusal, never another provider.
+Every auxiliary task except compression runs through Gemini Antigravity on the task's model, else the
+lightest model of the account's live catalog; an unusable catalog is an explicit refusal, never another
+provider. Compression keeps its summary on the chat model.
 """
 import asyncio
 import json
+import time
+from types import SimpleNamespace
 
 import pytest
 
 from agent import auxiliary_client
-from agent.agy_turn import acp_turn_scope
+from agent.agy_turn import acp_turn_scope, compaction_client_scope
 from agent.auxiliary_client import async_call_llm, call_llm
+from hermes_cli.config import set_config_value
 from hermes_constants import get_hermes_home
 from hermes_runtime.standalone import agy_runtime
 from providers.agy_catalog import Catalog
 from providers.agy_policy import AgyError, LOCAL_ENDPOINT, PROVIDER
 from tests.agent.agy_fixture import spawn_acp
 from tests.agent.test_gemini_antigravity_transport import MESSAGES, TOOLS, Authority, fixture_catalog
+from tests.waiting import async_wait_until
 
 pytestmark = pytest.mark.platforms("posix")
 
@@ -62,7 +67,7 @@ def gemini_main(monkeypatch):
     return install
 
 
-@pytest.mark.parametrize("task", ["memory_consolidation", "compression", "title_generation"])
+@pytest.mark.parametrize("task", ["memory_consolidation", "title_generation", "web_extract"])
 def test_every_auxiliary_task_runs_on_the_lightest_catalog_model(gemini_main, task):
     authority = gemini_main(FINAL)
     route = {}
@@ -72,6 +77,25 @@ def test_every_auxiliary_task_runs_on_the_lightest_catalog_model(gemini_main, ta
     assert route == {"provider": PROVIDER, "model": "gemini-4-hydrogen"}
 
 
+def test_compression_summary_stays_on_the_chat_model(gemini_main):
+    """Compression keeps its pre-AGE-35 path: the chat agent's own client and model."""
+    authority = gemini_main(FINAL)
+    chat = SimpleNamespace(provider=PROVIDER, model="gemini-4-carbon",
+                           client=agy_runtime.profile_for(authority.home).create_client(cancelled=lambda: False))
+    with compaction_client_scope(chat):
+        call_llm(task="compression", main_runtime={**MAIN, "model": chat.model}, messages=MESSAGES)
+    assert authority.models_requested == ["gemini-4-carbon"]
+
+
+@pytest.mark.parametrize("route", [{"provider": "auto"}, {"provider": "main"}, {"provider": PROVIDER}])
+def test_a_configured_task_model_wins_over_the_lightest(gemini_main, route):
+    authority = gemini_main(FINAL)
+    for key, value in {**route, "model": "gemini-4-carbon"}.items():
+        set_config_value(f"auxiliary.memory_consolidation.{key}", value)
+    call_llm(task="memory_consolidation", main_runtime=MAIN, messages=MESSAGES)
+    assert authority.models_requested == ["gemini-4-carbon"]
+
+
 def test_async_auxiliary_task_takes_the_same_route(gemini_main):
     authority = gemini_main(FINAL)
     response = asyncio.run(async_call_llm(task="memory_consolidation", main_runtime=MAIN, messages=MESSAGES))
@@ -79,11 +103,30 @@ def test_async_auxiliary_task_takes_the_same_route(gemini_main):
     assert authority.models_requested == ["gemini-4-hydrogen"]
 
 
-def test_an_explicit_gemini_route_keeps_its_model(gemini_main):
-    """The compressor's main-model retry pins the main runtime, agy:// endpoint included."""
-    authority = gemini_main(FINAL)
-    call_llm(task="compression", messages=MESSAGES, **MAIN)
-    assert authority.models_requested == ["gemini-4-neon"]
+def test_the_call_timeout_bounds_the_gemini_request(gemini_main):
+    authority = gemini_main([("silent", "")])
+    started = time.monotonic()
+    with pytest.raises(AgyError) as failure:
+        call_llm(task="memory_consolidation", main_runtime=MAIN, messages=MESSAGES, timeout=0.5)
+    assert failure.value.code == "transport" and time.monotonic() - started < 30
+    child, = authority.processes
+    assert child.poll() is not None
+
+
+def test_cancelling_an_async_call_stops_its_gemini_request(gemini_main):
+    authority = gemini_main([("silent", "")])
+
+    async def cancel_while_running():
+        call = asyncio.ensure_future(async_call_llm(task="memory_consolidation", main_runtime=MAIN, messages=MESSAGES))
+        await async_wait_until(lambda: authority.processes, timeout=20)
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+        child, = authority.processes
+        # Well before the 120 s step deadline that would otherwise end the orphaned worker thread.
+        await async_wait_until(lambda: child.poll() is not None, timeout=20)
+
+    asyncio.run(cancel_while_running())
 
 
 def test_aux_call_leaves_the_parent_turns_open_session_alone(gemini_main):
@@ -117,10 +160,34 @@ def test_no_usable_catalog_model_is_an_explicit_refusal(gemini_main, catalog, co
     assert failure.value.code == code and not authority.processes
 
 
-def test_runtime_without_a_requested_model_starts_on_the_catalog_default(gemini_main):
-    gemini_main()
-    assert agy_runtime.runtime(None)["model"] == "gemini-4-neon"
+def test_an_explicit_gemini_route_keeps_its_model(gemini_main):
+    authority = gemini_main(FINAL)
+    call_llm(task="memory_consolidation", messages=MESSAGES, **{**MAIN, "model": "gemini-4-carbon"})
+    assert authority.models_requested == ["gemini-4-carbon"]
+
+
+def test_runtime_reads_the_catalog_only_without_a_requested_or_saved_model(gemini_main, monkeypatch):
+    authority = gemini_main()
+    discovered = []
+    monkeypatch.setattr(authority, "models", lambda *_: discovered.append(1) or fixture_catalog())
     assert agy_runtime.runtime("gemini-4-carbon")["model"] == "gemini-4-carbon"
+    set_config_value("model.provider", PROVIDER)
+    set_config_value("model.default", "gemini-4-hydrogen")
+    assert agy_runtime.runtime(None)["model"] == "gemini-4-hydrogen"
+    assert not discovered
+    set_config_value("model.default", "")
+    assert agy_runtime.runtime(None)["model"] == "gemini-4-neon" and discovered == [1]
+
+
+def test_a_catalog_without_a_native_default(gemini_main):
+    entries = fixture_catalog().entries
+    authority = gemini_main(FINAL, catalog=Catalog(entries, None))
+    set_config_value("model.provider", PROVIDER)
+    with pytest.raises(AgyError) as failure:
+        agy_runtime.runtime(None)
+    assert failure.value.code == "unsupported_model"
+    call_llm(task="memory_consolidation", main_runtime=MAIN, messages=MESSAGES)  # aux needs no default
+    assert authority.models_requested == ["gemini-4-hydrogen"]
 
 
 def test_lightest_is_the_lightest_element_tier_then_the_newest_version():
@@ -128,6 +195,14 @@ def test_lightest_is_the_lightest_element_tier_then_the_newest_version():
                        ("gemini-4.1-hydrogen", "H"), ("gemini-pro-orchestrator", "O"), ("gemini-3-hydrogen", "H"),
                        ("gemini-4-unobtainium", "U")), "gemini-4-neon")
     assert catalog.lightest() == "gemini-4.1-hydrogen"
+    assert Catalog((("gemini-4-argon", "Ar"), ("gemini-4-aluminum", "Al")), None).lightest() == "gemini-4-aluminum"
     with pytest.raises(AgyError) as failure:
         Catalog((("gemini-4-neon", "N"),), "gemini-4-argon")
     assert failure.value.code == "protocol"
+
+
+def test_worker_catalog_without_a_current_value_has_no_default():
+    from hermes_runtime.standalone.agy_acp_worker import model_catalog
+
+    options = [{"id": "model", "options": [{"value": "gemini-4-neon", "name": "Gemini 4 Neon"}]}]
+    assert model_catalog(options) == ({"gemini-4-neon": "Gemini 4 Neon"}, None)

@@ -3005,6 +3005,7 @@ def _run_summary_dispatch(
     commit_fence: Optional[CompressionCommitFence], attempt_generation: Any, hard_cancel_event: Any,
 ) -> list:
     """Run the compressor under the fence's progress hook, deadline and interrupt guard."""
+    from agent.agy_turn import compaction_client_scope
     from agent.auxiliary_client import aux_interrupt_protection, aux_progress_hook, aux_stream_deadline
     # Streaming summaries extend the commit fence as content arrives.
     _progress_hook = commit_fence.touch_progress if commit_fence is not None else (lambda: None)
@@ -3040,7 +3041,7 @@ def _run_summary_dispatch(
         else:
             with (
                 aux_progress_hook(_progress_hook), aux_stream_deadline(_host_stream_deadline),
-                aux_interrupt_protection(cancel_check=_compression_cancel_requested),
+                aux_interrupt_protection(cancel_check=_compression_cancel_requested), compaction_client_scope(agent),
             ):
                 # This attempt is now doing real summary work: publish it as the working attempt so later
                 # no-op entry claims (lock sit-outs, gates, the cancelled-fence skip above) cannot supersede

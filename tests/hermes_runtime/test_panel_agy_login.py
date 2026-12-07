@@ -209,7 +209,7 @@ def test_panel_lists_and_saves_only_models_from_the_connected_acp_profile(tmp_pa
 
     def model_catalog(home, generation):
         assert (home, generation) == (a.home, "A-fixture")
-        return Catalog((("gemini-4-neon", "Gemini 4 Neon"), (MODEL, MODEL)), "gemini-4-neon")
+        return Catalog((("gemini-4-neon", "Gemini 4 Neon"), (MODEL, MODEL)), None)  # Panel needs no native default
 
     monkeypatch.setattr(store_a, "models", model_catalog, raising=False)
     monkeypatch.setattr(store_b, "models", lambda *_: Catalog(((MODEL, MODEL),), MODEL), raising=False)
