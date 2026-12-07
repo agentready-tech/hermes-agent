@@ -261,12 +261,14 @@ class CompressionFacadeMixin:
         # Out-of-turn compaction (/compact, gateway /compress, partial head compression) runs outside
         # run_conversation's ambient scope; publish the root as a fallback so the summarizer's call carries
         # the conversation tag. No-op for in-turn callers. Same for the ROUTING scope when declared.
-        token = subagent_token = None
+        token = None
         if get_conversation_context() is None:
             root = self._conversation_root_id()
             if root:
                 token = set_conversation_context(root)
-            subagent_token = set_subagent_scope(getattr(self, "_subagent_id", None))
+        # The branch belongs to this agent, not to the caller's context: a thread that inherited a
+        # parent's (or a sibling's) scope via copy_context() must not route this summary onto that branch.
+        subagent_token = set_subagent_scope(getattr(self, "_subagent_id", None))
         # Initialized alongside `token`: the turn-lease timeout/interrupt early returns leave the try block
         # before set_affinity_scope() runs, and the finally reads this name unconditionally
         # (UnboundLocalError otherwise — the 4 red cross-process lease tests on PR #97158).

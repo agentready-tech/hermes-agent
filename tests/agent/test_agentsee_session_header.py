@@ -112,6 +112,38 @@ def test_out_of_turn_compaction_keeps_the_subagent_branch(managed_home, out_of_t
     assert portal_tags.get_subagent_scope() is None
 
 
+def test_compaction_from_an_inherited_foreign_context_keeps_its_own_branch(managed_home, out_of_turn):
+    """A thread carrying the parent's (or a sibling's) ambient scope must not lend it to this summary."""
+    seen = []
+
+    def fake_compress(agent, messages, system_message, **_kwargs):
+        from agent.opencode_affinity import merge_session_affinity_headers
+
+        seen.append(merge_session_affinity_headers({}, "custom", PROXY, None)["extra_headers"][HEADER])
+        return messages, system_message
+
+    from agent.conversation_compression import CompressionCommitFence
+
+    child = _agent("child-session", subagent_id="project-0123abcd")
+    parent = _agent("root-session")
+    conversation = portal_tags.set_conversation_context("root-session")
+    try:
+        with patch("agent.conversation_compression.compress_context", fake_compress):
+            for ambient in (None, "sa-9-0ther0ne"):
+                scope = portal_tags.set_subagent_scope(ambient)
+                try:
+                    child._agentready_native_compress_context(list(_MSGS), "system", force=True,
+                                                              commit_fence=CompressionCommitFence())
+                    parent._agentready_native_compress_context(list(_MSGS), "system", force=True,
+                                                               commit_fence=CompressionCommitFence())
+                    assert portal_tags.get_subagent_scope() == ambient
+                finally:
+                    portal_tags.reset_subagent_scope(scope)
+    finally:
+        portal_tags.reset_conversation_context(conversation)
+    assert seen == ["subagent:project-0123abcd", "main:root-session"] * 2
+
+
 def test_auxiliary_calls_follow_the_branch_and_stateless_calls_are_oneshot(managed_home, out_of_turn):
     def aux_header():
         return aux._build_call_kwargs("custom", "deepseek-v4.1-flash", _MSGS, base_url=PROXY)["extra_headers"][HEADER]
@@ -153,3 +185,4 @@ def test_profile_without_panel_binding_sends_no_managed_header(tmp_path, monkeyp
     monkeypatch.setenv("HERMES_HOME", str(home))
     headers = merge_session_affinity_headers({}, "custom", PROXY, "root-session")
     assert HEADER not in (headers.get("extra_headers") or {})
+
