@@ -127,6 +127,15 @@ def _heartbeat(root: Path, name: str) -> float:
     return path.stat().st_mtime if path.exists() else 0.0
 
 
+def _assert_config_writer_cannot_recreate(root: Path, name: str) -> None:
+    """A late config writer of the retired profile (the config.yaml.lock is taken first) is refused
+    under the tombstone and leaves no directory behind."""
+    from utils import atomic_roundtrip_yaml_update
+    with pytest.raises(FileNotFoundError, match="Named profile home does not exist"):
+        atomic_roundtrip_yaml_update(root / "profiles" / name / "config.yaml", "model.default", "late-write")
+    assert not (root / "profiles" / name).exists()
+
+
 def _assert_retired(root: Path, name: str) -> None:
     assert not (root / "profiles" / name).exists(), sorted(p.name for p in (root / "profiles" / name).rglob("*"))
     assert (root / "profiles" / ".deleted" / name).is_file()
@@ -164,6 +173,7 @@ def test_retired_profile_is_not_recreated_by_live_writers_or_a_restart(host):
                and time.time() > retired_at + _PROFILE_RESCAN_INTERVAL_SECS + 1,
                timeout=150, interval=0.5, what="a survivor cron tick and a profile rescan after the retire")
     _assert_retired(root, ONLINE)
+    _assert_config_writer_cannot_recreate(root, ONLINE)
     assert host["proc"].poll() is None, _tail(host)
 
     # Offline: host down, gateway.lock free — tombstone, local identity purge, rmtree.
@@ -171,6 +181,7 @@ def test_retired_profile_is_not_recreated_by_live_writers_or_a_restart(host):
     assert _retire(host, OFFLINE) == {"profile": OFFLINE, "tombstoned": True, "host": "absent",
                                       "identity": "local", "home_removed": True}
     _assert_retired(root, OFFLINE)
+    _assert_config_writer_cannot_recreate(root, OFFLINE)
 
     # Restart: neither retired profile is served, recreated or re-routed.
     restarted = time.time()
