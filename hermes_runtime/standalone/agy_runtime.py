@@ -5,7 +5,7 @@ from importlib import import_module
 from pathlib import Path
 
 from hermes_constants import get_hermes_home
-from providers.agy_policy import AgyError, BINARY, LOCAL_ENDPOINT, MODEL, PROVIDER, require_model
+from providers.agy_policy import AgyError, BINARY, LOCAL_ENDPOINT, PROVIDER, require_model
 
 
 def admit(home, operation):
@@ -87,8 +87,9 @@ def profile_for(home):
 
 
 def runtime(target_model):
-    profile_for(get_hermes_home())
-    model = target_model or MODEL
+    profile = profile_for(get_hermes_home())
+    # No requested model: start where the account's own fresh session starts, never on a pinned ID.
+    model = target_model or profile.catalog().default
     require_model(model)
     return {"provider": PROVIDER, "requested_provider": PROVIDER, "model": model,
             "base_url": LOCAL_ENDPOINT, "api_mode": "chat_completions", "api_key": "local-process",

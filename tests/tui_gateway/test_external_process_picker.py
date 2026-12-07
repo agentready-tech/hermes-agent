@@ -146,7 +146,8 @@ def test_native_picker_selection_preserves_process_runtime(picker_env, monkeypat
 def test_configured_reserved_route_refusal_stops_native_prompt(monkeypatch):
     from tui_gateway import server
     from tests.tui_gateway.test_tui_gateway_server import _session
-    from providers.agy_policy import MODEL, PROVIDER
+    from providers.agy_policy import PROVIDER
+    MODEL = "gemini-4-hydrogen"
 
     calls = []
 

@@ -31,7 +31,9 @@ from agent.error_classifier import (
     is_reasoning_field_rejection,
     is_reasoning_required_rejection,
 )
+from agent import agy_turn
 from agent.auxiliary_client_registry import resolve_aux_verify as _resolve_aux_verify
+from agent.auxiliary_latency import _elapsed_ms, _stamp_latency_once
 from agent.auxiliary_reasoning_floor import remember_reasoning_floor, with_reasoning_floor
 from agent.auxiliary_structured_output import _route_key, _without_structured_output_format, remember_structured_output_rejection
 from agent.codex_headers import (
@@ -7997,17 +7999,6 @@ async def _drive_ladder_async(ladder, perform: Callable[[_LadderStep], Any]) -> 
         return stop.value
 
 
-def _elapsed_ms(started_at: float, now: Optional[float] = None) -> int:
-    """Whole milliseconds since ``started_at`` (clamped at 0)."""
-    return max(0, int(((time.monotonic() if now is None else now) - started_at) * 1000))
-
-
-def _stamp_latency_once(latency_info: Optional[dict[str, int]], key: str, started_at: float) -> None:
-    """Record ``key`` in ``latency_info`` the first time it fires."""
-    if latency_info is not None and key not in latency_info:
-        latency_info[key] = _elapsed_ms(started_at)
-
-
 @_relay_auxiliary_call
 def call_llm(
     task: str | None = None, *, provider: str | None = None, model: str | None = None, base_url: str | None = None,
@@ -8153,10 +8144,8 @@ def _call_llm_impl(
     stream_options: dict | None = None, route_info: Optional[dict[str, str]] = None,
 ) -> Any:
     """Resolve and invoke a sync auxiliary route; streaming callers own validation and recovery."""
-    from providers.agy_policy import is_agy
-    if task == "compression" and is_agy((main_runtime or {}).get("provider")):
-        from agent.agy_turn import summarize_for_compaction
-        return summarize_for_compaction(main_runtime["model"], messages, route_info)
+    if (gemini := agy_turn.auxiliary_route(task, provider, model, base_url, api_key, main_runtime)) is not None:
+        return agy_turn.auxiliary_completion(task, *gemini, messages, tools, stream, route_info)
     req, retry_kwargs, candidate_kwargs = _plan_aux_call(
         task, async_mode=False, provider=provider, model=model, base_url=base_url,
         api_key=api_key, main_runtime=main_runtime, messages=messages,
@@ -8339,6 +8328,8 @@ async def _async_call_llm_impl(
 ) -> Any:
     """Centralized asynchronous LLM call; see call_llm() for full documentation.
     No per-request header / api_mode override on the async entry point."""
+    if (gemini := agy_turn.auxiliary_route(task, provider, model, base_url, api_key, main_runtime)) is not None:
+        return await agy_turn.auxiliary_completion_async(task, *gemini, messages, tools, route_info)
     req, retry_kwargs, candidate_kwargs = _plan_aux_call(
         task, async_mode=True, provider=provider, model=model, base_url=base_url,
         api_key=api_key, main_runtime=main_runtime, messages=messages,

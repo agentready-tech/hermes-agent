@@ -12,7 +12,7 @@ import time
 from hermes_runtime.standalone.agy_runtime import PROBE_PROMPT
 from hermes_runtime.standalone.agy_acp_mcp import Bridge, SERVER_NAME, TOOL_TIMEOUT, serve
 from providers.agy_acp_wire import Lines, Peer, decode, encode
-from providers.agy_policy import ACP_FLASH, AgyError, BINARY, MODEL, PROMPT_LIMIT, SETTINGS, require_model, valid_model_id
+from providers.agy_policy import AgyError, BINARY, PROMPT_LIMIT, SETTINGS, require_model, valid_model_id
 
 ACP_COMMAND = (BINARY, "acp", "--process-per-session", "--include-default-customizations=false",
                "--sandbox", "--disable-telemetry", "--log-file", "/dev/null")
@@ -41,6 +41,7 @@ def emit(row):
 
 
 def model_catalog(options):
+    """``(models, default)``: the account's selectable models and the one a fresh session starts on."""
     model = next((option for option in options if option.get("id") == "model"), {})
     queue = list(reversed(model.get("options", [])))
     result = {}
@@ -50,9 +51,10 @@ def model_catalog(options):
         if valid_model_id(name):
             result[name] = label[:160] if isinstance(label, str) and label else name
         queue.extend(reversed(entry.get("options", [])))
-    if not result:
+    default = model.get("currentValue")
+    if not result or default not in result:
         raise AgyError("protocol")
-    return result
+    return result, default
 
 
 class Session:
@@ -185,21 +187,16 @@ class Session:
         return configured.get("configOptions", [])
 
     def models(self, workdir):
-        models = model_catalog(self.open(workdir, []))
-        if ACP_FLASH in models:
-            models.setdefault(MODEL, f"{models[ACP_FLASH]} · Low")
-        return [{"id": name, "label": label} for name, label in list(models.items())[:200]]
+        models, default = model_catalog(self.open(workdir, []))
+        return [{"id": name, "label": label} for name, label in list(models.items())[:200]], default
 
     def prompt(self, messages, model, workdir, endpoints):
         options = self.open(workdir, endpoints)
         if model is not None:
             require_model(model)
-            target = ACP_FLASH if model == MODEL else model
-            if target not in model_catalog(options):
+            if model not in model_catalog(options)[0]:
                 raise AgyError("unsupported_model")
-            options = self.configure(options, "model", target)
-            if model == MODEL:
-                self.configure(options, "thought_level", "low")
+            self.configure(options, "model", model)
         self.bridge.accepting.set()
         prompt = INSTRUCTIONS + "\n\n" + encode({"messages": messages}).decode()
         result = self.request("session/prompt",
@@ -221,7 +218,8 @@ def run(child, incoming, payload, workdir):
             raise AgyError("protocol")
         if request == {"type": "models"}:
             session = Session(peer, incoming, Bridge([]))
-            row = {"type": "models", "models": session.models(workdir)}
+            models, default = session.models(workdir)
+            row = {"type": "models", "models": models, "default": default}
         elif request == {"type": "probe"}:
             session = Session(peer, incoming, Bridge([]))
             answer = session.prompt([{"role": "user", "content": PROBE_PROMPT}], None, workdir, [])

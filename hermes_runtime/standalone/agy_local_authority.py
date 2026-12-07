@@ -18,6 +18,7 @@ from hermes_runtime.standalone.agy_local_worker import LOCAL_CONFIG, LOCAL_STORE
 from hermes_runtime.standalone.agy_runtime import LOGIN_COMMAND, StagedStore
 from hermes_runtime.standalone.agy_slot import GENERATION, request_frame
 from providers.agy_acp_wire import Peer
+from providers.agy_catalog import Catalog
 from providers.agy_policy import AgyError, BUSY_EXIT, valid_model_id
 from providers.agy_process import close_child
 from utils import atomic_json_write
@@ -255,17 +256,17 @@ class LocalAuthority:
                 models = row.get("models")
                 if row.get("type") != "models" or not isinstance(models, list) or not 0 < len(models) <= 200:
                     raise AgyError("protocol")
-                catalog = []
+                entries = []
                 for model in models:
                     if (not isinstance(model, dict) or not valid_model_id(model.get("id"))
                             or not isinstance(model.get("label"), str)):
                         raise AgyError("protocol")
-                    catalog.append((model["id"], model["label"]))
+                    entries.append((model["id"], model["label"]))
+                result = Catalog(tuple(entries), row.get("default"))
             finally:
                 peer.close()
             if authority_for(home) is not self or self.active(home) != generation:
                 raise AgyError("auth_required")
-            result = tuple(catalog)
             self._catalog = generation, time.monotonic() + 60, result
             return result
 

@@ -180,9 +180,12 @@ def test_acp_catalog_uses_bound_store_and_refreshes_for_new_login(provisioned, m
         return child
 
     monkeypatch.setattr(owner, "launch", launch)
-    catalog = (("gemini-4-neon", "Gemini 4 Neon"), ("gemini-3.8-flash", "Gemini 3.8 Flash"),
-               ("gemini-3.8-flash-low", "Gemini 3.8 Flash · Low"))
-    assert owner.models(home, first.generation) == owner.models(home, first.generation) == catalog
+    catalog = owner.models(home, first.generation)
+    assert owner.models(home, first.generation) == catalog
+    # The worker reports the account's own catalog: no synthesized entries, the native default kept.
+    assert [name for name, _ in catalog.entries] == [
+        "gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-pro-orchestrator-neon", "claude-sonnet-5-5"]
+    assert (catalog.default, catalog.lightest()) == ("gemini-4-neon", "gemini-4-hydrogen")
     with pytest.raises(AgyError):
         owner.models(home.parent / "foreign", first.generation)
     assert launches == [first.generation]

@@ -34,6 +34,10 @@ class AgyProfile(ProviderProfile):
     def create_client(self, *, cancelled, **_ignored):
         return Client(self.home, self.authority, self.generation, cancelled)
 
+    def catalog(self):
+        """The account's live model catalog (``providers.agy_catalog.Catalog``)."""
+        return self.authority.models(self.home, self.generation)
+
 
 class Client:
     base_url = LOCAL_ENDPOINT
@@ -49,11 +53,9 @@ class Client:
 
     cancel = close
 
-    def for_request(self, *, cancelled=None):
+    def for_request(self):
         self.require_current()
-        # A summary follows its compaction fence instead of the chat turn's soft interrupt.
-        cancel_check = self._cancelled if cancelled is None else lambda: self.closed.is_set() or cancelled()
-        child = Client(self.home, self.authority, self.generation, cancel_check)
+        child = Client(self.home, self.authority, self.generation, self._cancelled)
         child.selection = self.selection
         return child
 

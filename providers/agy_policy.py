@@ -3,8 +3,6 @@
 import re
 
 PROVIDER = "gemini-antigravity"
-MODEL = "gemini-3.8-flash-low"
-ACP_FLASH = "gemini-3.8-flash"
 CAPABILITY = "gemini-antigravity-v1"
 BINARY = "/opt/hermes/inert/antigravity/agy"
 SETTINGS = "/opt/hermes/inert/antigravity/settings.json"

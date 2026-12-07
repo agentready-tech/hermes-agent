@@ -26,7 +26,8 @@ async def test_scoped_wire_promotion_and_main_turn_readback(main_home, monkeypat
     from hermes_runtime.standalone.panel_agy_login import Attempt, GeminiSubscriptions
     from hermes_runtime.standalone.panel_subscriptions import Subscriptions
     from hermes_state import SessionDB
-    from providers.agy_policy import MODEL, PROVIDER
+    from providers.agy_policy import PROVIDER
+    MODEL = "gemini-4-hydrogen"
     from run_agent import AIAgent
     from tests.hermes_runtime.test_panel_agy_login import Auth, FixtureAuthority, FIXTURE_URL, VIEWER
     from tests.hermes_runtime.test_panel_main_bootstrap import runtime

@@ -233,7 +233,8 @@ def test_keyless_worker_on_a_fallback_never_sends_its_key_to_the_primary_endpoin
 def test_reserved_route_refuses_before_named_custom_resolution(monkeypatch, provider):
     from gateway.session_worker_construct import route_runtime
     from hermes_cli import runtime_provider_custom
-    from providers.agy_policy import AgyError, MODEL
+    from providers.agy_policy import AgyError
+    MODEL = "gemini-4-hydrogen"
 
     calls = []
     def generic(*args, **kwargs):

@@ -9,8 +9,10 @@ import pytest
 import hermes_yaml
 
 from hermes_runtime.standalone.agy_selection import read_selection, selection_config
-from providers.agy_policy import AgyError, MODEL, PROVIDER
+from providers.agy_policy import AgyError, PROVIDER
 from tests.hermes_runtime.test_panel_agy_login import VIEWER, setup
+
+MODEL = "gemini-4-hydrogen"  # a non-default entry of the fixture catalog
 
 pytestmark = pytest.mark.platforms("posix")
 REVISION = "a" * 32

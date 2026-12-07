@@ -7,7 +7,7 @@ from typing import Any
 
 from agent.message_sanitization import coalesce_tool_call_id
 from hermes_constants import get_hermes_home
-from providers.agy_policy import AgyError, PROVIDER, is_agy
+from providers.agy_policy import AgyError, PROVIDER
 
 
 class AcpScope:
@@ -44,22 +44,34 @@ def acp_turn_scope():
         scope.close_if_idle()
 
 
-_compaction_route: ContextVar[tuple[Any, str] | None] = ContextVar("agy_compaction_route", default=None)
+def auxiliary_route(task, provider, model, base_url, api_key, main_runtime) -> tuple[str | None] | None:
+    """``(model,)`` when an auxiliary task's route is Gemini Antigravity, else None.
+
+    Gemini owns the task when its route names it, or when an inherited route ("auto"/"main") lands on a
+    Gemini main runtime. The model is the requested one only when Gemini itself was requested; otherwise
+    ``None`` (the live catalog's lightest). Never another provider.
+    """
+    from agent.auxiliary_client import _normalize_main_runtime, _read_main_provider, _resolve_task_provider_model
+    from providers.agy_policy import is_agy
+
+    if is_agy(provider):  # before resolution, which turns provider + agy:// base_url into "custom"
+        return (None if not model or model.lower() == "auto" else model,)
+    route_provider, route_model, *_ = _resolve_task_provider_model(task, provider, model, base_url, api_key)
+    if is_agy(route_provider):
+        return (route_model,)
+    if str(route_provider or "").strip().lower() in {"auto", "main"}:
+        if is_agy(_normalize_main_runtime(main_runtime).get("provider") or _read_main_provider()):
+            return (None,)
+    return None
 
 
-@contextmanager
-def compaction_client_scope(agent):
-    if not is_agy(getattr(agent, "provider", None)):
-        yield
-        return
-    token = _compaction_route.set((agent.client, agent.model))
-    try:
-        yield
-    finally:
-        _compaction_route.reset(token)
+def auxiliary_completion(task: str | None, model: str | None, messages: list, tools: list | None,
+                         stream: bool, route_info: dict[str, str] | None):
+    """Every Hermes auxiliary task on a Gemini route: the requested model, else the catalog's lightest.
 
-
-def summarize_for_compaction(model: str, messages: list, route_info: dict[str, str] | None):
+    A fresh client and ACP scope per call, so a parent turn's open session (awaiting a tool result)
+    is never touched; the credential slot is shared (AGE-17). Refusals surface as ``AgyError``.
+    """
     from agent.auxiliary_client import (
         _aux_interrupt_cancel_requested,
         _notify_aux_dispatch,
@@ -67,28 +79,33 @@ def summarize_for_compaction(model: str, messages: list, route_info: dict[str, s
         _relay_sync_completion,
         _validate_llm_response,
     )
+    from hermes_runtime.standalone.agy_runtime import profile_for
 
-    route = _compaction_route.get()
-    if route is None or route[1] != model or route[0].home != get_hermes_home():
-        raise AgyError("unavailable")
-    client, _ = route
+    profile = profile_for(get_hermes_home())
+    model = model or profile.catalog().lightest()
     if route_info is not None:
         route_info.update(provider=PROVIDER, model=model)
+    client = profile.create_client(cancelled=_aux_interrupt_cancel_requested)
 
     def complete(request):
-        # A live chat ACP session may still be awaiting a tool result.
         with acp_turn_scope():
-            request_client = client.for_request(cancelled=_aux_interrupt_cancel_requested)
             _notify_aux_dispatch()
-            result = request_client.create(model=model, messages=request["messages"])
+            result = client.create(model=model, messages=request["messages"], tools=tools, stream=stream)
             _notify_aux_provider_response()
             return result
 
+    if stream:
+        return complete({"messages": messages})
     response = _relay_sync_completion(
         client, {"model": model, "messages": messages}, provider=PROVIDER,
         api_mode="chat_completions", create=complete,
     )
-    return _validate_llm_response(response, "compression", provider=PROVIDER)
+    return _validate_llm_response(response, task, provider=PROVIDER)
+
+
+async def auxiliary_completion_async(task, model, messages, tools, route_info):
+    import asyncio
+    return await asyncio.to_thread(auxiliary_completion, task, model, messages, tools, False, route_info)
 
 
 def _history_ids(rows):

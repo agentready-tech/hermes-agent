@@ -9,8 +9,10 @@ import pytest
 
 from hermes_runtime.standalone import agy_runtime
 from hermes_state import SessionDB
-from providers.agy_policy import MODEL, PROMPT_LIMIT, PROVIDER
+from providers.agy_policy import PROMPT_LIMIT, PROVIDER
 from tests.agent.test_gemini_antigravity_transport import Authority, SCHEMA, TOOLS
+
+MODEL = "gemini-4-hydrogen"  # a non-default entry of the fixture catalog
 
 pytestmark = pytest.mark.platforms("posix")
 
@@ -22,6 +24,7 @@ def proposal(identity, text=None, *, name="fixture_echo"):
 
 @pytest.fixture
 def native(tmp_path, monkeypatch):
+    from agent import title_generator
     from hermes_constants import get_hermes_home
     from run_agent import AIAgent
     from tools.registry import registry
@@ -43,6 +46,8 @@ def native(tmp_path, monkeypatch):
         return json.dumps(args)
 
     registry.register("fixture_echo", "fixture_echo", {"name": "fixture_echo", "parameters": SCHEMA}, echo)
+    # A title upgrade is an auxiliary Gemini request racing the turn; these tests count the turn's own workers.
+    monkeypatch.setattr(title_generator, "_model_title_upgrade_enabled", lambda: False)
     monkeypatch.setattr(model_tools, "get_tool_definitions", lambda *_, **__: TOOLS)
 
     def start(*steps, active_db=db, acp=False, model=MODEL):
@@ -52,9 +57,10 @@ def native(tmp_path, monkeypatch):
 
             def spawn_acp(owner, generation, operation, payload):
                 assert (owner, generation, operation) == (home, "fixture-generation", "inference")
-                assert json.loads(payload)["model"] == model
+                requested = json.loads(payload)["model"]
+                assert requested in authority.models(owner, generation)
                 script = Path(__file__).with_name("agy_acp_fixture.py")
-                child = subprocess.Popen([sys.executable, "-I", str(script), str(tmp_path), model],
+                child = subprocess.Popen([sys.executable, "-I", str(script), str(tmp_path), requested],
                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                          start_new_session=True)
                 child.agy_request_frame = request_frame("acp", payload)
@@ -99,7 +105,8 @@ def test_acp_keeps_one_worker_for_both_durable_tool_calls_and_steer(native, mode
         agent.close()
 
 
-def test_acp_compacts_large_history_through_the_selected_model(native, monkeypatch):
+def test_acp_compacts_large_history_on_the_lightest_catalog_model(native, monkeypatch):
+    """Compression is an auxiliary task: one rule for all of them (AGE-35), not the chat model."""
     from agent.model_metadata import estimate_messages_tokens_rough
 
     start, calls, db, _, session = native
@@ -129,7 +136,7 @@ def test_acp_compacts_large_history_through_the_selected_model(native, monkeypat
 
         assert result["final_response"] == "Проверено ACP ☃", result.get("error")
         summary, chat = requests
-        assert summary["model"] == chat["model"] == model
+        assert (summary["model"], chat["model"]) == ("gemini-4-hydrogen", model)
         assert summary["tools"] == [] and chat["tools"]
         summary_input = summary["messages"][0]["content"]
         assert "Original archived decision." in summary_input

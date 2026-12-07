@@ -11,9 +11,12 @@ from hermes_runtime.standalone import agy_runtime
 from hermes_runtime.standalone.agy_runtime import StagedStore
 from hermes_runtime.standalone.panel_agy_login import Attempt, GeminiSubscriptions
 from hermes_runtime.standalone.panel_subscriptions import Subscriptions
-from providers.agy_policy import AgyError, MODEL, PROVIDER
+from providers.agy_catalog import Catalog
+from providers.agy_policy import AgyError, PROVIDER
 from tests.agent.agy_fixture import spawn, spawn_acp
 from tests.waiting import wait_until
+
+MODEL = "gemini-4-hydrogen"  # a non-default entry of the fixture catalog
 
 pytestmark = pytest.mark.platforms("posix")
 VIEWER = "a" * 43
@@ -51,7 +54,7 @@ class FixtureAuthority:
 
     def models(self, home, generation):
         assert home == self.home and generation == self.active(home)
-        return ((MODEL, MODEL),)
+        return Catalog(((MODEL, MODEL),), MODEL)
 
     def spawn_staged(self, home, stage, op, request):
         assert home == self.home and op in {"login", "probe"}
@@ -206,10 +209,10 @@ def test_panel_lists_and_saves_only_models_from_the_connected_acp_profile(tmp_pa
 
     def model_catalog(home, generation):
         assert (home, generation) == (a.home, "A-fixture")
-        return (("gemini-4-neon", "Gemini 4 Neon"), (MODEL, MODEL))
+        return Catalog((("gemini-4-neon", "Gemini 4 Neon"), (MODEL, MODEL)), "gemini-4-neon")
 
     monkeypatch.setattr(store_a, "models", model_catalog, raising=False)
-    monkeypatch.setattr(store_b, "models", lambda *_: ((MODEL, MODEL),), raising=False)
+    monkeypatch.setattr(store_b, "models", lambda *_: Catalog(((MODEL, MODEL),), MODEL), raising=False)
     assert rpc(a, "models")["models"] == [{"id": "gemini-4-neon", "label": "Gemini 4 Neon"},
                                          {"id": MODEL, "label": MODEL}]
     before = b._config()
