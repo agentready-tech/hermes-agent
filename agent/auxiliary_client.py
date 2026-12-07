@@ -31,7 +31,6 @@ from agent.error_classifier import (
     is_reasoning_field_rejection,
     is_reasoning_required_rejection,
 )
-from agent import agy_turn
 from agent.auxiliary_client_registry import resolve_aux_verify as _resolve_aux_verify
 from agent.auxiliary_latency import _elapsed_ms, _stamp_latency_once
 from agent.auxiliary_reasoning_floor import remember_reasoning_floor, with_reasoning_floor
@@ -8144,6 +8143,7 @@ def _call_llm_impl(
     stream_options: dict | None = None, route_info: Optional[dict[str, str]] = None,
 ) -> Any:
     """Resolve and invoke a sync auxiliary route; streaming callers own validation and recovery."""
+    from agent import agy_turn
     from providers.agy_policy import is_agy
     if task == "compression" and is_agy((main_runtime or {}).get("provider")):
         return agy_turn.summarize_for_compaction(main_runtime["model"], messages, route_info)
@@ -8331,6 +8331,7 @@ async def _async_call_llm_impl(
 ) -> Any:
     """Centralized asynchronous LLM call; see call_llm() for full documentation.
     No per-request header / api_mode override on the async entry point."""
+    from agent import agy_turn
     if (gemini := agy_turn.auxiliary_route(task, provider, model, base_url, api_key, main_runtime)) is not None:
         return await agy_turn.auxiliary_completion_async(task, *gemini, messages, tools, route_info, timeout)
     req, retry_kwargs, candidate_kwargs = _plan_aux_call(
