@@ -7,7 +7,7 @@ import subprocess
 import time
 from contextlib import suppress
 
-from providers.agy_policy import AgyError
+from providers.agy_policy import AgyError, BUSY_EXIT
 
 STDERR_LIMIT = 64 * 1024
 
@@ -42,6 +42,15 @@ def stop(child):
     child.wait(timeout=0.5)
 
 
+def exit_failure(child):
+    """Failure for a child whose output ended; a held credential slot is never a transport fault."""
+    try:
+        status = child.wait(timeout=1)
+    except subprocess.TimeoutExpired:
+        status = None
+    return AgyError("busy" if status == BUSY_EXIT else "transport")
+
+
 def communicate(child, consume, *, timeout, cancelled, input_data=None, diagnostics: bytearray | None = None):
     """Drain both pipes. A caller-owned buffer retains stderr even when the drain raises."""
     deadline = time.monotonic() + timeout
@@ -55,7 +64,10 @@ def communicate(child, consume, *, timeout, cancelled, input_data=None, diagnost
             if prefix or input_data is not None:
                 selector.register(child.stdin, selectors.EVENT_WRITE, None)
                 os.set_blocking(child.stdin.fileno(), False)
-            return _drain(child, selector, deadline, cancelled, diagnostics, input_data, prefix)
+            status, output = _drain(child, selector, deadline, cancelled, diagnostics, input_data, prefix)
+        if status == BUSY_EXIT:
+            raise AgyError("busy")
+        return status, output
     except (OSError, subprocess.SubprocessError):
         raise AgyError("transport") from None
     finally:

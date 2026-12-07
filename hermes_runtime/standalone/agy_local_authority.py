@@ -17,7 +17,7 @@ from hermes_runtime.standalone.agy_local_worker import LOCAL_CONFIG, LOCAL_STORE
 from hermes_runtime.standalone.agy_runtime import LOGIN_COMMAND, StagedStore
 from hermes_runtime.standalone.agy_slot import GENERATION, request_frame
 from providers.agy_acp_wire import Peer
-from providers.agy_policy import AgyError, valid_model_id
+from providers.agy_policy import AgyError, BUSY_EXIT, valid_model_id
 from providers.agy_process import close_child
 from utils import atomic_json_write
 
@@ -254,8 +254,8 @@ class LocalAuthority:
                                          start_new_session=True, env={"LANG": "C.UTF-8"},
                                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             try:
-                if child.wait(timeout=12) != 0:
-                    raise AgyError("unavailable")
+                if (status := child.wait(timeout=12)) != 0:
+                    raise AgyError("busy" if status == BUSY_EXIT else "unavailable")
             finally:
                 close_child(child)
         except (OSError, subprocess.SubprocessError):

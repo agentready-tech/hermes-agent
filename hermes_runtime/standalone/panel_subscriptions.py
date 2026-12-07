@@ -100,6 +100,7 @@ class Subscriptions:
                     message = {
                         "auth_required": "Сначала подключите выбранную подписку.",
                         "auth_expired": "Подключите Gemini заново.",
+                        "busy": "Gemini сейчас занят другой операцией. Повторите попытку чуть позже.",
                         "protocol": "Проверьте данные подключения Gemini.",
                         "unsupported_model": "Эта модель недоступна для подключённой подписки Gemini.",
                     }.get(error.code, "Gemini недоступен в этом окружении.")

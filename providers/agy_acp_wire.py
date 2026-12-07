@@ -7,7 +7,7 @@ import time
 from subprocess import SubprocessError
 
 from providers.agy_policy import AgyError, PROMPT_LIMIT
-from providers.agy_process import STDERR_LIMIT, close_child
+from providers.agy_process import STDERR_LIMIT, close_child, exit_failure
 
 WIRE_LIMIT = 2 * PROMPT_LIMIT + 4096
 
@@ -90,8 +90,10 @@ class Peer:
                 row = self.lines.pop()
                 if row is not None:
                     return row
+                if self.eof:
+                    raise exit_failure(self.child)
                 remaining = deadline() - time.monotonic()
-                if self.eof or remaining <= 0:
+                if remaining <= 0:
                     raise AgyError("transport")
                 for key, _ in self.selector.select(min(0.05, remaining)):
                     if key.data == "stdin":

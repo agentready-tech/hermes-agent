@@ -14,7 +14,7 @@ import time
 from hermes_runtime.standalone import agy_acp_worker
 from hermes_runtime.standalone.agy_keyring import private_keyring
 from hermes_runtime.standalone.agy_runtime import LOGIN_COMMAND, child_environment
-from providers.agy_policy import AgyError, PROMPT_LIMIT
+from providers.agy_policy import AgyError, BUSY_EXIT, PROMPT_LIMIT
 from providers.agy_process import close_child
 
 MAX_FRAME = 2 * PROMPT_LIMIT + 128  # The frame adds JSON escaping to the encoded prompt.
@@ -96,8 +96,7 @@ def supervise_login(child, incoming, *, timeout=900):
         close_child(child)
 
 
-def run(store, scratch, incoming, *, launcher):
-    argv, payload = read_command(incoming)
+def run(store, scratch, incoming, argv, payload, *, launcher):
     home = scratch / "home"
     workdir = scratch / "work"
     home.mkdir(mode=0o700)
@@ -125,11 +124,17 @@ def operate(action, generation, *, auth, launcher=None):
 
     if not GENERATION.fullmatch(generation):
         raise AgyError("unavailable")
+    command = read_command(sys.stdin.fileno()) if action == "launch" else None
+    # Model requests share the slot: a parent's open ACP session must not block its subagent.
+    # Login, prepare and clear rewrite the credential store, so they own the slot alone.
+    shared = command is not None and command[1] is not None
     marker = auth / "generation"
     home = auth / "home"
     with (auth / "worker.lock").open("a") as lock:
-        # A slot has one keyring worker at a time.
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            fcntl.flock(lock, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise AgyError("busy") from None
         if action == "prepare":
             marker.unlink(missing_ok=True)
             if home.exists():
@@ -146,4 +151,9 @@ def operate(action, generation, *, auth, launcher=None):
         if action != "launch" or launcher is None:
             raise AgyError("unavailable")
         with TemporaryDirectory(prefix="agy-", dir="/tmp") as scratch:
-            return run(home, Path(scratch), sys.stdin.fileno(), launcher=launcher)
+            return run(home, Path(scratch), sys.stdin.fileno(), *command, launcher=launcher)
+
+
+def exit_status(error):
+    """Worker exit status for a failed operation; the host reads BUSY_EXIT as a held slot."""
+    return BUSY_EXIT if isinstance(error, AgyError) and error.code == "busy" else 125
