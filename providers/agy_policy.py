@@ -18,7 +18,7 @@ _MESSAGES = {
     "auth_required": "Connect Gemini Antigravity in the protected Panel first.",
     "auth_expired": "Reconnect Gemini Antigravity in the protected Panel.",
     "transport": "Gemini Antigravity did not complete the request.",
-    "busy": "Gemini Antigravity is busy with sign-in or setup. Try again shortly.",
+    "busy": "Gemini Antigravity is busy with another operation. Try again shortly.",
     "protocol": "Gemini Antigravity returned an invalid response.",
     "containment": "Gemini Antigravity violated the process policy; the route is closed.",
     "unsupported_input": "Gemini Antigravity accepts only text and canonical tool history.",

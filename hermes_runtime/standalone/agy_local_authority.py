@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from functools import lru_cache
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -13,7 +14,7 @@ from threading import Lock
 import time
 
 from hermes_constants import get_default_hermes_root, named_profile_is_live
-from hermes_runtime.standalone.agy_local_worker import LOCAL_CONFIG, LOCAL_STORE, SLOT_UID, command
+from hermes_runtime.standalone.agy_local_worker import LOCAL_CONFIG, LOCAL_STORE, SLOT_GID, SLOT_UID, command
 from hermes_runtime.standalone.agy_runtime import LOGIN_COMMAND, StagedStore
 from hermes_runtime.standalone.agy_slot import GENERATION, request_frame
 from providers.agy_acp_wire import Peer
@@ -22,6 +23,9 @@ from providers.agy_process import close_child
 from utils import atomic_json_write
 
 SLOTS = ("a", "b")
+# Any well-formed generation: a sweep only acts on a slot whose marker is already gone.
+SWEEP = "0" * 32
+logger = logging.getLogger(__name__)
 
 
 def owned_profile(home):
@@ -81,14 +85,40 @@ class LocalAuthority:
         descriptor = os.open(self.profile_store() / slot, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
         try:
             info = os.fstat(descriptor)
-            if (info.st_uid, info.st_gid) != (SLOT_UID, SLOT_UID) or info.st_mode & 0o077:
+            if (info.st_uid, info.st_gid) != (SLOT_UID, SLOT_GID) or info.st_mode & 0o077:
                 raise AgyError("unavailable")
             yield descriptor
         finally:
             os.close(descriptor)
 
+    def revoked(self, slot):
+        with self.store(slot) as descriptor:
+            try:
+                os.stat("generation", dir_fd=descriptor, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                return False
+            try:
+                os.stat("home", dir_fd=descriptor, follow_symlinks=False)
+            except FileNotFoundError:
+                return False
+            return True
+
+    def sweep(self):
+        """Delete credentials of generations cleared while a request still held their slot."""
+        for slot in SLOTS:
+            if not self.revoked(slot):
+                continue
+            try:
+                self.control(slot, "clear", SWEEP)
+            except AgyError as error:
+                # Still held, or a prepare took the slot: the next authority operation retries.
+                logger.debug("Gemini Antigravity slot sweep deferred (slot=%s, reason=%s)", slot, error.code)
+
     def stage(self, home):
         with self.locked(home) as state:
+            self.sweep()
             current = self.current(state.get("active"))
             slot = "b" if current and current["slot"] == "a" else "a"
             generation = secrets.token_hex(16)
@@ -200,6 +230,7 @@ class LocalAuthority:
 
     def spawn(self, home, generation, operation, request):
         with self.locked(home) as state:
+            self.sweep()
             row = self.current(state.get("active"))
             if not row or row["generation"] != generation:
                 raise AgyError("auth_required")

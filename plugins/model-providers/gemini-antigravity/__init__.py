@@ -126,7 +126,12 @@ class Client:
             if isinstance(error, OSError):
                 raise AgyError("transport") from None
             if error.code in {"auth_expired", "containment"}:
-                self.authority.withdraw(self.home, self.generation, error.code)
+                try:
+                    self.authority.withdraw(self.home, self.generation, error.code)
+                except AgyError as cleanup:
+                    # The caller needs the reason the route closed, not the cleanup outcome.
+                    logger.warning("Gemini Antigravity withdrawal incomplete (reason=%s, cleanup=%s)",
+                                   error.code, cleanup.code)
             raise
         finally:
             scope.lock.release()

@@ -91,7 +91,9 @@ def supervise_login(child, incoming, *, timeout=900):
                     raise AgyError("protocol")
                 pending.extend(data)
                 forward_code(child, pending)
-            return status if status >= 0 else 128 - status
+            status = status if status >= 0 else 128 - status
+            # BUSY_EXIT means a held slot and only this worker reports it; a CLI exit 75 is a failed login.
+            return 1 if status == BUSY_EXIT else status
     finally:
         close_child(child)
 
@@ -126,8 +128,9 @@ def operate(action, generation, *, auth, launcher=None):
         raise AgyError("unavailable")
     command = read_command(sys.stdin.fileno()) if action == "launch" else None
     # Model requests share the slot: a parent's open ACP session must not block its subagent.
-    # Login, prepare and clear rewrite the credential store, so they own the slot alone.
-    shared = command is not None and command[1] is not None
+    # Login and prepare rewrite the credential store, so they own the slot alone. Clear revokes
+    # under a shared lock and deletes the files only once nothing holds the slot.
+    shared = action == "clear" or (command is not None and command[1] is not None)
     marker = auth / "generation"
     home = auth / "home"
     with (auth / "worker.lock").open("a") as lock:
@@ -142,16 +145,36 @@ def operate(action, generation, *, auth, launcher=None):
             home.mkdir(mode=0o700)
             marker.write_text(generation, encoding="ascii")
             return 0
+        if action == "clear":
+            return clear(lock, marker, home, generation)
         if not marker.is_file() or marker.read_text(encoding="ascii") != generation:
             raise AgyError("unavailable")
-        if action == "clear":
-            marker.unlink()
-            shutil.rmtree(home)
-            return 0
         if action != "launch" or launcher is None:
             raise AgyError("unavailable")
         with TemporaryDirectory(prefix="agy-", dir="/tmp") as scratch:
             return run(home, Path(scratch), sys.stdin.fileno(), *command, launcher=launcher)
+
+
+def clear(lock, marker, home, generation):
+    """Revoke the generation at once; its files go when no request holds the slot.
+
+    A home without a marker exists only here and inside prepare's exclusive lock, so the
+    authority treats it as revoked and sweeps it with this operation later.
+    """
+    import fcntl
+
+    if marker.is_file():
+        if marker.read_text(encoding="ascii") != generation:
+            raise AgyError("unavailable")
+        marker.unlink(missing_ok=True)  # From here every new launch on this slot is unavailable.
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return 0  # A running request keeps its files until a later sweep.
+    # The shared-to-exclusive upgrade is not atomic: a prepare may have run in between.
+    if not marker.exists() and home.exists():
+        shutil.rmtree(home)
+    return 0
 
 
 def exit_status(error):

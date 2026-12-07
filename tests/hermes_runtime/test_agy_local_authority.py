@@ -6,7 +6,6 @@ import json
 import os
 from pathlib import Path
 import runpy
-import stat
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -37,14 +36,7 @@ def provisioned(tmp_path, monkeypatch):
     storage.mkdir()
     monkeypatch.setattr(agy_local_authority, "LOCAL_STORE", storage)
     monkeypatch.setattr(agy_local_authority, "SLOT_UID", os.geteuid())
-    if os.getegid() != os.geteuid():
-        def fixture_owner(fd, fstat=os.fstat):
-            info = fstat(fd)
-            if stat.S_ISDIR(info.st_mode):
-                return SimpleNamespace(st_mode=info.st_mode, st_uid=info.st_uid, st_gid=info.st_uid)
-            return info
-
-        monkeypatch.setattr(agy_local_authority.os, "fstat", fixture_owner)
+    monkeypatch.setattr(agy_local_authority, "SLOT_GID", os.getegid())
 
     def profile(letter):
         home = tmp_path / "profiles" / ("env_" + letter * 32)
@@ -53,6 +45,7 @@ def provisioned(tmp_path, monkeypatch):
         parent.mkdir(mode=0o700)
         for slot in ("a", "b"):
             (parent / slot).mkdir(mode=0o700)
+            os.chown(parent / slot, -1, os.getegid())  # BSD mkdir takes the parent's group
         owner = LocalAuthority(home)
 
         def control(slot, action, generation):
