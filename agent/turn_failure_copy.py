@@ -58,14 +58,28 @@ def untyped_failed_turn_display_kind(role: Any, content: Any) -> Optional[str]:
     return None
 
 
+def turn_ran_tools(turn_messages: Any) -> bool:
+    """Whether a tool may have run in these rows (a tool result, or an assistant tool call)."""
+    return any(
+        isinstance(row, dict)
+        and (row.get("role") == "tool" or (row.get("role") == "assistant" and row.get("tool_calls")))
+        for row in turn_messages or ()
+    )
+
+
 def failed_turn_notice(turn_messages: Any) -> str:
     """Boundary copy for a failed turn: never claim "not processed" when a tool may have run."""
-    for row in turn_messages or ():
-        if isinstance(row, dict) and (
-            row.get("role") == "tool" or (row.get("role") == "assistant" and row.get("tool_calls"))
-        ):
-            return PARTIAL_FAILED_TURN_NOTICE
-    return FAILED_TURN_NOTICE
+    return PARTIAL_FAILED_TURN_NOTICE if turn_ran_tools(turn_messages) else FAILED_TURN_NOTICE
+
+
+def failed_turn_boundary(result: Any, turn_messages: Any) -> str:
+    """The assistant row that closes a failed turn in history. A plan limit closes on its ``error``:
+    the AgentSee proxy's sentence, plus the "verify their effects" warning when a tool ran
+    (``turn_recovery._plan_limit_result``). Panel replays this row as the employee's reply, and
+    "send it again" would contradict the reset time the sentence names (AGE-40)."""
+    if isinstance(result, dict) and result.get("failure_reason") == "plan_limit":
+        return str(result.get("error") or "")
+    return failed_turn_notice(turn_messages)
 
 
 def provider_label_for(provider: Any) -> str:

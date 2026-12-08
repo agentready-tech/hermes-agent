@@ -30,8 +30,8 @@ from agent.message_sanitization import (
 from agent.thinking_timeout_guidance import build_thinking_timeout_guidance, is_thinking_timeout
 from agent.vision_message_prep import _provider_model_key
 from agent.turn_failure_copy import (
-    CONTENT_POLICY_NEXT_STEPS, content_policy_copy, exhausted_copy, limit_reset_copy, nonretryable_copy,
-    provider_label_for, site_copy, stamp_failure,
+    CONTENT_POLICY_NEXT_STEPS, PARTIAL_FAILED_TURN_NOTICE, content_policy_copy, exhausted_copy, limit_reset_copy,
+    nonretryable_copy, provider_label_for, site_copy, stamp_failure, turn_ran_tools,
 )
 from agent.turn_retry_state import TurnRetryState
 from agent.turn_recovery_codex import _is_codex_token_expired, _recover_stale_codex_reasoning
@@ -969,6 +969,7 @@ _NONRETRYABLE_LABELS = {
     FailoverReason.ssl_cert_verification: "The provider's security certificate could not be verified",
     # Only reached after the one-shot image shrink ran (recover_after_classification sets the flag first).
     FailoverReason.image_too_large: "Request still exceeded the provider's size limit after shrinking images",
+    FailoverReason.plan_limit: "The plan limit for this employee is used up",
 }
 
 
@@ -988,7 +989,7 @@ def nonretryable_client_error_result(
     agent: Any, api_error: Exception, classified: Any, *, status_code: Optional[int],
     api_kwargs: Any, api_messages: Any, messages: list[dict[str, Any]], conversation_history: Any,
     api_call_count: int, approx_tokens: int, provider: Any, base_url: Any, model: Any,
-    delivered: str = "",
+    delivered: str = "", turn_start: Any = None,
 ) -> dict[str, Any]:
     """Terminal path for a non-retryable 4xx once fallback is exhausted: debug dump, flush
     the retry trace, print auth / billing / content-policy / TLS guidance, persist (skipped
@@ -1000,6 +1001,11 @@ def nonretryable_client_error_result(
         agent._dump_api_request_debug(api_kwargs, reason="non_retryable_client_error", error=api_error)
     # Terminal — flush buffered context so the user sees what was tried before the abort.
     agent._flush_status_buffer()
+    if classified.reason == FailoverReason.plan_limit:
+        return _plan_limit_result(
+            agent, api_error, classified, messages=messages, conversation_history=conversation_history,
+            api_call_count=api_call_count, delivered=delivered, turn_start=turn_start,
+        )
     # Summarize once: Cloudflare/proxy HTML pages and raw provider bodies must be
     # collapsed here or they leak verbatim via the ``error`` field.
     _nonretryable_summary = agent._summarize_api_error(api_error)
@@ -1110,6 +1116,32 @@ def nonretryable_client_error_result(
         # The card form: the desktop renders the sign-in as a button, so no "To sign in" tail.
         _stamp_free_tier(result, _kind,
                          _welcome_tier_guidance(classified, model=model, in_chat=True, door=False))
+    return result
+
+
+def _plan_limit_result(
+    agent: Any, api_error: Exception, classified: Any, *, messages: list[dict[str, Any]],
+    conversation_history: Any, api_call_count: int, delivered: str, turn_start: Any,
+) -> dict[str, Any]:
+    """The AgentSee proxy's sentence (window, reset time, how to skip the wait) is the chat copy:
+    no ``HTTP 429:`` prefix, no 300-char cut, no provider boilerplate, no reset line (the sentence
+    names it). When a tool already ran this turn the usual "verify their effects" warning follows.
+    ``error`` carries the same text: Panel shows it, and it is the row that closes the turn in
+    history (``failed_turn_boundary``)."""
+    logger.warning("%sPlan limit reached, no fallback left: %s", agent.log_prefix, api_error)
+    agent._persist_session(messages, conversation_history)
+    # Unknown turn start: hedge over the whole list, as the durable closer does.
+    turn = messages[turn_start:] if isinstance(turn_start, int) and 0 <= turn_start < len(messages) else messages
+    text = classified.message
+    if turn_ran_tools(turn):
+        text = f"{text}\n\n{PARTIAL_FAILED_TURN_NOTICE}"
+    final_response, keep_partial = _with_delivered_partial(text, text, delivered)
+    result = _failed_turn_result(final_response, messages, api_call_count, text)
+    result.update({"failure_reason": classified.reason.value, "failure_retryable": False})
+    if keep_partial:
+        result["partial"] = True
+    if (resets_at := limit_reset_epoch(agent, api_error)) is not None:
+        result["failure_resets_at"] = resets_at
     return result
 
 
