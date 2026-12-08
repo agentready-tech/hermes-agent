@@ -240,7 +240,7 @@ class GatewayTurnPersistenceMixin:
 
     def _hmwa_chat_failed_turn_notice(self, agent_result):
         """The notice for the chat reply. None for a plan limit: the reply already is the proxy's
-        sentence, which names when the limit lifts (AGE-40)."""
+        sentence, which names when the limit lifts, with the tool warning when one ran (AGE-40)."""
         if agent_result.get("failure_reason") == "plan_limit":
             return None
         return self._hmwa_failed_turn_notice(agent_result)

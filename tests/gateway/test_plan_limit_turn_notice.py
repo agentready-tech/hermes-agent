@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 import gateway.run as gateway_run
-from agent.turn_failure_copy import FAILED_TURN_NOTICE
+from agent.turn_failure_copy import FAILED_TURN_NOTICE, PARTIAL_FAILED_TURN_NOTICE
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter, SendResult
 from gateway.platforms.event import MessageEvent
@@ -64,9 +64,9 @@ def _runner(adapter, result) -> gateway_run.GatewayRunner:
     return runner
 
 
-def _failed(text: str, reason: str) -> dict:
+def _failed(text: str, reason: str, messages=None) -> dict:
     return {"final_response": text, "error": text, "failed": True, "completed": False, "failure_reason": reason,
-            "failure_retryable": False, "messages": [{"role": "user", "content": "hello"}], "tools": [],
+            "failure_retryable": False, "messages": messages or [{"role": "user", "content": "hello"}], "tools": [],
             "history_offset": 0, "api_calls": 1, "last_prompt_tokens": 0}
 
 
@@ -97,3 +97,16 @@ async def test_other_failures_keep_the_resend_notice(monkeypatch, tmp_path):
     sent, boundary = await _deliver(monkeypatch, tmp_path, _failed("The model provider rejected the request.", "format_error"))
     assert len(sent) == 1 and sent[0].endswith(FAILED_TURN_NOTICE)
     assert boundary["role"] == "assistant" and boundary["content"] == FAILED_TURN_NOTICE
+
+
+@pytest.mark.asyncio
+async def test_plan_limit_after_a_tool_keeps_one_side_effect_warning(monkeypatch, tmp_path):
+    """The agent already appended the warning; the gateway adds no second notice in chat or history."""
+    text = f"{MESSAGE}\n\n{PARTIAL_FAILED_TURN_NOTICE}"
+    messages = [{"role": "user", "content": "hello"},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function",
+                                                                     "function": {"name": "todo", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": "ok"}]
+    sent, boundary = await _deliver(monkeypatch, tmp_path, _failed(text, "plan_limit", messages))
+    assert sent == [text]
+    assert boundary["content"] == text

@@ -10,7 +10,7 @@ import pytest
 from openai import OpenAI
 
 from agent.error_classifier import FailoverReason, classify_api_error
-from agent.turn_failure_copy import FAILED_TURN_NOTICE
+from agent.turn_failure_copy import FAILED_TURN_NOTICE, PARTIAL_FAILED_TURN_NOTICE
 from run_agent import AIAgent
 
 PROXY_URL = "https://panel.example/app/api/agents/env_1/inference/v1"
@@ -127,6 +127,29 @@ def test_plan_limit_without_fallback_ends_the_turn_with_the_proxy_text(code):
     # Panel shows ``error``, Telegram and the TUI ``final_response``: both carry the sentence whole.
     assert result["final_response"] == MESSAGE
     assert result["error"] == MESSAGE
+    assert PARTIAL_FAILED_TURN_NOTICE not in result["final_response"]
+
+
+def test_plan_limit_after_a_tool_call_keeps_the_side_effect_warning():
+    """A tool already ran this turn: the proxy's sentence is followed by the usual "verify their
+    effects" warning, in ``final_response`` (Telegram) and ``error`` (Panel, history boundary)."""
+    agent = _agent()
+    calls = []
+
+    def fake_call(api_kwargs):
+        calls.append(agent.provider)
+        if len(calls) == 1:
+            call = SimpleNamespace(id="call_1", type="function",
+                                   function=SimpleNamespace(name="todo", arguments="{}"))
+            msg = SimpleNamespace(content="", tool_calls=[call])
+            return SimpleNamespace(choices=[SimpleNamespace(message=msg, finish_reason="tool_calls")],
+                                   model="glm-5", usage=None)
+        raise _proxy_429("fair_use_limit_exceeded")
+
+    result = _run(agent, fake_call)
+    expected = f"{MESSAGE}\n\n{PARTIAL_FAILED_TURN_NOTICE}"
+    assert result["failure_reason"] == "plan_limit"
+    assert result["final_response"] == expected and result["error"] == expected
 
 
 def test_telegram_delivers_the_proxy_text_unchanged():
@@ -137,8 +160,13 @@ def test_telegram_delivers_the_proxy_text_unchanged():
     assert _sanitize_gateway_final_response("telegram", MESSAGE) == MESSAGE
 
 
-@pytest.mark.parametrize("reason, boundary", [("plan_limit", MESSAGE), ("format_error", FAILED_TURN_NOTICE)])
-def test_durable_failed_turn_boundary(reason, boundary):
+@pytest.mark.parametrize("reason, error, boundary", [
+    ("plan_limit", MESSAGE, MESSAGE),
+    # The warning is already in ``error`` (``_plan_limit_result``): the boundary must not repeat it.
+    ("plan_limit", f"{MESSAGE}\n\n{PARTIAL_FAILED_TURN_NOTICE}", f"{MESSAGE}\n\n{PARTIAL_FAILED_TURN_NOTICE}"),
+    ("format_error", "HTTP 400: bad", FAILED_TURN_NOTICE),
+])
+def test_durable_failed_turn_boundary(reason, error, boundary):
     """Panel rereads history and shows the closing row as the employee's reply: under a plan limit it
     is the proxy's sentence, every other failure keeps the generic notice."""
     from agent.conversation_loop import _close_durable_failed_turn
@@ -149,7 +177,7 @@ def test_durable_failed_turn_boundary(reason, boundary):
                             model="glm-5", _flush_messages_to_session_db=MagicMock())
     messages = [{"role": "user", "content": "hello"}]
     _close_durable_failed_turn(agent, {"failed": True, "completed": False, "failure_reason": reason,
-                                       "error": MESSAGE if reason == "plan_limit" else "HTTP 400: bad",
+                                       "error": error,
                                        "messages": messages})
     assert messages[-1]["role"] == "assistant" and messages[-1]["content"] == boundary
     agent._flush_messages_to_session_db.assert_called_once_with(messages)
