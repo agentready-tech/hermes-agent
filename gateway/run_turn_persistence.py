@@ -234,7 +234,17 @@ class GatewayTurnPersistenceMixin:
     def _hmwa_add_failed_turn_notice(self, response, notice):
         """Make failed-turn delivery explicit without replacing the provider-specific guidance."""
         response = str(response or "").strip()
+        if not notice:
+            return response
         return f"{response}\n\n{notice}" if response else notice
+
+    def _hmwa_chat_failed_turn_notice(self, agent_result):
+        """The notice for the chat reply. None for a plan limit: the proxy's sentence names when the
+        limit lifts, and "send it again" would contradict it (AGE-40). The transcript boundary keeps
+        ``_hmwa_failed_turn_notice``."""
+        if agent_result.get("failure_reason") == "plan_limit":
+            return None
+        return self._hmwa_failed_turn_notice(agent_result)
 
     def _hmwa_failed_turn_notice(self, agent_result):
         """Choose retry guidance without assuming completed tool effects can be repeated safely."""
