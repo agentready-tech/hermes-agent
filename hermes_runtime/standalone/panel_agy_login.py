@@ -183,7 +183,7 @@ class GeminiSubscriptions:
             raise AgyError("unavailable")
         if method == "subscriptions.models":
             _, _, catalog = self.model_catalog()
-            return {"models": [{"id": name, "label": label} for name, label in catalog]}
+            return {"models": [{"id": name, "label": label} for name, label in catalog.entries]}
         authority = agy_runtime.admit(self.home, "login")
         with self.lock:
             if method == "subscriptions.login.start":

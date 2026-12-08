@@ -303,7 +303,7 @@ class Subscriptions:
             if not valid_model_id(model):
                 raise AgyError("unsupported_model")
             agy_authority, agy_generation, catalog = await asyncio.to_thread(self.gemini.model_catalog)
-            if not any(name == model for name, _ in catalog):
+            if model not in catalog:
                 raise AgyError("unsupported_model")
         if provider == GO_PROVIDER:
             if managed_fallback is not False or not valid_go_model_id(model):

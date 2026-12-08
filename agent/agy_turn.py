@@ -91,6 +91,84 @@ def summarize_for_compaction(model: str, messages: list, route_info: dict[str, s
     return _validate_llm_response(response, "compression", provider=PROVIDER)
 
 
+def auxiliary_route(task, provider, model, base_url, api_key, main_runtime) -> tuple[str | None] | None:
+    """``(model,)`` when an auxiliary task's route is Gemini Antigravity, else None.
+
+    Gemini owns the task when its route names it, or when an inherited route ("auto"/"main") lands on a
+    Gemini main runtime. The task's own model (call or ``auxiliary.<task>.model``) wins; without one it is
+    ``None`` (the live catalog's lightest). Never another provider. Compression is not routed here: its
+    summary stays on the chat model through ``summarize_for_compaction``.
+    """
+    from agent.auxiliary_client import _normalize_main_runtime, _read_main_provider, _resolve_task_provider_model
+
+    if task == "compression":
+        return None
+    if is_agy(provider):  # before resolution, which turns provider + agy:// base_url into "custom"
+        return (None if not model or model.lower() == "auto" else model,)
+    route_provider, route_model, *_ = _resolve_task_provider_model(task, provider, model, base_url, api_key)
+    if is_agy(route_provider):
+        return (route_model,)
+    if str(route_provider or "").strip().lower() in {"auto", "main"}:
+        if is_agy(_normalize_main_runtime(main_runtime).get("provider") or _read_main_provider()):
+            return (route_model,)
+    return None
+
+
+def auxiliary_completion(task: str | None, model: str | None, messages: list, tools: list | None, stream: bool,
+                         route_info: dict[str, str] | None, timeout: float | None, cancelled=lambda: False):
+    """Every routed auxiliary task: the task's model, else the live catalog's lightest.
+
+    A fresh client and ACP scope per call, so a parent turn's open session (awaiting a tool result)
+    is never touched; the credential slot is shared (AGE-17). ``timeout`` (the call's, else the task's
+    configured one) bounds the request. Refusals surface as ``AgyError``.
+    """
+    from agent.auxiliary_client import (
+        _aux_interrupt_cancel_requested,
+        _effective_aux_timeout,
+        _notify_aux_dispatch,
+        _notify_aux_provider_response,
+        _relay_sync_completion,
+        _validate_llm_response,
+    )
+    from hermes_runtime.standalone.agy_runtime import profile_for
+
+    profile = profile_for(get_hermes_home())
+    model = model or profile.catalog().lightest()
+    if route_info is not None:
+        route_info.update(provider=PROVIDER, model=model)
+    client = profile.create_client(cancelled=lambda: cancelled() or _aux_interrupt_cancel_requested())
+    timeout = _effective_aux_timeout(task, timeout)
+
+    def complete(request):
+        with acp_turn_scope():
+            _notify_aux_dispatch()
+            result = client.create(model=model, messages=request["messages"], tools=tools, stream=stream,
+                                   timeout_s=timeout)
+            _notify_aux_provider_response()
+            return result
+
+    if stream:
+        return complete({"messages": messages})
+    response = _relay_sync_completion(
+        client, {"model": model, "messages": messages}, provider=PROVIDER,
+        api_mode="chat_completions", create=complete,
+    )
+    return _validate_llm_response(response, task, provider=PROVIDER)
+
+
+async def auxiliary_completion_async(task, model, messages, tools, route_info, timeout):
+    """Run on a worker thread; cancelling the awaiting task stops the ACP request too."""
+    import asyncio
+
+    cancelled = Event()
+    try:
+        return await asyncio.to_thread(auxiliary_completion, task, model, messages, tools, False, route_info,
+                                       timeout, cancelled.is_set)
+    except asyncio.CancelledError:
+        cancelled.set()
+        raise
+
+
 def _history_ids(rows):
     for row in rows:
         if row.get("role") == "assistant":

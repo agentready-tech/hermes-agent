@@ -6,14 +6,17 @@ import json
 import pytest
 
 from hermes_runtime.standalone.panel_subscriptions import SubscriptionError
-from providers.agy_policy import MODEL, PROVIDER
+from providers.agy_policy import PROVIDER
 from tests.hermes_runtime.test_panel_agy_login import VIEWER, setup
+
+MODEL = "gemini-4-hydrogen"  # a non-default entry of the fixture catalog
 
 
 @pytest.mark.asyncio
 @pytest.mark.platforms("posix")
 @pytest.mark.parametrize("case", ["applied", "stale-revision", "switch-conflict", "foreign-session", "busy", "busy-stale"])
 async def test_native_subscription_apply_and_receipt(tmp_path, monkeypatch, case):
+    from agent import title_generator
     from hermes_cli.config import set_config_value
     from hermes_runtime.sessions import HOME_SESSION_ID
     from hermes_runtime.workspace.transport import profile_scope
@@ -28,6 +31,8 @@ async def test_native_subscription_apply_and_receipt(tmp_path, monkeypatch, case
     default_ctx = {"quiet_mode": True, "skip_context_files": True, "skip_memory": True, "enabled_toolsets": []}
     monkeypatch.setenv("HERMES_HOME", str(a.home))
     monkeypatch.setattr(server, "_restart_slash_worker", lambda *_: None)  # No long-lived background worker in this fixture.
+    # The title upgrade is an auxiliary Gemini call racing the turn; this test counts the turn's own request.
+    monkeypatch.setattr(title_generator, "_model_title_upgrade_enabled", lambda: False)
     main_sid, foreign_sid = "standalone-live-fixture", "standalone-other-fixture"
     with SessionDB(a.home / "state.db") as db, profile_scope(a.home):
         db.create_session(HOME_SESSION_ID, source="agentready", model=MODEL)

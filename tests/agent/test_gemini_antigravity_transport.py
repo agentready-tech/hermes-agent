@@ -13,9 +13,12 @@ from agent.agy_turn import acp_turn_scope, compaction_client_scope
 from hermes_runtime.standalone.agy_slot import request_frame
 from hermes_runtime.workspace.transport import profile_scope
 from providers import agy_process
-from providers.agy_policy import AgyError, MODEL, PROMPT_LIMIT, PROVIDER
+from providers.agy_catalog import Catalog
+from providers.agy_policy import AgyError, PROMPT_LIMIT, PROVIDER
 from providers.agy_process import communicate
 from tests.agent.agy_fixture import spawn, spawn_acp
+
+MODEL = "gemini-4-hydrogen"  # a non-default entry of the fixture catalog
 
 pytestmark = pytest.mark.platforms("posix")
 
@@ -42,6 +45,19 @@ class Authority:
 
     def withdraw(self, home, generation, reason):
         self.withdrawals.append((home, generation, reason))
+
+    def models(self, home, generation):
+        assert self.active(home) == generation
+        return fixture_catalog()
+
+
+def fixture_catalog():
+    """The ACP fixture account's catalog, parsed by the real worker."""
+    from hermes_runtime.standalone.agy_acp_worker import model_catalog
+    from tests.agent.agy_acp_fixture import config_options
+
+    models, default = model_catalog(config_options())
+    return Catalog(tuple(models.items()), default)
 
 
 def client(tmp_path, monkeypatch, *steps):

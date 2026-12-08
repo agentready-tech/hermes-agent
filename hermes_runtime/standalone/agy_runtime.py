@@ -5,7 +5,7 @@ from importlib import import_module
 from pathlib import Path
 
 from hermes_constants import get_hermes_home
-from providers.agy_policy import AgyError, BINARY, LOCAL_ENDPOINT, MODEL, PROVIDER, require_model
+from providers.agy_policy import AgyError, BINARY, LOCAL_ENDPOINT, PROVIDER, is_agy, require_model
 
 
 def admit(home, operation):
@@ -86,9 +86,19 @@ def profile_for(home):
     return module.AgyProfile(home, authority, generation)
 
 
+def configured_model():
+    """The saved Gemini model, when the profile's main route is Gemini."""
+    from hermes_cli.runtime_provider import _get_model_config
+
+    config = _get_model_config()
+    return config.get("default") if is_agy(config.get("provider")) else None
+
+
 def runtime(target_model):
-    profile_for(get_hermes_home())
-    model = target_model or MODEL
+    profile = profile_for(get_hermes_home())
+    # Neither requested nor saved: start where the account's own fresh session starts, never on a pinned
+    # ID. Only then is the live catalog consulted; a resolve with a model never spawns discovery.
+    model = target_model or configured_model() or profile.catalog().require_default()
     require_model(model)
     return {"provider": PROVIDER, "requested_provider": PROVIDER, "model": model,
             "base_url": LOCAL_ENDPOINT, "api_mode": "chat_completions", "api_key": "local-process",

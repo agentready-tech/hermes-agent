@@ -17,16 +17,24 @@ def receive(method):
     return request
 
 
+def config_options():
+    """The shape a real Antigravity account advertised (2026-12-07): a default plus non-Gemini-tier entries."""
+    return [{"id": "model", "currentValue": "gemini-4-neon",
+             "options": [{"group": "Gemini", "options": [
+                 {"value": "gemini-4-neon", "name": "Gemini 4 Neon"},
+                 {"value": "gemini-4-carbon", "name": "Gemini 4 Carbon"},
+                 {"value": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen"},
+                 {"value": "gemini-pro-orchestrator-neon", "name": "Orchestrator (Neon)"},
+             ]}, {"value": "claude-sonnet-5-5", "name": "Claude Sonnet 5.5"}]},
+            {"id": "thought_level", "currentValue": "high"}]
+
+
 def agent(model):
     request = receive("initialize")
     send({"id": request["id"], "result": {"protocolVersion": 1,
           "agentCapabilities": {"mcpCapabilities": {"http": True}}}})
     request = receive("session/new")
-    options = [{"id": "model", "currentValue": "gemini-4-neon",
-                "options": [{"group": "Gemini", "options": [
-                    {"value": "gemini-4-neon", "name": "Gemini 4 Neon"},
-                    {"value": "gemini-3.8-flash", "name": "Gemini 3.8 Flash"},
-                ]}]}, {"id": "thought_level", "currentValue": "high"}]
+    options = config_options()
     send({"id": request["id"], "result": {"sessionId": "fixture", "configOptions": options}})
     endpoints = request["params"]["mcpServers"]
     if model in {"probe", "models"}:
@@ -40,14 +48,11 @@ def agent(model):
             }}})
             send({"id": prompt["id"], "result": {"stopReason": "end_turn"}})
         return
-    if model == "gemini-3.8-flash-low":
-        for option, value in zip(options, ("gemini-3.8-flash", "low"), strict=True):
-            request = receive("session/set_config_option")
-            assert request["params"]["configId"] == option["id"] and request["params"]["value"] == value
-            option["currentValue"] = value
-            send({"id": request["id"], "result": {"configOptions": options}})
-    else:
-        assert model == "gemini-4-neon"
+    if model != options[0]["currentValue"]:
+        request = receive("session/set_config_option")
+        assert request["params"] == {"sessionId": "fixture", "configId": "model", "value": model}
+        options[0]["currentValue"] = model
+        send({"id": request["id"], "result": {"configOptions": options}})
     prompt = receive("session/prompt")
     if not endpoints:
         assert "TURNS TO SUMMARIZE" in prompt["params"]["prompt"][0]["text"]
