@@ -68,6 +68,15 @@ def failed_turn_notice(turn_messages: Any) -> str:
     return FAILED_TURN_NOTICE
 
 
+def failed_turn_boundary(result: Any, turn_messages: Any) -> str:
+    """The assistant row that closes a failed turn in history. A plan limit closes on the AgentSee
+    proxy's own sentence: Panel replays this row as the employee's reply, and "send it again"
+    would contradict the reset time the sentence names (AGE-40)."""
+    if isinstance(result, dict) and result.get("failure_reason") == "plan_limit":
+        return str(result.get("error") or "")
+    return failed_turn_notice(turn_messages)
+
+
 def provider_label_for(provider: Any) -> str:
     """Human-friendly provider name for chat copy (``"OpenRouter"``, ``"Nous Portal"``…)."""
     from hermes_cli.models import provider_label

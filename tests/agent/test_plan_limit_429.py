@@ -10,6 +10,7 @@ import pytest
 from openai import OpenAI
 
 from agent.error_classifier import FailoverReason, classify_api_error
+from agent.turn_failure_copy import FAILED_TURN_NOTICE
 from run_agent import AIAgent
 
 PROXY_URL = "https://panel.example/app/api/agents/env_1/inference/v1"
@@ -36,6 +37,17 @@ def test_plan_limit_codes_fall_back_without_retry_or_rotation(code, window):
     assert verdict.reason is FailoverReason.plan_limit
     assert (verdict.retryable, verdict.should_fallback, verdict.should_rotate_credential) == (False, True, False)
     assert verdict.message == MESSAGE
+
+
+def test_plan_limit_code_in_the_wrapped_body_shape():
+    """Clients that keep the whole response body (``{"error": {...}}``) classify the same."""
+    class _Err(Exception):
+        status_code = 429
+        response = None
+        body = {"error": {"type": "fallback_budget_exceeded", "message": MESSAGE, "window": "month"}}
+
+    verdict = classify_api_error(_Err("Error code: 429"), provider="custom")
+    assert verdict.reason is FailoverReason.plan_limit and verdict.message == MESSAGE
 
 
 def test_other_429_keeps_rate_limit_backoff_and_rotation():
@@ -96,6 +108,8 @@ def test_plan_limit_switches_to_the_employee_fallback_on_the_first_429():
     result = _run(agent, fake_call)
     assert calls == ["custom", "openrouter"]
     assert result["final_response"] == "answered by own provider"
+    # No primary cooldown armed: the plan-limit reason is outside the rate-limit cooldown family.
+    assert getattr(agent, "_rate_limit_backoff_count", 0) == 0
 
 
 @pytest.mark.parametrize("code", ["fair_use_limit_exceeded", "fallback_budget_exceeded"])
@@ -121,3 +135,21 @@ def test_telegram_delivers_the_proxy_text_unchanged():
     from gateway.run import _sanitize_gateway_final_response
 
     assert _sanitize_gateway_final_response("telegram", MESSAGE) == MESSAGE
+
+
+@pytest.mark.parametrize("reason, boundary", [("plan_limit", MESSAGE), ("format_error", FAILED_TURN_NOTICE)])
+def test_durable_failed_turn_boundary(reason, boundary):
+    """Panel rereads history and shows the closing row as the employee's reply: under a plan limit it
+    is the proxy's sentence, every other failure keeps the generic notice."""
+    from agent.conversation_loop import _close_durable_failed_turn
+
+    db = MagicMock()
+    db.latest_conversation_role.return_value = "user"
+    agent = SimpleNamespace(_session_db=db, session_id="sess-1", _persist_disabled=False, provider="custom",
+                            model="glm-5", _flush_messages_to_session_db=MagicMock())
+    messages = [{"role": "user", "content": "hello"}]
+    _close_durable_failed_turn(agent, {"failed": True, "completed": False, "failure_reason": reason,
+                                       "error": MESSAGE if reason == "plan_limit" else "HTTP 400: bad",
+                                       "messages": messages})
+    assert messages[-1]["role"] == "assistant" and messages[-1]["content"] == boundary
+    agent._flush_messages_to_session_db.assert_called_once_with(messages)

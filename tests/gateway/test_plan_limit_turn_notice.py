@@ -81,15 +81,19 @@ async def _deliver(monkeypatch, tmp_path, result) -> list:
     event = MessageEvent(text="hello", message_id="m-1", source=SessionSource(
         platform=Platform.TELEGRAM, chat_id="42", chat_type="dm", user_id="42"))
     await adapter._process_message_background(event, build_session_key(event.source))
-    return adapter.sent
+    return adapter.sent, runner.session_store.append_to_transcript.call_args_list[-1].args[1]
 
 
 @pytest.mark.asyncio
 async def test_plan_limit_reply_is_the_proxy_sentence_alone(monkeypatch, tmp_path):
-    assert await _deliver(monkeypatch, tmp_path, _failed(MESSAGE, "plan_limit")) == [MESSAGE]
+    sent, boundary = await _deliver(monkeypatch, tmp_path, _failed(MESSAGE, "plan_limit"))
+    assert sent == [MESSAGE]
+    # The row closing the turn in history (Panel replays it) carries the same sentence.
+    assert boundary["role"] == "assistant" and boundary["content"] == MESSAGE
 
 
 @pytest.mark.asyncio
 async def test_other_failures_keep_the_resend_notice(monkeypatch, tmp_path):
-    sent = await _deliver(monkeypatch, tmp_path, _failed("The model provider rejected the request.", "format_error"))
+    sent, boundary = await _deliver(monkeypatch, tmp_path, _failed("The model provider rejected the request.", "format_error"))
     assert len(sent) == 1 and sent[0].endswith(FAILED_TURN_NOTICE)
+    assert boundary["role"] == "assistant" and boundary["content"] == FAILED_TURN_NOTICE
