@@ -25,11 +25,19 @@ def background(argv, env, *, password=None):
 
 
 def unlock_password(store):
+    """Concurrent first launches agree on one password; none can read a partly written file."""
     path = store / "unlock"
     if not path.exists():
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(secrets.token_urlsafe(32).encode("ascii"))
+        draft = store / f".unlock-{secrets.token_hex(8)}"
+        fd = os.open(draft, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(secrets.token_urlsafe(32).encode("ascii"))
+            os.link(draft, path)
+        except FileExistsError:
+            pass  # Another launch published first; its password is the store's.
+        finally:
+            draft.unlink()
     return path.read_bytes()
 
 

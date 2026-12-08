@@ -10,12 +10,15 @@ BINARY = "/opt/hermes/inert/antigravity/agy"
 SETTINGS = "/opt/hermes/inert/antigravity/settings.json"
 LOCAL_ENDPOINT = "agy://gemini-antigravity"
 PROMPT_LIMIT = 1024 * 1024
+# EX_TEMPFAIL: a slot worker found its credential slot held by an operation that needs it alone.
+BUSY_EXIT = 75
 
 _MESSAGES = {
     "unavailable": "Gemini Antigravity is unavailable on this runtime.",
     "auth_required": "Connect Gemini Antigravity in the protected Panel first.",
     "auth_expired": "Reconnect Gemini Antigravity in the protected Panel.",
     "transport": "Gemini Antigravity did not complete the request.",
+    "busy": "Gemini Antigravity is busy with another operation. Try again shortly.",
     "protocol": "Gemini Antigravity returned an invalid response.",
     "containment": "Gemini Antigravity violated the process policy; the route is closed.",
     "unsupported_input": "Gemini Antigravity accepts only text and canonical tool history.",

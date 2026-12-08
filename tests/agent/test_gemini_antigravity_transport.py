@@ -131,6 +131,20 @@ def test_rejects_ambiguous_or_unsafe_subprocess(tmp_path, monkeypatch, mode, cod
         assert not authority.withdrawals
 
 
+def test_route_closure_reason_survives_an_incomplete_withdrawal(tmp_path, monkeypatch):
+    authority, provider = client(tmp_path, monkeypatch, ("containment", '{"type":"final","answer":"unpublished"}'))
+
+    def withdraw(home, generation, reason):
+        authority.withdrawals.append((home, generation, reason))
+        raise AgyError("busy")  # e.g. a prepare owns the slot; the binding is already gone
+
+    monkeypatch.setattr(authority, "withdraw", withdraw)
+    with acp_turn_scope(), pytest.raises(AgyError) as failure:
+        provider.create(model=MODEL, messages=MESSAGES)
+    assert failure.value.code == "containment"
+    assert authority.withdrawals == [(tmp_path, "fixture-generation", "containment")]
+
+
 @pytest.mark.parametrize("response", ['{"type":"final","answer":"x","answer":"y"}',
     '{"type":"final","answer":"x"} trailing',
     '{"type":"tool_call","id":"step","name":"unknown","arguments":{"text":"x"}}',

@@ -13,10 +13,11 @@ from tempfile import TemporaryDirectory
 
 from hermes_runtime.standalone.agy_confine import confine
 from hermes_runtime.standalone.agy_local_egress import loopback_endpoint, namespace_relay, outbound_relay
-from hermes_runtime.standalone.agy_slot import operate
+from hermes_runtime.standalone.agy_slot import exit_status, operate
 from providers.agy_policy import AgyError, BINARY
 
 SLOT_UID = 65534
+SLOT_GID = 65534
 LOCAL_CONFIG = Path("/run/agentsee/agy/config.json")
 LOCAL_STORE = Path("/run/agentsee/agy-stores")
 SOURCE = Path(__file__).resolve().parents[2]
@@ -46,7 +47,7 @@ def start(action, generation, descriptor, config):
     hosts = endpoint_addresses(config)
     with TemporaryDirectory(prefix="agy-local-", dir="/tmp") as temporary:
         directory = Path(temporary)
-        os.chown(directory, SLOT_UID, SLOT_UID)
+        os.chown(directory, SLOT_UID, SLOT_GID)
         listener = directory / "outbound.sock"
         outbound = outbound_relay(listener, tuple(hosts.values()), SLOT_UID) if action == "launch" else nullcontext()
         with outbound:
@@ -54,7 +55,7 @@ def start(action, generation, descriptor, config):
                 ["/usr/bin/unshare", "--user", "--map-root-user", "--mount", "--net", "--pid", "--fork",
                  "--kill-child", "--propagation", "unchanged",
                  *command("namespace", action, generation, descriptor, directory, config)],
-                user=SLOT_UID, group=SLOT_UID, extra_groups=[], pass_fds=(descriptor,), check=False,
+                user=SLOT_UID, group=SLOT_GID, extra_groups=[], pass_fds=(descriptor,), check=False,
             )
             return child.returncode if child.returncode >= 0 else 128 - child.returncode
 
@@ -146,8 +147,8 @@ def main():
         if mode == "cli":
             root, *argv = args
             start_cli(root, argv)
-    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
-        return 125
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        return exit_status(error)
     return 125
 
 
