@@ -969,6 +969,7 @@ _NONRETRYABLE_LABELS = {
     FailoverReason.ssl_cert_verification: "The provider's security certificate could not be verified",
     # Only reached after the one-shot image shrink ran (recover_after_classification sets the flag first).
     FailoverReason.image_too_large: "Request still exceeded the provider's size limit after shrinking images",
+    FailoverReason.plan_limit: "The plan limit for this employee is used up",
 }
 
 
@@ -1000,6 +1001,11 @@ def nonretryable_client_error_result(
         agent._dump_api_request_debug(api_kwargs, reason="non_retryable_client_error", error=api_error)
     # Terminal — flush buffered context so the user sees what was tried before the abort.
     agent._flush_status_buffer()
+    if classified.reason == FailoverReason.plan_limit:
+        return _plan_limit_result(
+            agent, api_error, classified, messages=messages, conversation_history=conversation_history,
+            api_call_count=api_call_count, delivered=delivered,
+        )
     # Summarize once: Cloudflare/proxy HTML pages and raw provider bodies must be
     # collapsed here or they leak verbatim via the ``error`` field.
     _nonretryable_summary = agent._summarize_api_error(api_error)
@@ -1110,6 +1116,26 @@ def nonretryable_client_error_result(
         # The card form: the desktop renders the sign-in as a button, so no "To sign in" tail.
         _stamp_free_tier(result, _kind,
                          _welcome_tier_guidance(classified, model=model, in_chat=True, door=False))
+    return result
+
+
+def _plan_limit_result(
+    agent: Any, api_error: Exception, classified: Any, *, messages: list[dict[str, Any]],
+    conversation_history: Any, api_call_count: int, delivered: str,
+) -> dict[str, Any]:
+    """The AgentSee proxy's sentence (window, reset time, how to skip the wait) is the whole chat
+    copy: no ``HTTP 429:`` prefix, no 300-char cut, no provider boilerplate. ``error`` carries the
+    same text because Panel shows it; no reset line is appended, the sentence already names it."""
+    logger.warning("%sPlan limit reached, no fallback left: %s", agent.log_prefix, api_error)
+    agent._persist_session(messages, conversation_history)
+    text = classified.message
+    final_response, keep_partial = _with_delivered_partial(text, text, delivered)
+    result = _failed_turn_result(final_response, messages, api_call_count, text)
+    result.update({"failure_reason": classified.reason.value, "failure_retryable": False})
+    if keep_partial:
+        result["partial"] = True
+    if (resets_at := limit_reset_epoch(agent, api_error)) is not None:
+        result["failure_resets_at"] = resets_at
     return result
 
 

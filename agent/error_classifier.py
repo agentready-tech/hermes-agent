@@ -39,6 +39,7 @@ class FailoverReason(enum.Enum):
     rate_limit = "rate_limit"            # 429 or quota-based throttling — backoff then rotate
     upstream_rate_limit = "upstream_rate_limit"  # Aggregator's upstream model 429 — fallback model, key is healthy
     upstream_blocked = "upstream_blocked"  # 403 from a WAF/CDN/proxy in front of the provider — key is healthy, fallback
+    plan_limit = "plan_limit"            # AgentSee proxy 429: the employee's plan limit is spent until a named reset — key is healthy, no retry, fallback
     overloaded = "overloaded"            # 503/529 — provider overloaded, backoff
     server_error = "server_error"        # 500/502 — internal server error, retry
     timeout = "timeout"                  # Connection/read timeout — rebuild client + retry
@@ -467,6 +468,9 @@ _V_AUTH_ROTATE = _v(_R.auth, retryable=False, **_ROTATE_FALLBACK)
 _V_AUTH_FALLBACK = _v(_R.auth, **_ABORT_FALLBACK)
 _V_MODEL_NOT_FOUND = _v(_R.model_not_found, **_ABORT_FALLBACK)
 _V_UPSTREAM_BLOCKED = _v(_R.upstream_blocked, **_ABORT_FALLBACK)
+# Hours away (5 h window or month), so a retry or backoff only delays the employee's own provider;
+# the proxy key serves other employees, so no rotation or bench either.
+_V_PLAN_LIMIT = _v(_R.plan_limit, **_ABORT_FALLBACK)
 _V_CONTENT_BLOCKED = _v(_R.content_policy_blocked, **_ABORT_FALLBACK)
 # Another account in the same pool may hold the entitlement; the credential itself is healthy.
 _V_MODEL_ENTITLEMENT = _v(_R.model_entitlement, retryable=False, **_ROTATE_FALLBACK)
@@ -1055,7 +1059,21 @@ def _status_404(c: _Ctx) -> Verdict:
     return _V_MODEL_NOT_FOUND if _model_id_missing_known_prefix(c.model_slug, c.provider_slug) else _V_UNKNOWN
 
 
+# The AgentSee inference proxy's employee limits (AGE-40). It sends the code as ``error.type``;
+# the OpenAI SDK hands the classifier that ``error`` object unwrapped, where ``c.code`` misses it.
+_PLAN_LIMIT_CODES = frozenset({"fair_use_limit_exceeded", "fallback_budget_exceeded"})
+
+
+def _is_plan_limit(c: _Ctx) -> bool:
+    return c.code in _PLAN_LIMIT_CODES or any(
+        str(payload.get(key) or "").strip().lower() in _PLAN_LIMIT_CODES
+        for payload in (c.body, _error_obj(c.body)) for key in ("type", "code")
+    )
+
+
 def _status_429(c: _Ctx) -> Verdict:
+    if _is_plan_limit(c):
+        return _V_PLAN_LIMIT
     # A structured billing code is decisive: LiteLLM stamps
     # ``terminal_quota_exhausted`` (a hard cap, not throttling) on 429s, and
     # this handler always returns, so _by_error_code never sees the code.
