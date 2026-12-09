@@ -108,6 +108,13 @@ def _run_monitor_source(job: dict) -> tuple[bool, str]:
     """Run the job's monitor source (script or URL). Returns (ok, output)."""
     monitor_script = _field(job, "monitor_script")
     if monitor_script:
+        from hermes_runtime.standalone.events import is_main_schedule
+
+        if is_main_schedule(job):
+            # The main inbox is shared-pod state: the employee's check runs in their own sandbox.
+            from hermes_runtime.standalone.schedule_monitor import run_sandbox_monitor
+
+            return run_sandbox_monitor(monitor_script)
         # Same containment + interpreter rules as the existing `script` field.
         from cron.scheduler_script import _run_job_script
 

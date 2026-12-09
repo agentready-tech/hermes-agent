@@ -401,7 +401,7 @@ def _run_claimed_job(job: dict[str, Any], extra_prompt: Optional[str] = None) ->
         # these runs, and a bare success=False with error=None reads as an unexplained failure). See #83993.
         from hermes_runtime.standalone.events import is_main_schedule
         admitted = last_status == "admitted" and is_main_schedule(refreshed)
-        ok = last_status in {"ok", "delivery_queued"} or admitted
+        ok = last_status in {"ok", "delivery_queued", "no_change"} or admitted
         if execution is not None and execution.get("status") != "completed":
             ok = False
             run_error = execution.get("error") or f"execution ended in {execution.get('status') or 'unknown'} state"
@@ -515,10 +515,15 @@ def _manual_run_completion(
     refreshed = get_job(job_id) or {}
     from hermes_runtime.standalone.events import is_main_schedule
     if is_main_schedule(refreshed):
+        if res.get("success") and refreshed.get("last_status") == "no_change":
+            summary = "Monitor check succeeded with no change; nothing queued for main."
+        elif res.get("success"):
+            summary = ("Queued for main; task execution is pending. This timer-handoff receipt "
+                       "does not confirm task completion.")
+        else:
+            summary = "Main-session admission failed: " + str(res.get("error") or "unknown error")
         return {"status": "completed" if res.get("success") else "error",
-                "summary": ("Queued for main; task execution is pending. This timer-handoff receipt "
-                            "does not confirm task completion." if res.get("success") else
-                            "Main-session admission failed: " + str(res.get("error") or "unknown error")),
+                "summary": summary,
                 "error": res.get("error"), "api_calls": 0, "duration_seconds": duration}
     lines = [
         f"Cron job '{job_name}' ({job_id}) finished its manual run.",
@@ -681,7 +686,8 @@ def _action_create(a: dict[str, Any]) -> str:
     error = (
         (prompt and _scan_cron_prompt(prompt))
         or (script and _validate_cron_script_path(script))
-        or (a["monitor_script"] and _validate_cron_script_path(a["monitor_script"]))
+        # A main-inbox monitor names a file in the employee sandbox, not in this host's scripts/.
+        or (a["monitor_script"] and not main_options and _validate_cron_script_path(a["monitor_script"]))
         # A model-supplied base_url must not route a named provider's stored credential
         # to an attacker endpoint.
         or _validate_cron_base_url(a["provider"], a["base_url"])
@@ -891,10 +897,13 @@ def _update_core_fields(job: dict[str, Any], a: dict[str, Any], updates: dict[st
 
 def _update_script_fields(job: dict[str, Any], a: dict[str, Any], updates: dict[str, Any]) -> Optional[str]:
     """script / monitor_script / monitor_url (empty string clears); returns an error string or None."""
+    from hermes_runtime.standalone.events import is_main_schedule
     monitor_script, monitor_url = a["monitor_script"], a["monitor_url"]
+    sandbox_monitor = is_main_schedule(job)
     for field, value in (("script", a["script"]), ("monitor_script", monitor_script)):
         if value is not None:
-            if value:
+            # A main-inbox monitor names a file in the employee sandbox, not in this host's scripts/.
+            if value and not (sandbox_monitor and field == "monitor_script"):
                 path_error = _validate_cron_script_path(value)
                 if path_error:
                     return path_error
@@ -1090,6 +1099,15 @@ def _cronjob_schema_overrides() -> dict:
     if main_scheduling_enabled():
         for key in ("deliver", "failure_deliver"):
             params["properties"].pop(key, None)
+        params["properties"]["monitor"]["description"] = (
+            "Optional change-detector script path in your workspace (relative to the terminal working "
+            "directory; .sh/.bash run with bash, anything else with python3) that runs in your own "
+            "sandbox each tick before waking the main conversation. Unchanged output skips the wake "
+            "(silent no_change); changed output wakes main once with the diff and output as untrusted "
+            "data; a failing script (non-zero exit or timeout) records an error without waking main. "
+            "First tick always runs as baseline. Output must be deterministic (no timestamps or random "
+            "ordering). URLs (http/https) are not allowed. On update, '' clears."
+        )
         params["properties"].setdefault("assignment_id", {
             "type": "string",
             "description": "Optional assignment ID (asgn-...) so this timer pauses, resumes, and cancels with the assignment.",
@@ -1103,7 +1121,8 @@ def _cronjob_schema_overrides() -> dict:
                 "creating or changing jobs; action='create' needs prompt and schedule. The native timer "
                 "admits the prompt into the main inbox with the existing history, memory and projects. "
                 "It never creates a separate session. Use update/pause/resume/remove with job_id; run "
-                "admits an existing job immediately. Keep tool/script/skill instructions in the prompt. "
+                "admits an existing job immediately. Pass a workspace filter script via `monitor` when "
+                "polling deterministic conditions; keep other tool/script/skill instructions in the prompt. "
                 "Delivery through the shared history and bound messaging route is automatic. "
                 "Successful admission is not completion; the main history contains the outcome. "
                 "This tool works independently of the terminal backend, including Docker."}

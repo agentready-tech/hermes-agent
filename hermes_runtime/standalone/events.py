@@ -23,7 +23,7 @@ def main_scheduling_enabled():
 
 
 def validate_main_schedule(job):
-    if (any(job.get(k) for k in ("script", "monitor_script", "monitor_url", "context_from", "skills", "skill",
+    if (any(job.get(k) for k in ("script", "monitor_url", "context_from", "skills", "skill",
                                  "model", "provider", "base_url", "workdir", "reasoning_effort", "interpreter",
                                  "no_agent", "continuity", "attach_to_session"))
             or job.get("enabled_toolsets") is not None):
@@ -31,6 +31,9 @@ def validate_main_schedule(job):
                          "Scheduled work must continue the existing main session.")
     if job.get("deliver") not in (None, "", "local", "origin", "bot-chat") or job.get("failure_deliver"):
         raise ValueError("Main-inbox schedule delivery is automatic through the existing main conversation.")
+    if job.get("monitor_script"):
+        from hermes_runtime.standalone.schedule_monitor import validate_monitor_script
+        validate_monitor_script(job["monitor_script"])
 
 
 def main_schedule_options(arguments):

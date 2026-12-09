@@ -29,6 +29,7 @@ _RETRY_INTERVAL = 0.25
 _DELETE_BACKOFF = 30.0
 _deadline = ContextVar("sandbox_admission_deadline", default=None)
 _admitted = ContextVar("sandbox_admitted_operation", default=None)
+_idle_neutral = ContextVar("sandbox_idle_neutral", default=False)
 logger = logging.getLogger(__name__)
 
 
@@ -52,6 +53,19 @@ def sandbox_admission_budget():
         yield end
     finally:
         _deadline.reset(token)
+
+
+@contextmanager
+def idle_neutral_use():
+    """Run sandbox operations that must not count as use for the idle timer.
+
+    A scheduled check may wake the sandbox, but only real employee work keeps it running.
+    """
+    token = _idle_neutral.set(True)
+    try:
+        yield
+    finally:
+        _idle_neutral.reset(token)
 
 
 def admitted_identity():
@@ -389,8 +403,9 @@ class SandboxLifecycle:
             yield identity, fd
 
     def exec_argv(self, argv: list[str], *, passive: bool, expected: str) -> list[str]:
+        mode = "passive" if passive else "neutral" if _idle_neutral.get() else "active"
         return [sys.executable, "-m", "tools.environments.kubernetes_lifecycle", str(self.home),
-                self.namespace, str(self.idle_seconds), "passive" if passive else "active", expected, *argv]
+                self.namespace, str(self.idle_seconds), mode, expected, *argv]
 
     def _admit_step(self, *, wake: bool, expected_uid: str | None) -> dict | None:
         state = self._read_idle()
@@ -489,6 +504,7 @@ class SandboxLifecycle:
         """Pin the sandbox while a real command is running, including in separate MCP processes."""
         import fcntl
 
+        arm = arm and not _idle_neutral.get()
         if self.recreates_pod:
             with ExitStack() as stack:
                 identity, fd = self._admit(stack, wake=wake, expected_uid=expected_uid, arm=arm)
@@ -514,11 +530,20 @@ class SandboxLifecycle:
                 if expected_uid and identity["uid"] != expected_uid:
                     raise EnvironmentConnectionError("The Kubernetes sandbox changed before the command")
                 fd = stack.enter_context(self._lock("active.lock", fcntl.LOCK_SH))
-                self.activity.touch(mode=0o600)
+                self._record_use(arm)
             try:
                 yield identity, fd
             finally:
-                self.activity.touch(mode=0o600)
+                self._record_use(arm)
+
+    def _record_use(self, arm: bool) -> None:
+        if arm:
+            self.activity.touch(mode=0o600)
+        elif not self.activity.exists():
+            # A sandbox woken only for an idle-neutral check is already past its idle deadline.
+            # The file must exist: the reaper treats a missing one as "never started".
+            self.activity.touch(mode=0o600)
+            os.utime(self.activity, (0, 0))
 
     def stop_if_idle(self) -> bool:
         import fcntl
@@ -651,7 +676,8 @@ def main() -> int:
             if identity["uid"] != expected_uid or (expected_container and identity["container_id"] != expected_container):
                 raise EnvironmentConnectionError("The Kubernetes sandbox changed before the probe")
             os.execv(executable, [executable, *arguments])
-        with lifecycle.active(expected_uid=expected_uid or None, wake=not expected_uid) as (identity, fd):
+        with lifecycle.active(expected_uid=expected_uid or None, wake=not expected_uid,
+                              arm=mode != "neutral") as (identity, fd):
             if expected_container and identity["container_id"] != expected_container:
                 raise EnvironmentConnectionError("The Kubernetes sandbox container changed before the command")
             # The exec client inherits the lease, so killing a wrapper can't retire
