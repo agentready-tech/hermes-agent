@@ -124,12 +124,8 @@ def test_main_schedule_rejects_separate_session_options_without_saving(main_home
     assert list_jobs() == []
 
 
-@pytest.mark.parametrize("field, monitor", [
-    ("monitor_url", "https://fixture.invalid"),
-    ("monitor_script", "fixture.py"),
-])
 @pytest.mark.parametrize("use_alias", [False, True], ids=["field", "alias"])
-def test_managed_monitor_is_rejected_at_create_update_and_admission(main_home, monkeypatch, field, monitor, use_alias):
+def test_managed_monitor_url_is_rejected_at_create_update_and_admission(main_home, monkeypatch, use_alias):
     from cron.jobs import get_job, list_jobs
     from cron.scheduler import run_job
     from hermes_runtime.standalone import events
@@ -139,13 +135,9 @@ def test_managed_monitor_is_rejected_at_create_update_and_admission(main_home, m
 
     monkeypatch.setattr("cron.scheduler._apply_monitor_gate", unexpected)
     monkeypatch.setattr(events, "_admit_scheduled_prompt", unexpected)
-    if field == "monitor_script":
-        scripts = main_home[0] / "scripts"
-        scripts.mkdir(exist_ok=True)
-        (scripts / monitor).touch()
-
+    monitor = "https://fixture.invalid"
     args = {"prompt": "Check the fixture later", "schedule": "every 1h"}
-    options = {"monitor" if use_alias else field: monitor}
+    options = {"monitor" if use_alias else "monitor_url": monitor}
     rejected = _tool("create", **args, **options)
     assert rejected["success"] is False
     assert "Main-inbox schedules accept prompts" in rejected["error"]
@@ -159,7 +151,82 @@ def test_managed_monitor_is_rejected_at_create_update_and_admission(main_home, m
     assert "Main-inbox schedules accept prompts" in rejected["error"]
     assert get_job(job_id) == before
     with pytest.raises(ValueError, match="Main-inbox schedules accept prompts"):
-        run_job({**before, field: monitor})
+        run_job({**before, "monitor_url": monitor})
+
+
+@pytest.mark.parametrize("use_alias", [False, True], ids=["field", "alias"])
+def test_managed_monitor_script_names_a_sandbox_file_not_a_host_script(main_home, use_alias):
+    from cron.jobs import get_job, list_jobs
+
+    # No file under the shared pod's scripts/: the path is resolved inside the employee sandbox.
+    assert not (main_home[0] / "scripts" / "checks" / "replies.py").exists()
+    key = "monitor" if use_alias else "monitor_script"
+    created = _tool("create", prompt="Report new replies", schedule="every 10m", **{key: "checks/replies.py"})
+    assert created["success"] is True, created
+    assert get_job(created["job_id"])["monitor_script"] == "checks/replies.py"
+    updated = _tool("update", job_id=created["job_id"], **{key: "checks/state.sh"})
+    assert updated["success"] is True, updated
+    assert get_job(created["job_id"])["monitor_script"] == "checks/state.sh"
+    for command_line in ("-c print(1)", "check.py\nrm -rf ~"):
+        rejected = _tool("update", job_id=created["job_id"], monitor_script=command_line)
+        assert rejected["success"] is False
+        assert "monitor_script must be a plain file path" in rejected["error"]
+    assert len(list_jobs()) == 1
+
+
+@pytest.mark.parametrize("use_alias", [False, True], ids=["field", "alias"])
+def test_managed_monitor_field_can_be_cleared_via_update(main_home, monkeypatch, use_alias):
+    from cron.jobs import get_job
+    from hermes_runtime.adapters.inbox import HomeInbox
+
+    key = "monitor" if use_alias else "monitor_script"
+    created = _tool("create", prompt="Report new replies", schedule="every 10m", **{key: "checks/replies.py"})
+    assert created["success"] is True, created
+    job_id = created["job_id"]
+    assert get_job(job_id)["monitor_script"] == "checks/replies.py"
+
+    updated = _tool("update", job_id=job_id, **{key: ""})
+    assert updated["success"] is True, updated
+    assert get_job(job_id).get("monitor_script") is None
+    assert "monitor_script" not in updated["job"]
+
+    monkeypatch.setattr("hermes_runtime.standalone.schedule_monitor.run_sandbox_monitor",
+                        lambda *a, **k: pytest.fail("Cleared monitor must not run sandbox monitor"))
+    _fire(get_job(job_id), monkeypatch)
+    assert get_job(job_id)["last_status"] == "admitted"
+    assert len(HomeInbox().pending()) == 1
+
+
+@pytest.mark.parametrize("url", ["http://fixture.invalid/check.py", "https://fixture.invalid/check.py"])
+def test_managed_monitor_script_rejects_url_schemes_directly(main_home, monkeypatch, url):
+    from cron.jobs import get_job, list_jobs
+    from cron.scheduler import run_job
+    from hermes_runtime.standalone import events
+    from hermes_runtime.standalone.schedule_monitor import run_sandbox_monitor
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("A rejected monitor URL must not reach the monitor gate or inbox")
+
+    monkeypatch.setattr("cron.scheduler._apply_monitor_gate", unexpected)
+    monkeypatch.setattr(events, "_admit_scheduled_prompt", unexpected)
+    rejected = _tool("create", prompt="Check later", schedule="every 1h", monitor_script=url)
+    assert rejected["success"] is False
+    assert "not a URL" in rejected["error"]
+    assert list_jobs() == []
+
+    created = _tool("create", prompt="Check later", schedule="every 1h")
+    assert created["success"] is True
+    job_id = created["job_id"]
+    before = get_job(job_id)
+    rejected = _tool("update", job_id=job_id, monitor_script=url)
+    assert rejected["success"] is False
+    assert "not a URL" in rejected["error"]
+    assert get_job(job_id) == before
+
+    with pytest.raises(ValueError, match="not a URL"):
+        run_job({**before, "monitor_script": url})
+    ok, output = run_sandbox_monitor(url)
+    assert ok is False and "not a URL" in output
 
 
 def test_managed_scheduler_refuses_legacy_isolated_job_without_creating_session(main_home):
@@ -206,7 +273,19 @@ def test_model_schema_describes_main_scheduling_under_docker(main_home, monkeypa
     definition = registry.get_definitions({"cronjob_manage"})[0]["function"]
     assert "existing persistent main conversation" in definition["description"]
     assert "Docker" in definition["description"]
+    assert "monitor" in definition["description"]
     assert not {"deliver", "failure_deliver"} & definition["parameters"]["properties"].keys()
+    monitor_desc = definition["parameters"]["properties"]["monitor"]["description"]
+    assert "workspace" in monitor_desc
+    assert "terminal working directory" in monitor_desc
+    assert "sandbox" in monitor_desc
+    assert ".sh/.bash run with bash, anything else with python3" in monitor_desc
+    assert "silent no_change" in monitor_desc
+    assert "without waking main" in monitor_desc
+    assert "URLs (http/https) are not allowed" in monitor_desc
+    assert "On update, '' clears" in monitor_desc
+    assert "fetched each tick" not in monitor_desc
+    assert "same rules as `script`" not in monitor_desc
     result = _tool("create", prompt="Remind me", schedule="every 1h")
     assert result["success"]
     assert "deliver" not in result and "origin" not in result
