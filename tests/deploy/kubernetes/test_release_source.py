@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from deploy.kubernetes.release_source import EXCLUDED_IMAGE_FILES, MANIFEST, PLUGIN, PLUGIN_MANIFEST, PLUGIN_REVISION, export, source_path, verify
+from deploy.kubernetes.release_source import EXCLUDED_IMAGE_FILES, MANIFEST, MODULE_ROOTS, PLUGIN, PLUGIN_MANIFEST, PLUGIN_REVISION, export, source_path, verify
 
 
 class SourceInventoryTests(unittest.TestCase):
@@ -91,6 +91,7 @@ class SourceInventoryTests(unittest.TestCase):
     def test_operator_and_legacy_retirement_scripts_are_excluded_from_image_source(self):
         for rel in (
             "deploy/kubernetes/retire_public_runtime.py",
+            "deploy/kubernetes/retire_private_destination.py",
             "deploy/kubernetes/promote_private_runtime.py",
             "deploy/kubernetes/publish_release.py",
             "deploy/agentready-agy/package_inert_agy.py",
@@ -103,6 +104,17 @@ class SourceInventoryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Unversioned application"):
                 verify(self.root)
             target.unlink()
+
+    def test_excluded_image_files_align_with_repo_dockerignore(self):
+        repo_root = Path(__file__).resolve().parents[3]
+        ignore_text = (repo_root / ".dockerignore").read_text(encoding="utf-8")
+        lines = {line.strip().lstrip("/") for line in ignore_text.splitlines() if line.strip() and not line.strip().startswith("#")}
+        for rel in EXCLUDED_IMAGE_FILES:
+            self.assertIn(rel, lines, f"{rel} missing from .dockerignore")
+        for candidate in ("deploy/kubernetes/cli_tools_bootstrap.py", "deploy/kubernetes/render.py", "deploy/kubernetes/render_shared.py"):
+            self.assertTrue(source_path(candidate))
+            self.assertNotIn(candidate, lines)
+            self.assertIn(Path(candidate).parts[0], MODULE_ROOTS)
 
 
 if __name__ == "__main__":

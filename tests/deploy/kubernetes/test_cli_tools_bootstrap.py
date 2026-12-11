@@ -233,19 +233,25 @@ class CliToolsBootstrapTests(unittest.TestCase):
         tar_bytes = make_tar_gz({"agy": b"v1", "claude": b"v1"})
         sha = hashlib.sha256(tar_bytes).hexdigest()
 
-        class SlowBodyHandler(http.server.BaseHTTPRequestHandler):
+        class SlowTrickleHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
             def do_GET(self):
                 self.send_response(200)
-                self.send_header("Content-Length", "1024")
+                self.send_header("Content-Length", "1600")
                 self.end_headers()
-                self.wfile.write(b"partial-chunk")
-                self.wfile.flush()
-                time.sleep(0.9)
+                for _ in range(100):
+                    try:
+                        self.wfile.write(b"0123456789abcdef")
+                        self.wfile.flush()
+                    except OSError:
+                        break
+                    time.sleep(0.025)
 
             def log_message(self, *args):
                 pass
 
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlowBodyHandler)
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlowTrickleHandler)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         self.addCleanup(server.shutdown)
@@ -275,22 +281,38 @@ class CliToolsBootstrapTests(unittest.TestCase):
         self.assertEqual(status2["status"], "degraded")
         self.assertEqual(status2["reason"], "init_timeout")
 
-        # Real deadline exhaustion during safe_extract aborts BEFORE activating symlinks.
-        ticks = iter([0.0] * 4 + [100.0] * 20)
-        dl, _ = self._serve_bytes({"https://example.invalid/agy.tgz": tar_bytes})
-        code_unpack, status_unpack = ctb.bootstrap(
-            self.root,
-            {"agy": {"version": "2.0.0", "url": "https://example.invalid/agy.tgz", "sha256": sha}},
-            best_effort=False,
-            budget_sec=45.0,
-            downloader=dl,
-            clock=lambda: next(ticks, 100.0),
-        )
+        # Real deadline exhaustion MID-UNPACK during streaming tar.next().
+        multi_files = {"agy": b"v2", **{f"lib/mod_{i}.txt": f"payload-{i}".encode() for i in range(9)}}
+        multi_tar = make_tar_gz(multi_files)
+        multi_sha = hashlib.sha256(multi_tar).hexdigest()
+        dl, _ = self._serve_bytes({"https://example.invalid/agy-multi.tgz": multi_tar})
+        state = {"now": 0.0, "members_seen": 0}
+        real_next = tarfile.TarFile.next
+
+        def timed_next(tf_self):
+            member = real_next(tf_self)
+            if member is not None:
+                state["members_seen"] += 1
+                if state["members_seen"] >= 3:
+                    state["now"] = 100.0
+            return member
+
+        with patch.object(tarfile.TarFile, "next", autospec=True, side_effect=timed_next):
+            code_unpack, status_unpack = ctb.bootstrap(
+                self.root,
+                {"agy": {"version": "2.0.0", "url": "https://example.invalid/agy-multi.tgz", "sha256": multi_sha}},
+                best_effort=False,
+                budget_sec=45.0,
+                downloader=dl,
+                clock=lambda: state["now"],
+            )
         self.assertEqual(code_unpack, 1)
         self.assertEqual(status_unpack["reason"], "init_timeout")
+        self.assertEqual(state["members_seen"], 3)
         self.assertFalse(os.path.lexists(self.root / "current/agy"))
+        self.assertEqual(list(self.root.glob(".tmp.*")), [])
 
-    def test_crash_between_symlink_flip_and_receipt_write_reconciles_on_next_start(self):
+    def test_crash_between_symlink_flip_and_receipt_write_reconciles_for_bootstrap_and_reader(self):
         agy_v1 = make_tar_gz({"agy": b"v1"})
         agy_v2 = make_tar_gz({"agy": b"v2"})
         sha = lambda b: hashlib.sha256(b).hexdigest()
@@ -302,19 +324,80 @@ class CliToolsBootstrapTests(unittest.TestCase):
         pin_v2 = {"version": "2.0.0", "url": "https://example.invalid/agy-2.tgz", "sha256": sha(agy_v2)}
         self.assertEqual(ctb.bootstrap(self.root, {"agy": pin_v1}, downloader=dl)[0], 0)
         self.assertEqual(ctb.bootstrap(self.root, {"agy": pin_v2}, downloader=dl)[0], 0)
+        pins_after_v2 = json.loads((self.root / "installed-pins.json").read_text())
 
-        # Simulate crash after flipping current/agy back to v1 BEFORE updating bin/agy and installed-pins.json.
+        # Simulate a crash right after writing pending-activation.json -> v2 and flipping current/agy,
+        # while installed-pins.json and bin/agy still point to v1.
         v1_key = f"1.0.0-{sha(agy_v1)[:12]}"
+        v2_key = f"2.0.0-{sha(agy_v2)[:12]}"
+        (self.root / "installed-pins.json").write_text(json.dumps({
+            "agy": {
+                "version": "1.0.0",
+                "archiveSha256": sha(agy_v1),
+                "installedContentSha256": ctb.compute_installed_content_sha256(self.root / "versions/agy" / v1_key),
+                "activePath": str(self.root / "versions/agy" / v1_key),
+            }
+        }))
+        os.unlink(self.root / "current/agy")
+        os.symlink(f"../versions/agy/{v2_key}", self.root / "current/agy")
+        ctb._atomic_write_json(
+            self.root / ctb.PENDING_ACTIVATION_REL,
+            {
+                "schemaVersion": 1,
+                "transitions": [{
+                    "tool": "agy",
+                    "binName": "agy",
+                    "targetKey": v2_key,
+                    "pin": pins_after_v2["agy"],
+                }],
+            },
+        )
+        # External baseline reader under .install.lock MUST finish pending switch and never see v1/v2 drift.
+        consistent_pins = ctb.reconcile_and_read_pins(self.root)
+        self.assertEqual(consistent_pins["agy"]["version"], "2.0.0")
+        self.assertEqual((self.root / "bin/agy").read_bytes(), b"v2")
+        self.assertFalse((self.root / ctb.PENDING_ACTIVATION_REL).exists())
+
+        # Manual symlink flip back to v1 without journal also reconciles cleanly on next bootstrap without network.
         os.unlink(self.root / "current/agy")
         os.symlink(f"../versions/agy/{v1_key}", self.root / "current/agy")
-        # Re-bootstrap with v1 pin MUST reconcile bin/agy + installed-pins.json without hitting network.
         calls.clear()
-        code, status = ctb.bootstrap(self.root, {"agy": pin_v1}, downloader=dl)
+        code, _ = ctb.bootstrap(self.root, {"agy": pin_v1}, downloader=dl)
         self.assertEqual(code, 0)
         self.assertEqual(calls, [])
         installed = json.loads((self.root / "installed-pins.json").read_text())
         self.assertEqual(installed["agy"]["version"], "1.0.0")
         self.assertEqual((self.root / "bin/agy").read_bytes(), b"v1")
+
+    def test_corrupted_active_cache_and_failed_redownload_deactivates_corrupted_tool_even_in_best_effort(self):
+        agy_v1 = make_tar_gz({"agy": b"v1-good"})
+        sha = hashlib.sha256(agy_v1).hexdigest()
+        dl, _ = self._serve_bytes({"https://example.invalid/agy-1.tgz": agy_v1})
+        pin_v1 = {"version": "1.0.0", "url": "https://example.invalid/agy-1.tgz", "sha256": sha}
+        self.assertEqual(ctb.bootstrap(self.root, {"agy": pin_v1}, downloader=dl)[0], 0)
+
+        # Tamper with active binary on disk; re-download fails -> MUST deactivate symlinks and set null.
+        (self.root / "current/agy/agy").write_bytes(b"TAMPERED-BINARY")
+        failing_dl, _ = self._serve_bytes({})
+        code, status = ctb.bootstrap(self.root, {"agy": pin_v1}, best_effort=True, downloader=failing_dl)
+        self.assertEqual(code, 0)
+        self.assertEqual(status["status"], "degraded")
+        self.assertEqual(status["reason"], "checksum_mismatch")
+        self.assertIsNone(status["tools"]["agy"]["version"])
+        self.assertTrue(status["tools"]["agy"]["deactivatedCorruptedActive"])
+        self.assertFalse(os.path.lexists(self.root / "current/agy"))
+        self.assertFalse(os.path.lexists(self.root / "bin/agy"))
+        installed = json.loads((self.root / "installed-pins.json").read_text())
+        self.assertIsNone(installed["agy"])
+
+        # By contrast, intact active v1 + failed upgrade to v2 STILL retains intact v1.
+        self.assertEqual(ctb.bootstrap(self.root, {"agy": pin_v1}, downloader=dl)[0], 0)
+        pin_v2 = {"version": "2.0.0", "url": "https://example.invalid/agy-2-missing.tgz", "sha256": "b" * 64}
+        code2, status2 = ctb.bootstrap(self.root, {"agy": pin_v2}, best_effort=True, downloader=failing_dl)
+        self.assertEqual(code2, 0)
+        self.assertEqual(status2["status"], "degraded")
+        self.assertEqual(status2["tools"]["agy"]["version"], "1.0.0")
+        self.assertEqual((self.root / "bin/agy").read_bytes(), b"v1-good")
 
     def test_rollback_target_rejects_empty_incomplete_or_partially_corrupt_snapshot_without_partial_flip(self):
         agy_v1 = make_tar_gz({"agy": b"v1"})

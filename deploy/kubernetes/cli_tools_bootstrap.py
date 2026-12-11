@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 import fcntl
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -22,6 +23,7 @@ import zipfile
 
 DEFAULT_ROOT = Path("/opt/agentsee-cli-tools")
 DEFAULT_PROFILE_PATH = Path("/run/agentsee/worker-runtime-profile/profile.json")
+PENDING_ACTIVATION_REL = Path("metadata") / "pending-activation.json"
 CLI_TOOLS_INIT_BUDGET_SEC = 45.0
 LOCK_TIMEOUT_SEC = 10.0
 HTTP_CONNECT_TIMEOUT_SEC = 5.0
@@ -169,6 +171,7 @@ def _file_sha256(
         while True:
             _check_deadline(deadline, clock, f"hashing {path.name}")
             chunk = stream.read(_CHUNK_BYTES)
+            _check_deadline(deadline, clock, f"hashing {path.name}")
             if not chunk:
                 break
             digest.update(chunk)
@@ -253,6 +256,7 @@ def _copy_stream_with_deadline(
     while True:
         _check_deadline(deadline, clock, stage)
         chunk = src.read(_CHUNK_BYTES)
+        _check_deadline(deadline, clock, stage)
         if not chunk:
             break
         out.write(chunk)
@@ -268,9 +272,12 @@ def _extract_tar(
 ) -> None:
     dest_root = dest_dir.resolve()
     with tarfile.open(archive_path, mode) as tf:
-        members = tf.getmembers()
         deferred_symlinks: list[tuple[Path, str]] = []
-        for member in members:
+        while True:
+            _check_deadline(deadline, clock, "archive extraction")
+            member = tf.next()
+            if member is None:
+                break
             _check_deadline(deadline, clock, "archive extraction")
             rel = _validate_rel_member(member.name)
             if rel == Path("."):
@@ -306,6 +313,7 @@ def _extract_tar(
             else:
                 raise DownloadFailedError(f"Unsupported special file in archive: {member.name!r}")
         for lpath, ltarget in deferred_symlinks:
+            _check_deadline(deadline, clock, "archive extraction symlink check")
             _check_symlink_within_dest(lpath, ltarget, dest_dir)
 
 
@@ -344,7 +352,15 @@ def _extract_zip(
                 target_path.chmod(fmode)
 
 
-def _ensure_entrypoint_binary(dest_dir: Path, tool: str, bin_name: str) -> None:
+def _ensure_entrypoint_binary(
+    dest_dir: Path,
+    tool: str,
+    bin_name: str,
+    *,
+    deadline: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> None:
+    _check_deadline(deadline, clock, "entrypoint resolution")
     entry = dest_dir / bin_name
     if entry.is_symlink():
         _check_symlink_within_dest(entry, os.readlink(entry), dest_dir)
@@ -361,6 +377,7 @@ def _ensure_entrypoint_binary(dest_dir: Path, tool: str, bin_name: str) -> None:
     found: Path | None = None
     all_files: list[Path] = []
     for root, _, files in os.walk(dest_dir, followlinks=False):
+        _check_deadline(deadline, clock, "entrypoint scan")
         root_path = Path(root)
         for fname in sorted(files):
             candidate = root_path / fname
@@ -415,18 +432,19 @@ def safe_extract(
             _copy_stream_with_deadline(src, out, deadline=deadline, clock=clock, stage="binary copy")
         target.chmod(0o755)
 
-    _ensure_entrypoint_binary(dest_dir, tool, bin_name)
+    _ensure_entrypoint_binary(dest_dir, tool, bin_name, deadline=deadline, clock=clock)
 
 
 def _set_response_timeout(response: Any, remaining_sec: float) -> None:
+    timeout = max(0.01, remaining_sec)
     fp = getattr(response, "fp", None)
     raw = getattr(fp, "raw", None)
-    sock = getattr(raw, "_sock", None)
-    if sock is not None and hasattr(sock, "settimeout"):
-        try:
-            sock.settimeout(max(0.05, remaining_sec))
-        except OSError:
-            pass
+    for target in (getattr(raw, "_sock", None), getattr(response, "_sock", None)):
+        if target is not None and hasattr(target, "settimeout"):
+            try:
+                target.settimeout(timeout)
+            except OSError:
+                pass
 
 
 def default_downloader(
@@ -440,14 +458,16 @@ def default_downloader(
     if not (url.startswith("https://") or url.startswith("http://")):
         raise DownloadFailedError(f"Unsupported cli-tools URL scheme: {url!r}")
     remaining = _check_deadline(deadline, clock, "download connect")
-    timeout = max(0.05, min(connect_timeout, remaining))
+    timeout = max(0.01, min(connect_timeout, remaining))
     req = urllib.request.Request(url, headers={"User-Agent": "agentsee-cli-tools-bootstrap/1"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as response, dest_path.open("wb") as out:
+            read_fn = getattr(response, "read1", response.read)
             while True:
                 rem = _check_deadline(deadline, clock, "download read")
                 _set_response_timeout(response, rem)
-                chunk = response.read(_CHUNK_BYTES)
+                chunk = read_fn(_CHUNK_BYTES)
+                _check_deadline(deadline, clock, "download read")
                 if not chunk:
                     break
                 out.write(chunk)
@@ -567,49 +587,182 @@ def _verify_cached_version(
     return version_dir, actual
 
 
+def _remove_tool_bin_symlinks(root: Path, tool: str, preferred_bin: str | None = None) -> None:
+    if preferred_bin:
+        _remove_symlink(root / "bin" / preferred_bin)
+    bin_dir = root / "bin"
+    if not bin_dir.is_dir():
+        return
+    prefix = f"../current/{tool}/"
+    for entry in list(bin_dir.iterdir()):
+        if entry.is_symlink():
+            try:
+                if os.readlink(entry).startswith(prefix):
+                    _remove_symlink(entry)
+            except OSError:
+                pass
+
+
+def _commit_activations(
+    root: Path,
+    transitions: list[dict[str, Any]],
+    installed_pins: dict[str, Any],
+    pins_path: Path,
+) -> None:
+    """Commit symlink + installed-pins.json updates with a crash-recoverable journal."""
+    if not transitions:
+        return
+    pending_path = root / PENDING_ACTIVATION_REL
+    _atomic_write_json(pending_path, {"schemaVersion": 1, "transitions": transitions})
+    for item in transitions:
+        tool = item["tool"]
+        bin_name = item.get("binName") or DEFAULT_BIN_NAMES.get(tool, tool)
+        target_key = item.get("targetKey")
+        current_link = root / "current" / tool
+        bin_link = root / "bin" / bin_name
+        if target_key is None:
+            _remove_tool_bin_symlinks(root, tool, bin_name)
+            _remove_symlink(current_link)
+            installed_pins[tool] = None
+        else:
+            _atomic_symlink(f"../versions/{tool}/{target_key}", current_link)
+            _atomic_symlink(f"../current/{tool}/{bin_name}", bin_link)
+            installed_pins[tool] = item["pin"]
+    _atomic_write_json(pins_path, installed_pins)
+    pending_path.unlink(missing_ok=True)
+    _fsync_dir(pending_path.parent)
+
+
+def _apply_pending_activation(
+    root: Path,
+    versions_index: dict[str, Any],
+    installed_pins: dict[str, Any],
+    corrupted_tools: set[str],
+    *,
+    deadline: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> bool:
+    pending_path = root / PENDING_ACTIVATION_REL
+    if not pending_path.is_file():
+        return False
+    changed = False
+    try:
+        payload = json.loads(pending_path.read_text(encoding="utf-8"))
+        transitions = payload.get("transitions") if isinstance(payload, dict) else None
+    except (OSError, ValueError):
+        transitions = None
+
+    tools_index = versions_index.get("tools", {}) if isinstance(versions_index.get("tools"), dict) else {}
+    if isinstance(transitions, list):
+        for item in transitions:
+            _check_deadline(deadline, clock, "pending activation recovery")
+            if not isinstance(item, dict) or not _SAFE_TOKEN_RE.fullmatch(str(item.get("tool", ""))):
+                continue
+            tool = item["tool"]
+            bin_name = item.get("binName") or DEFAULT_BIN_NAMES.get(tool, tool)
+            target_key = item.get("targetKey")
+            current_link = root / "current" / tool
+            bin_link = root / "bin" / bin_name
+            if target_key is None:
+                _remove_tool_bin_symlinks(root, tool, bin_name)
+                _remove_symlink(current_link)
+                installed_pins[tool] = None
+                changed = True
+                continue
+            pin = item.get("pin")
+            if isinstance(pin, dict) and _SHA256_RE.fullmatch(str(pin.get("installedContentSha256") or "")):
+                tool_index = tools_index.get(tool, {}) if isinstance(tools_index, dict) else {}
+                verified = _verify_cached_version(
+                    root,
+                    tool,
+                    str(pin.get("version") or ""),
+                    str(pin.get("archiveSha256") or ""),
+                    pin["installedContentSha256"],
+                    tool_index,
+                    deadline=deadline,
+                    clock=clock,
+                )
+            else:
+                verified = None
+            if verified is None:
+                corrupted_tools.add(tool)
+                _remove_tool_bin_symlinks(root, tool, bin_name)
+                _remove_symlink(current_link)
+                installed_pins[tool] = None
+                changed = True
+                continue
+            _atomic_symlink(f"../versions/{tool}/{target_key}", current_link)
+            _atomic_symlink(f"../current/{tool}/{bin_name}", bin_link)
+            installed_pins[tool] = pin
+            changed = True
+
+    pending_path.unlink(missing_ok=True)
+    _fsync_dir(pending_path.parent)
+    return changed
+
+
 def _reconcile_installed_pins(
     root: Path,
     versions_index: dict[str, Any],
     installed_pins: dict[str, Any],
     *,
+    deactivate_corrupted: bool = False,
     deadline: float | None = None,
     clock: Callable[[], float] = time.monotonic,
-) -> bool:
+) -> tuple[bool, set[str]]:
     """Repair crash-window drift between current/<tool> symlinks, bin/<tool>, and installed-pins.json."""
+    corrupted_tools: set[str] = set()
+    changed = _apply_pending_activation(
+        root, versions_index, installed_pins, corrupted_tools, deadline=deadline, clock=clock
+    )
     tools_index = versions_index.get("tools", {}) if isinstance(versions_index.get("tools"), dict) else {}
     current_dir = root / "current"
     known_tools = set(installed_pins)
     if current_dir.is_dir():
         known_tools |= {entry.name for entry in current_dir.iterdir() if _SAFE_TOKEN_RE.fullmatch(entry.name)}
 
-    changed = False
     for tool in sorted(known_tools):
         _check_deadline(deadline, clock, f"pin reconciliation for {tool}")
         current_link = current_dir / tool
         if not current_link.is_symlink():
-            if not os.path.lexists(current_link) and installed_pins.get(tool) is not None:
-                installed_pins[tool] = None
-                changed = True
+            if os.path.lexists(current_link):
+                corrupted_tools.add(tool)
+                if deactivate_corrupted:
+                    _remove_tool_bin_symlinks(root, tool)
+                    _remove_symlink(current_link)
+                    installed_pins[tool] = None
+                    changed = True
+            else:
+                _remove_tool_bin_symlinks(root, tool)
+                if installed_pins.get(tool) is not None:
+                    installed_pins[tool] = None
+                    changed = True
             continue
         raw_target = os.readlink(current_link)
         resolved = (current_link.parent / raw_target).resolve()
         tool_versions_root = (root / "versions" / tool).resolve()
-        if resolved.parent != tool_versions_root:
-            continue
-        key = resolved.name
+        key = resolved.name if resolved.parent == tool_versions_root else None
         tool_index = tools_index.get(tool, {}) if isinstance(tools_index, dict) else {}
-        indexed = tool_index.get(key) if isinstance(tool_index, dict) else None
-        if not isinstance(indexed, dict):
-            continue
-        version = indexed.get("version")
-        archive_sha256 = indexed.get("archiveSha256")
-        bin_name = indexed.get("binName") or DEFAULT_BIN_NAMES.get(tool, tool)
-        if not isinstance(version, str) or not _SHA256_RE.fullmatch(str(archive_sha256 or "")):
-            continue
-        verified = _verify_cached_version(
-            root, tool, version, archive_sha256, None, tool_index, deadline=deadline, clock=clock
-        )
+        indexed = tool_index.get(key) if (key and isinstance(tool_index, dict)) else None
+        version = indexed.get("version") if isinstance(indexed, dict) else None
+        archive_sha256 = indexed.get("archiveSha256") if isinstance(indexed, dict) else None
+        bin_name = (indexed.get("binName") if isinstance(indexed, dict) else None) or DEFAULT_BIN_NAMES.get(tool, tool)
+        verified = None
+        if (
+            key is not None
+            and isinstance(version, str)
+            and _SHA256_RE.fullmatch(str(archive_sha256 or ""))
+        ):
+            verified = _verify_cached_version(
+                root, tool, version, archive_sha256, None, tool_index, deadline=deadline, clock=clock
+            )
         if verified is None:
+            corrupted_tools.add(tool)
+            if deactivate_corrupted:
+                _remove_tool_bin_symlinks(root, tool, bin_name)
+                _remove_symlink(current_link)
+                installed_pins[tool] = None
+                changed = True
             continue
         version_dir, actual_sha = verified
         expected_pin = {
@@ -625,7 +778,33 @@ def _reconcile_installed_pins(
         if installed_pins.get(tool) != expected_pin:
             installed_pins[tool] = expected_pin
             changed = True
-    return changed
+    return changed, corrupted_tools
+
+
+def reconcile_and_read_pins(
+    root: Path,
+    *,
+    lock_timeout_sec: float = LOCK_TIMEOUT_SEC,
+    clock: Callable[[], float] = time.monotonic,
+) -> dict[str, Any]:
+    """Acquire .install.lock, reconcile pending/drifted/corrupted state, and return consistent baseline pins."""
+    root = Path(root)
+    for subdir in ("versions", "current", "bin", "metadata"):
+        (root / subdir).mkdir(parents=True, exist_ok=True)
+    pins_path = root / "installed-pins.json"
+    index_path = root / "metadata" / "versions-index.json"
+    with acquire_install_lock(root / ".install.lock", timeout_sec=lock_timeout_sec, clock=clock):
+        _cleanup_stale_tmps(root)
+        versions_index = _read_json_dict(index_path)
+        if versions_index.get("schemaVersion") != 1 or not isinstance(versions_index.get("tools"), dict):
+            versions_index = {"schemaVersion": 1, "tools": {}}
+        installed_pins = _read_json_dict(pins_path)
+        changed, _ = _reconcile_installed_pins(
+            root, versions_index, installed_pins, deactivate_corrupted=True, deadline=None, clock=clock
+        )
+        if changed or not pins_path.is_file():
+            _atomic_write_json(pins_path, installed_pins)
+        return dict(installed_pins)
 
 
 def _apply_rollback_target(
@@ -633,6 +812,7 @@ def _apply_rollback_target(
     rollback_data: dict[str, Any],
     versions_index: dict[str, Any],
     installed_pins: dict[str, Any],
+    pins_path: Path,
     *,
     expected_tools: set[str] | frozenset[str] = (),
     deadline: float | None = None,
@@ -730,26 +910,29 @@ def _apply_rollback_target(
             "tools": tool_statuses,
         }
 
-    # Phase 2: apply all validated baseline transitions.
+    # Phase 2: apply all validated baseline transitions via pending-activation journal.
     _check_deadline(deadline, clock, "rollback symlink activation")
+    transitions: list[dict[str, Any]] = []
     for tool in sorted(validated_plan):
         entry = validated_plan[tool]
         default_bin = DEFAULT_BIN_NAMES.get(tool, tool)
         if entry is None:
-            _remove_symlink(root / "current" / tool)
-            _remove_symlink(root / "bin" / default_bin)
-            installed_pins[tool] = None
+            transitions.append({"tool": tool, "binName": default_bin, "targetKey": None, "pin": None})
             continue
         version, archive_sha256, actual_sha, version_dir, bin_name = entry
         key = _version_key(version, archive_sha256)
-        _atomic_symlink(f"../versions/{tool}/{key}", root / "current" / tool)
-        _atomic_symlink(f"../current/{tool}/{bin_name}", root / "bin" / bin_name)
-        installed_pins[tool] = {
-            "version": version,
-            "archiveSha256": archive_sha256,
-            "installedContentSha256": actual_sha,
-            "activePath": str(version_dir),
-        }
+        transitions.append({
+            "tool": tool,
+            "binName": bin_name,
+            "targetKey": key,
+            "pin": {
+                "version": version,
+                "archiveSha256": archive_sha256,
+                "installedContentSha256": actual_sha,
+                "activePath": str(version_dir),
+            },
+        })
+    _commit_activations(root, transitions, installed_pins, pins_path)
 
     return True, {
         "status": "ok",
@@ -784,6 +967,7 @@ def bootstrap(
     rollback_path = root / "rollback-target.json"
     lock_path = root / ".install.lock"
     download_fn = downloader or default_downloader
+    dl_accepts_clock = downloader is None or "clock" in inspect.signature(download_fn).parameters
     deadline = clock() + budget_sec
 
     try:
@@ -795,7 +979,10 @@ def bootstrap(
             if versions_index.get("schemaVersion") != 1 or not isinstance(versions_index.get("tools"), dict):
                 versions_index = {"schemaVersion": 1, "tools": {}}
             installed_pins = _read_json_dict(pins_path)
-            if _reconcile_installed_pins(root, versions_index, installed_pins, deadline=deadline, clock=clock):
+            reconciled, corrupted_tools = _reconcile_installed_pins(
+                root, versions_index, installed_pins, deactivate_corrupted=False, deadline=deadline, clock=clock
+            )
+            if reconciled:
                 _atomic_write_json(pins_path, installed_pins)
 
             if rollback_path.is_file():
@@ -808,12 +995,11 @@ def bootstrap(
                     rollback_data,
                     versions_index,
                     installed_pins,
+                    pins_path,
                     expected_tools=set(cli_tools),
                     deadline=deadline,
                     clock=clock,
                 )
-                if overall_ok:
-                    _atomic_write_json(pins_path, installed_pins)
                 _atomic_write_json(status_path, status_payload)
                 return (0 if (overall_ok or best_effort) else 1), status_payload
 
@@ -821,15 +1007,36 @@ def bootstrap(
             overall_ok = True
             first_reason: str | None = None
             sorted_tools = sorted(cli_tools)
+            for orphan_corrupted in sorted(corrupted_tools - set(cli_tools)):
+                _commit_activations(
+                    root,
+                    [{"tool": orphan_corrupted, "binName": DEFAULT_BIN_NAMES.get(orphan_corrupted, orphan_corrupted), "targetKey": None, "pin": None}],
+                    installed_pins,
+                    pins_path,
+                )
             for idx, tool in enumerate(sorted_tools):
                 pin = cli_tools[tool]
+                active_was_corrupted = tool in corrupted_tools
+                active_bin_hint = DEFAULT_BIN_NAMES.get(tool, tool)
+                if isinstance(pin, dict) and isinstance(pin.get("binName"), str) and _SAFE_TOKEN_RE.fullmatch(pin["binName"]):
+                    active_bin_hint = pin["binName"]
+
                 if pin is None:
-                    installed_pins.setdefault(tool, None)
+                    if active_was_corrupted:
+                        _commit_activations(
+                            root,
+                            [{"tool": tool, "binName": active_bin_hint, "targetKey": None, "pin": None}],
+                            installed_pins,
+                            pins_path,
+                        )
+                    else:
+                        installed_pins.setdefault(tool, None)
                     tool_statuses[tool] = {"version": _active_version_or_none(installed_pins, tool), "status": "ok"}
                     continue
                 try:
                     _check_deadline(deadline, clock, f"sync {tool}")
                     version, url, archive_sha256, bin_name = _validate_pin_spec(tool, pin)
+                    active_bin_hint = bin_name
                     target_key = _version_key(version, archive_sha256)
                     tool_index = versions_index["tools"].setdefault(tool, {})
                     current_pin = installed_pins.get(tool)
@@ -838,7 +1045,8 @@ def bootstrap(
 
                     # 1. Active cache hit check.
                     if (
-                        isinstance(current_pin, dict)
+                        not active_was_corrupted
+                        and isinstance(current_pin, dict)
                         and current_pin.get("version") == version
                         and current_pin.get("archiveSha256") == archive_sha256
                         and current_link.is_symlink()
@@ -860,27 +1068,36 @@ def bootstrap(
                                 _atomic_symlink(f"../current/{tool}/{bin_name}", bin_link)
                             tool_statuses[tool] = {"version": version, "status": "ok", "cached": True}
                             continue
+                        active_was_corrupted = True
 
                     # 2. Offline switch if already cached in versions/ + versions-index.json.
                     cached = _verify_cached_version(
                         root, tool, version, archive_sha256, None, tool_index, deadline=deadline, clock=clock
                     )
                     prev_key = None
-                    if isinstance(current_pin, dict) and current_pin.get("version") and current_pin.get("archiveSha256"):
+                    if (
+                        not active_was_corrupted
+                        and isinstance(current_pin, dict)
+                        and current_pin.get("version")
+                        and current_pin.get("archiveSha256")
+                    ):
                         prev_key = _version_key(current_pin["version"], current_pin["archiveSha256"])
 
                     if cached is not None:
                         version_dir, content_sha = cached
                         _check_deadline(deadline, clock, f"offline activation of {tool}")
-                        _atomic_symlink(f"../versions/{tool}/{target_key}", current_link)
-                        _atomic_symlink(f"../current/{tool}/{bin_name}", bin_link)
-                        installed_pins[tool] = {
+                        pin_record = {
                             "version": version,
                             "archiveSha256": archive_sha256,
                             "installedContentSha256": content_sha,
                             "activePath": str(version_dir),
                         }
-                        _atomic_write_json(pins_path, installed_pins)
+                        _commit_activations(
+                            root,
+                            [{"tool": tool, "binName": bin_name, "targetKey": target_key, "pin": pin_record}],
+                            installed_pins,
+                            pins_path,
+                        )
                         _prune_old_versions(root, tool, versions_index, [target_key, prev_key or ""])
                         _atomic_write_json(index_path, versions_index)
                         tool_statuses[tool] = {"version": version, "status": "ok", "cached": True}
@@ -892,12 +1109,10 @@ def bootstrap(
                     tmp_dir.mkdir(parents=True, exist_ok=True)
                     try:
                         archive_path = tmp_dir / "archive"
-                        download_fn(
-                            url,
-                            archive_path,
-                            connect_timeout=HTTP_CONNECT_TIMEOUT_SEC,
-                            deadline=deadline,
-                        )
+                        dl_kwargs: dict[str, Any] = {"connect_timeout": HTTP_CONNECT_TIMEOUT_SEC, "deadline": deadline}
+                        if dl_accepts_clock:
+                            dl_kwargs["clock"] = clock
+                        download_fn(url, archive_path, **dl_kwargs)
                         _check_deadline(deadline, clock, f"post-download {tool}")
                         actual_archive_sha = _file_sha256(archive_path, deadline=deadline, clock=clock)
                         if actual_archive_sha != archive_sha256:
@@ -932,15 +1147,18 @@ def bootstrap(
                     }
                     _atomic_write_json(index_path, versions_index)
                     _check_deadline(deadline, clock, f"activation of {tool}")
-                    _atomic_symlink(f"../versions/{tool}/{target_key}", current_link)
-                    _atomic_symlink(f"../current/{tool}/{bin_name}", bin_link)
-                    installed_pins[tool] = {
+                    pin_record = {
                         "version": version,
                         "archiveSha256": archive_sha256,
                         "installedContentSha256": content_sha,
                         "activePath": str(dest_dir),
                     }
-                    _atomic_write_json(pins_path, installed_pins)
+                    _commit_activations(
+                        root,
+                        [{"tool": tool, "binName": bin_name, "targetKey": target_key, "pin": pin_record}],
+                        installed_pins,
+                        pins_path,
+                    )
                     _prune_old_versions(root, tool, versions_index, [target_key, prev_key or ""])
                     _atomic_write_json(index_path, versions_index)
                     tool_statuses[tool] = {"version": version, "status": "ok", "cached": False}
@@ -948,18 +1166,43 @@ def bootstrap(
                 except (InitTimeoutError, ChecksumMismatchError, DownloadFailedError, OSError, ValueError) as exc:
                     overall_ok = False
                     reason = getattr(exc, "reason", "download_failed")
-                    first_reason = first_reason or reason
-                    if tool not in installed_pins:
+                    if active_was_corrupted:
+                        # Never keep a symlink pointing to an active version that failed integrity verification.
+                        _commit_activations(
+                            root,
+                            [{"tool": tool, "binName": active_bin_hint, "targetKey": None, "pin": None}],
+                            installed_pins,
+                            pins_path,
+                        )
+                        if not isinstance(exc, InitTimeoutError):
+                            reason = "checksum_mismatch"
+                    elif tool not in installed_pins:
                         installed_pins[tool] = None
+                    first_reason = first_reason or reason
                     tool_statuses[tool] = {
                         "version": _active_version_or_none(installed_pins, tool),
                         "status": "degraded",
                         "reason": reason,
                         "error": str(exc)[:200],
                     }
+                    if active_was_corrupted:
+                        tool_statuses[tool]["deactivatedCorruptedActive"] = True
                     if isinstance(exc, InitTimeoutError):
                         for rest_tool in sorted_tools[idx + 1 :]:
-                            if rest_tool not in installed_pins:
+                            if rest_tool in corrupted_tools:
+                                rest_pin = cli_tools.get(rest_tool)
+                                rest_bin = (
+                                    rest_pin.get("binName")
+                                    if isinstance(rest_pin, dict) and isinstance(rest_pin.get("binName"), str)
+                                    else DEFAULT_BIN_NAMES.get(rest_tool, rest_tool)
+                                )
+                                _commit_activations(
+                                    root,
+                                    [{"tool": rest_tool, "binName": rest_bin, "targetKey": None, "pin": None}],
+                                    installed_pins,
+                                    pins_path,
+                                )
+                            elif rest_tool not in installed_pins:
                                 installed_pins[rest_tool] = None
                             tool_statuses[rest_tool] = {
                                 "version": _active_version_or_none(installed_pins, rest_tool),
@@ -1043,7 +1286,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--pins-json", default=None)
     parser.add_argument("--best-effort", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--budget-sec", type=float, default=CLI_TOOLS_INIT_BUDGET_SEC)
+    parser.add_argument("--read-pins", action="store_true", help="Reconcile under .install.lock and print installed-pins JSON.")
     args = parser.parse_args(argv)
+    if args.read_pins:
+        pins = reconcile_and_read_pins(args.root)
+        print(json.dumps(pins, sort_keys=True))
+        return 0
     cli_tools, best_effort = _load_cli_tools_from_args(args)
     code, status = bootstrap(args.root, cli_tools, best_effort=best_effort, budget_sec=args.budget_sec)
     print(json.dumps(status, sort_keys=True))

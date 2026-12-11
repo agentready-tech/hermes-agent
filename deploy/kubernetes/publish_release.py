@@ -269,7 +269,7 @@ def build(source: Path, revision: str, version: str) -> tuple[str, dict]:
     return candidate, proof
 
 
-def verify_public_package(value: dict, expected_repository: str = PUBLISHER_REPOSITORY) -> dict:
+def verify_public_package(value: dict, expected_repository: str = SOURCE_REPOSITORY) -> dict:
     if expected_repository not in (SOURCE_REPOSITORY, PUBLISHER_REPOSITORY) or value.get("visibility") != "public":
         raise ValueError("PUBLIC_CANONICAL_PACKAGE_REQUIRED")
     if (type(value.get("id")) is not int or value["id"] <= 0
@@ -284,7 +284,7 @@ def verify_public_package(value: dict, expected_repository: str = PUBLISHER_REPO
 
 
 def registration(package: dict) -> dict:
-    verify_public_package(package, PUBLISHER_REPOSITORY)
+    verify_public_package(package, SOURCE_REPOSITORY)
     return {"packageVisibility": package["visibility"], "sourceRepository": SOURCE_REPOSITORY,
             "packagePublisherRepository": PUBLISHER_REPOSITORY, "packageId": package["id"],
             "packageRepositoryAssociationAvailable": bool((package.get("repository") or {}).get("full_name"))}

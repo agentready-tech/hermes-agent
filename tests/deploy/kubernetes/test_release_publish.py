@@ -63,13 +63,13 @@ class PublicationTests(unittest.TestCase):
     def test_visibility_must_be_public_and_repository_ownership_is_enforced(self):
         for visibility in ("public", "private", "internal"):
             value = {"id": 16663531, "name": "agentsee-worker-hermes", "owner": {"login": "agentready-tech"},
-                "visibility": visibility, "repository": {"full_name": publish.PUBLISHER_REPOSITORY}}
+                "visibility": visibility, "repository": {"full_name": publish.SOURCE_REPOSITORY}}
             if visibility == "public":
                 self.assertEqual(publish.registration(value)["packageVisibility"], visibility)
             else:
                 with self.assertRaises(ValueError):
                     publish.registration(value)
-            for repository in ({"full_name": publish.SOURCE_REPOSITORY}, {"full_name": "another/hermes-agent"}):
+            for repository in ({"full_name": publish.PUBLISHER_REPOSITORY}, {"full_name": "another/hermes-agent"}):
                 with self.assertRaises(ValueError):
                     publish.registration({**value, "repository": repository})
         with self.assertRaises(ValueError):
@@ -80,7 +80,7 @@ class PublicationTests(unittest.TestCase):
 
     def test_published_manifest_uses_the_same_package_before_and_after_push(self):
         package = {"id": 16663531, "name": "agentsee-worker-hermes", "owner": {"login": "agentready-tech"},
-            "visibility": "public", "repository": {"full_name": publish.PUBLISHER_REPOSITORY}}
+            "visibility": "public", "repository": {"full_name": publish.SOURCE_REPOSITORY}}
         path = "orgs/agentready-tech/packages/container/agentsee-worker-hermes"
         digest = "sha256:" + "a" * 64
         calls = []
