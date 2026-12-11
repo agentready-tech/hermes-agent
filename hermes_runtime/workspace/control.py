@@ -15,6 +15,7 @@ from hermes_runtime.workspace.store import SERVICES, WorkspaceError, now, rules,
 
 OPERATIONS = {
     "list": set(), "import": {"connections", "google"}, "upsert": {"connection", "credential"},
+    "upsert_brokered_google": {"connectionId", "authMode", "address", "services", "accessToken", "expiresAt"},
     "verify": {"connectionId"}, "disconnect": {"connectionId"},
     "rules": {"connectionId", "proactive", "senderPolicy", "allowedSenders"}, "discover": {"address"},
     "google_exchange": {"connectionId", "environmentId", "code", "verifier", "redirectUri", "clientId", "clientSecret", "services"},
@@ -89,6 +90,25 @@ def google_exchange(workspace, request, environment):
     return {"connection": workspace.store.reconnect_google(connection, result["credential"], google, current["google"], environment_id=environment)}
 
 
+def upsert_brokered_google(workspace, request, environment):
+    if any(request.get(key) is not None for key in ("clientSecret", "refreshToken", "computerCredential")):
+        raise WorkspaceError("FORBIDDEN")
+    if request.get("authMode") != "panel_broker":
+        raise WorkspaceError("INVALID_WORKSPACE_OPERATION")
+    services = request.get("services")
+    if not isinstance(services, list) or not services or any(not isinstance(item, str) or item not in SERVICES for item in services):
+        raise WorkspaceError("INVALID_WORKSPACE_PERMISSIONS")
+    connection = workspace.store.upsert_brokered_google(
+        request.get("connectionId"),
+        environment_id=environment,
+        address=request.get("address"),
+        services=services,
+        access_token=request.get("accessToken"),
+        expires_at=request.get("expiresAt"),
+    )
+    return {"connection": connection}
+
+
 def dispatch(home, request, *, workspace=None):
     if not isinstance(request, dict):
         raise WorkspaceError("INVALID_WORKSPACE_OPERATION")
@@ -96,6 +116,10 @@ def dispatch(home, request, *, workspace=None):
     if operation == "skills_validate":
         from hermes_runtime.skill_inventory import validate_control
         return validate_control(home, request)
+    if operation == "upsert_brokered_google" and any(
+        request.get(key) is not None for key in ("clientSecret", "refreshToken", "computerCredential")
+    ):
+        raise WorkspaceError("FORBIDDEN")
     if operation not in OPERATIONS or set(request) - (OPERATIONS[operation] | {"operation", "environmentId"}):
         raise WorkspaceError("INVALID_WORKSPACE_OPERATION")
     workspace = workspace or Workspace(home)
@@ -108,6 +132,8 @@ def dispatch(home, request, *, workspace=None):
         return import_connections(workspace, request, environment)
     if operation == "upsert":
         return {"connection": workspace.store.upsert(request["connection"], request.get("credential"), environment_id=environment)}
+    if operation == "upsert_brokered_google":
+        return upsert_brokered_google(workspace, request, environment)
     if operation == "verify":
         return workspace.verify(request["connectionId"])
     if operation == "discover":

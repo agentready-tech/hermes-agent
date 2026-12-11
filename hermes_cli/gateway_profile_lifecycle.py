@@ -49,6 +49,8 @@ def profile_lifecycle(command: str, args) -> bool:
     if command == "start":
         if not profile_is_parked(home):
             return False
+        if not marker.exists():
+            return False
         marker.unlink()
         owner = gw._host_multiplexer_for_all_verb()
         if owner is None:

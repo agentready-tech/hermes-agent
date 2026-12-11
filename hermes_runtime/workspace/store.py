@@ -10,7 +10,8 @@ from pathlib import Path
 from agent.vault_store import VaultStore
 
 SERVICES = {"mailRead", "mailSend", "drive", "sheets", "docs", "slides", "calendar"}
-FIELDS = {"id", "environmentId", "provider", "name", "address", "services", "inbound", "outbound",
+AUTH_MODES = {"native", "panel_broker"}
+FIELDS = {"id", "environmentId", "provider", "authMode", "name", "address", "services", "inbound", "outbound",
           "proactive", "senderPolicy", "allowedSenders", "since", "gmailHistoryId", "enabled", "status",
           "createdAt", "verifiedAt", "lastCheckedAt", "lastError"}
 
@@ -57,6 +58,9 @@ def validate_connection(value, environment_id=None):
         raise WorkspaceError("FORBIDDEN")
     if result.get("provider") not in {"imap_smtp", "google"}:
         raise WorkspaceError("INVALID_WORKSPACE_CONNECTION")
+    if "authMode" in result:
+        if result["provider"] != "google" or result["authMode"] not in AUTH_MODES:
+            raise WorkspaceError("INVALID_WORKSPACE_CONNECTION")
     services = result.get("services")
     if not isinstance(services, list) or not services or any(item not in SERVICES for item in services):
         raise WorkspaceError("INVALID_WORKSPACE_PERMISSIONS")
@@ -84,7 +88,29 @@ def validate_connection(value, environment_id=None):
     return result
 
 
-def validate_credential(provider, value):
+def validate_expires_at(value):
+    if not isinstance(value, str) or not value or len(value) > 64:
+        raise WorkspaceError("INVALID_WORKSPACE_CREDENTIAL")
+    try:
+        datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        raise WorkspaceError("INVALID_WORKSPACE_CREDENTIAL") from None
+    return value
+
+
+def validate_credential(provider, value, auth_mode=None):
+    if provider == "google" and auth_mode == "panel_broker":
+        if not isinstance(value, dict):
+            raise WorkspaceError("INVALID_WORKSPACE_CREDENTIAL")
+        if any(k in value for k in ("refreshToken", "clientSecret", "computerCredential")):
+            raise WorkspaceError("FORBIDDEN")
+        if set(value) != {"accessToken", "expiresAt"}:
+            raise WorkspaceError("INVALID_WORKSPACE_CREDENTIAL")
+        token = value.get("accessToken")
+        if not isinstance(token, str) or not token or len(token) > 8192:
+            raise WorkspaceError("INVALID_WORKSPACE_CREDENTIAL")
+        expires_at = validate_expires_at(value.get("expiresAt"))
+        return {"accessToken": token, "expiresAt": expires_at}
     keys = {"username", "password"} if provider == "imap_smtp" else {"refreshToken"}
     if not isinstance(value, dict) or set(value) != keys or any(not isinstance(v, str) or not v or len(v) > 8192 for v in value.values()):
         raise WorkspaceError("INVALID_WORKSPACE_CREDENTIAL")
@@ -168,13 +194,87 @@ class ConnectionStore:
                 raise WorkspaceError("FORBIDDEN")
             if not previous and len(records) >= 5:
                 raise WorkspaceError("INVALID_WORKSPACE_CONNECTION_LIMIT")
-            secret = validate_credential(connection["provider"], credential) if credential is not None else previous and previous["credential"]
+            secret = (
+                validate_credential(connection["provider"], credential, auth_mode=connection.get("authMode"))
+                if credential is not None else previous and previous["credential"]
+            )
             if not secret:
                 raise WorkspaceError("INVALID_WORKSPACE_CREDENTIAL")
             record = {"connection": connection, "credential": secret}
             if importing and previous and previous != record:
                 raise WorkspaceError("INVALID_WORKSPACE_IMPORT_CONFLICT")
             records[connection["id"]] = record
+            return public_connection(record)
+
+    def upsert_brokered_google(
+        self,
+        connection_id,
+        *,
+        environment_id,
+        address: str,
+        services,
+        access_token,
+        expires_at,
+    ):
+        if not re.fullmatch(r"connection_[a-f0-9]{32}", str(connection_id or "")):
+            raise WorkspaceError("INVALID_WORKSPACE_CONNECTION")
+        if not re.fullmatch(r"env_[a-f0-9]{32}", str(environment_id or "")):
+            raise WorkspaceError("FORBIDDEN")
+        normalized_address = globals()["address"](address)
+        secret = validate_credential(
+            "google",
+            {"accessToken": access_token, "expiresAt": expires_at},
+            auth_mode="panel_broker",
+        )
+        moment = now()
+        with self.transaction() as state:
+            records = state["connections"]
+            previous = records.get(connection_id)
+            if previous and (
+                previous["connection"]["environmentId"] != environment_id
+                or previous["connection"]["provider"] != "google"
+            ):
+                raise WorkspaceError("FORBIDDEN")
+            if not previous and len(records) >= 5:
+                raise WorkspaceError("INVALID_WORKSPACE_CONNECTION_LIMIT")
+            base = copy.deepcopy(previous["connection"]) if previous else {
+                "id": connection_id,
+                "environmentId": environment_id,
+                "provider": "google",
+                "name": normalized_address,
+                "proactive": False,
+                "senderPolicy": "allowlist",
+                "allowedSenders": [],
+                "since": moment,
+                "createdAt": moment,
+            }
+            base.update({
+                "authMode": "panel_broker",
+                "address": normalized_address,
+                "services": list(services),
+                "enabled": True,
+                "status": "connected",
+                "verifiedAt": moment,
+            })
+            base.pop("lastError", None)
+            connection = validate_connection(base, environment_id)
+            record = {"connection": connection, "credential": secret}
+            records[connection["id"]] = record
+            return public_connection(record)
+
+    def update_brokered_token(self, identity, access_token, expires_at):
+        secret = validate_credential(
+            "google",
+            {"accessToken": access_token, "expiresAt": expires_at},
+            auth_mode="panel_broker",
+        )
+        with self.transaction() as state:
+            record = state["connections"].get(identity)
+            if not record:
+                raise WorkspaceError("NOT_FOUND")
+            if record["connection"].get("provider") != "google" or record["connection"].get("authMode") != "panel_broker":
+                raise WorkspaceError("FORBIDDEN")
+            record["credential"] = secret
             return public_connection(record)
 
     def settings(self, google):

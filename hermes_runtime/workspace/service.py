@@ -1,13 +1,27 @@
 """The agent owns grants, native tool execution and proactive collection."""
 
 import base64
+from datetime import UTC, datetime
 import json
+import os
 import re
+import time
+import urllib.error
+import urllib.request
 from urllib.parse import quote, urlencode
+
+from dotenv import dotenv_values
 
 from hermes_runtime.workspace.mail import gmail_headers, gmail_text, mime_message, parse_text_mime
 from hermes_runtime.workspace.store import ConnectionStore, WorkspaceError, now
 from hermes_runtime.workspace.transport import sandbox_request
+
+_BROKER_REFRESH_LEEWAY_SECONDS = 300
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, "Redirects are disabled", headers, fp)
 
 
 def search_options(args):
@@ -29,9 +43,105 @@ def imap_message_id(value):
 
 
 class Workspace:
-    def __init__(self, home, *, runner=None):
+    def __init__(self, home, *, runner=None, panel_token_fetcher=None):
         self.home, self.store = home, ConnectionStore(home)
         self.runner = runner or sandbox_request
+        self._panel_token_fetcher = panel_token_fetcher or self._fetch_brokered_google_token
+
+    def _panel_broker_config(self):
+        from hermes_runtime.standalone.config import read_config
+        from hermes_runtime.standalone.panel import panel_url
+
+        cfg = read_config(self.home)
+        autonomous = cfg.get("autonomous") if isinstance(cfg.get("autonomous"), dict) else {}
+        panel_cfg = autonomous.get("panel") if isinstance(autonomous.get("panel"), dict) else {}
+        workspace_cfg = autonomous.get("workspace") if isinstance(autonomous.get("workspace"), dict) else {}
+        raw_origin = panel_cfg.get("url")
+        if not isinstance(raw_origin, str) or not raw_origin:
+            raise WorkspaceError("INVALID_GOOGLE_RECONNECT_REQUIRED")
+        try:
+            origin = panel_url(raw_origin)
+        except ValueError:
+            raise WorkspaceError("INVALID_GOOGLE_RECONNECT_REQUIRED") from None
+        env_id = panel_cfg.get("environment_id") or workspace_cfg.get("environment_id")
+        if not isinstance(env_id, str) or not re.fullmatch(r"env_[a-f0-9]{32}", env_id):
+            raise WorkspaceError("INVALID_WORKSPACE_ENVIRONMENT_NOT_PINNED")
+        env_file = self.home / ".env"
+        credential = dotenv_values(env_file).get("HERMES_PANEL_CREDENTIAL") if env_file.is_file() else None
+        if not credential:
+            credential = os.environ.get("HERMES_PANEL_CREDENTIAL")
+        if not isinstance(credential, str) or not credential.strip() or any(ch in credential for ch in "\r\n"):
+            raise WorkspaceError("INVALID_GOOGLE_RECONNECT_REQUIRED")
+        return origin, env_id, credential.strip()
+
+    def _fetch_brokered_google_token(self, panel_origin, environment_id, connection_id, computer_credential):
+        url = f"{panel_origin}/app/api/environments/{environment_id}/workspace/google/token"
+        request = urllib.request.Request(
+            url,
+            data=json.dumps({"connectionId": connection_id}).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {computer_credential}",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+            method="POST",
+        )
+        opener = urllib.request.build_opener(_NoRedirectHandler())
+        try:
+            with opener.open(request, timeout=15) as response:
+                raw = response.read(64 * 1024 + 1)
+                if len(raw) > 64 * 1024:
+                    raise WorkspaceError("INVALID_GOOGLE_RECONNECT_REQUIRED")
+                data = json.loads(raw.decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if exc.code == 403:
+                raise WorkspaceError("FORBIDDEN") from None
+            raise WorkspaceError("INVALID_GOOGLE_RECONNECT_REQUIRED") from None
+        except (urllib.error.URLError, OSError, TimeoutError, ValueError):
+            raise WorkspaceError("INVALID_GOOGLE_RECONNECT_REQUIRED") from None
+        if (
+            not isinstance(data, dict)
+            or data.get("connectionId") != connection_id
+            or data.get("authMode") != "panel_broker"
+            or not isinstance(data.get("accessToken"), str)
+            or not data["accessToken"]
+            or not isinstance(data.get("expiresAt"), str)
+            or not data["expiresAt"]
+        ):
+            raise WorkspaceError("INVALID_GOOGLE_RECONNECT_REQUIRED")
+        return {"accessToken": data["accessToken"], "expiresAt": data["expiresAt"]}
+
+    def _broker_access_token(self, record, *, force_refresh=False):
+        credential = record.get("credential") or {}
+        token = credential.get("accessToken")
+        expires_at = credential.get("expiresAt")
+        if not force_refresh and isinstance(token, str) and token and isinstance(expires_at, str) and expires_at:
+            try:
+                parsed = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=UTC)
+                if parsed.timestamp() - time.time() >= _BROKER_REFRESH_LEEWAY_SECONDS:
+                    return token
+            except ValueError:
+                pass
+        panel_origin, env_id, computer_credential = self._panel_broker_config()
+        refreshed = self._panel_token_fetcher(
+            panel_origin, env_id, record["connection"]["id"], computer_credential
+        )
+        if not isinstance(refreshed, dict) or not isinstance(refreshed.get("accessToken"), str) or not refreshed["accessToken"]:
+            raise WorkspaceError("INVALID_GOOGLE_RECONNECT_REQUIRED")
+        self.store.update_brokered_token(
+            record["connection"]["id"], refreshed["accessToken"], refreshed.get("expiresAt")
+        )
+        return refreshed["accessToken"]
+
+    def _google_auth_payload(self, record, *, force_refresh=False):
+        if record["connection"].get("authMode") == "panel_broker":
+            return {
+                "authMode": "panel_broker",
+                "accessToken": self._broker_access_token(record, force_refresh=force_refresh),
+            }
+        return {"credential": record["credential"], "google": self.store.read()["google"]}
 
     def mail(self, record, operation, **args):
         connection = record["connection"]
@@ -40,7 +150,7 @@ class Workspace:
 
     def google(self, record, service, method, path, body=None):
         return self.runner(self.home, "sandbox_google", {"operation": "request", "services": record["connection"]["services"],
-            "credential": record["credential"], "google": self.store.read()["google"], "service": service, "method": method, "path": path, "body": body})
+            **self._google_auth_payload(record), "service": service, "method": method, "path": path, "body": body})
 
     def folders(self, args):
         record = self.store.get(args.get("connectionId"), "mailRead")
@@ -148,8 +258,12 @@ class Workspace:
         record = self.store.get(args.get("connectionId"), args.get("service"))
         if record["connection"]["provider"] != "google":
             raise WorkspaceError("FORBIDDEN")
-        return self.runner(self.home, "sandbox_google", {**args, "operation": "gws", "google": self.store.read()["google"],
-            "credential": record["credential"], "services": record["connection"]["services"]})
+        clean_args = {
+            k: v for k, v in args.items()
+            if k not in {"google", "credential", "clientSecret", "refreshToken", "computerCredential"}
+        }
+        return self.runner(self.home, "sandbox_google", {**clean_args, "operation": "gws",
+            **self._google_auth_payload(record), "services": record["connection"]["services"]})
 
     def verify(self, identity):
         record = self.store.get(identity)
@@ -157,7 +271,8 @@ class Workspace:
             self.mail(record, "verify")
         else:
             # Userinfo is verified during OAuth. Token refresh checks existing grants without reading mailbox contents.
-            self.runner(self.home, "sandbox_google", {"operation": "verify", "credential": record["credential"], "google": self.store.read()["google"]})
+            force_refresh = record["connection"].get("authMode") == "panel_broker"
+            self.runner(self.home, "sandbox_google", {"operation": "verify", **self._google_auth_payload(record, force_refresh=force_refresh)})
         return {"verified": True, "connection": self.store.update(identity, {"status": "connected", "verifiedAt": now(), "lastError": None})}
 
     def events(self, cursors):

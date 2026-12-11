@@ -93,6 +93,14 @@ def json_http(url, method="GET", body=None, *, token=None, form=False):
 
 
 def access_token(request):
+    if request.get("authMode") == "panel_broker":
+        forbidden = {"google", "credential", "clientSecret", "refreshToken", "computerCredential"}
+        if any(key in request and request[key] is not None for key in forbidden):
+            raise MailError("FORBIDDEN")
+        token = request.get("accessToken")
+        if not isinstance(token, str) or not token:
+            raise MailError("INVALID_GOOGLE_RECONNECT_REQUIRED")
+        return token
     app = request.get("google", {})
     secret = request.get("credential", {})
     if not all(isinstance(v, str) and v for v in (app.get("clientId"), app.get("clientSecret"), secret.get("refreshToken"))):
@@ -189,11 +197,15 @@ def exchange(request):
 def execute_google(request):
     operation = request.get("operation")
     if operation == "verify":
-        access_token(request)
+        token = access_token(request)
+        if request.get("authMode") == "panel_broker":
+            json_http("https://openidconnect.googleapis.com/v1/userinfo", token=token)
         return {"verified": True}
     if operation in {"schema", "gws"}:
         return gws(request)
     if operation == "exchange":
+        if request.get("authMode") == "panel_broker":
+            raise MailError("FORBIDDEN")
         return exchange(request)
     service, method, path = request.get("service"), request.get("method"), request.get("path")
     permission = google_operation(service, method, path)
