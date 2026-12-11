@@ -126,3 +126,15 @@ plans/
 /*.png.bak
 *.tar.gz
 *.tgz
+
+# Internal operator / legacy retirement / release build files must never reach public runtime image layers.
+Dockerfile*
+docker/Dockerfile*
+deploy/kubernetes/public-retirement/
+deploy/kubernetes/runtime-images.json
+deploy/kubernetes/retire-public-runtime-request.json
+deploy/kubernetes/retire_public_runtime.py
+deploy/kubernetes/retire_private_destination.py
+deploy/kubernetes/promote_private_runtime.py
+deploy/kubernetes/publish_release.py
+deploy/agentready-agy/package_inert_agy.py

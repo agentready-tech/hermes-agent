@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 from pathlib import Path
 
@@ -30,6 +31,16 @@ def marker():
     return get_hermes_home() / 'cache' / 'browser-watchdog.json'
 
 
+def _extra_allowed_namespaces():
+    raw = os.environ.get('AGENTSEE_EXTRA_ALLOWED_NAMESPACES', '').strip()
+    if not raw:
+        return ()
+    if raw.startswith('['):
+        parsed = json.loads(raw)
+        return tuple(ns for ns in parsed if isinstance(ns, str) and ns)
+    return tuple(part.strip() for part in raw.split(',') if part.strip())
+
+
 def owner_identity(env):
     # Use the durable managed sandbox binding across Kubernetes and Firecracker.
     target = getattr(env, 'kubernetes_identity', {})
@@ -37,10 +48,13 @@ def owner_identity(env):
     home = get_hermes_home().resolve()
     profile = home.name
     if home.parent == Path('/root/.hermes/profiles'):
-        if profile == 'mike':
-            namespace = 'agentsee-mike'
-        elif re.fullmatch(r'env_[a-f0-9]{32}', profile):
+        extra = _extra_allowed_namespaces()
+        if re.fullmatch(r'env_[a-f0-9]{32}', profile):
             namespace = 'agentsee-a-' + profile[4:]
+        elif f'agentsee-{profile}' in extra:
+            namespace = f'agentsee-{profile}'
+        elif profile in extra:
+            namespace = profile
         else:
             namespace = None
         binding = {'namespace': namespace, 'pod': 'sandbox-0', 'container': 'sandbox'}
