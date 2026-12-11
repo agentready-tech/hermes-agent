@@ -267,6 +267,7 @@ async def _start_gateway_start_control_socket(runner):
         from gateway.run_profile_reconcile import (
             migrate_profile_identity_verb, purge_profile_identity_verb,
             unserve_profile_verb, serve_profile_verb,
+            park_profile_verb, unpark_profile_verb,
         )
         from gateway.run_plugin_rewire import reload_plugins_verb
         descriptor = runner.session_runtime_descriptor
@@ -334,6 +335,8 @@ async def _start_gateway_start_control_socket(runner):
                            "migrate-profile-identity": migrate_profile_identity_verb(runner),
                            "unserve-profile": unserve_profile_verb(runner),
                            "serve-profile": serve_profile_verb(runner),
+                           "park-profile": park_profile_verb(runner),
+                           "unpark-profile": unpark_profile_verb(runner),
                            "purge-profile-identity": purge_profile_identity_verb(runner),
                            # A plugin installed/enabled by another process loads now and re-wires the
                            # live adapters' handlers (#87770); tools/prompt still wait for the next session.

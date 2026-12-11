@@ -321,7 +321,7 @@ class GatewayProfileReconcileMixin:
             except Exception:
                 logger.warning("MCP tool discovery failed for profile '%s'", profile_name, exc_info=True)
 
-    async def _unserve_profile(self, name: str, home: Path) -> None:
+    async def _unserve_profile(self, name: str, home: Path) -> bool:
         """Stop and unroute one profile: cancel its reconnects, tear down its adapters, drop its
         bookkeeping and release this process's handles into its home so the deleter's rmtree succeeds.
         The releasing process is not always the deleter (#130244): under multiplexing THIS gateway
@@ -371,7 +371,7 @@ class GatewayProfileReconcileMixin:
                 # served set (ingress is gone above) but keeps its reservation and store handles until
                 # this process exits. Raising here aborted the reconcile for every other profile.
                 logger.error("[MULTIPLEX] Profile '%s' unrouted, but a turn outlived its Stop; ownership retained", name)
-                return
+                return False
             # The reservation (gateway.lock) is released LAST: a deleter waiting on it may rmtree the
             # home as soon as it goes, so every handle this process holds there must close first.
             try:
@@ -404,6 +404,7 @@ class GatewayProfileReconcileMixin:
             finally:
                 release_profile_home(self, home)
             logger.info("[MULTIPLEX] Profile '%s' unserved — %d adapter(s) stopped and unrouted", name, len(adapters))
+            return True
 
 
 def _profile_lifecycle_verb(runner, *, serve: bool):
@@ -458,6 +459,90 @@ def unserve_profile_verb(runner):
 
 def serve_profile_verb(runner):
     return _profile_lifecycle_verb(runner, serve=True)
+
+
+def _park_unpark_verb(runner, *, park: bool):
+    """Build ``park-profile`` / ``unpark-profile`` control verbs reusing reconcile primitives."""
+    loop = asyncio.get_running_loop()
+
+    async def apply(name):
+        from hermes_cli.profiles import parked_marker_path, profiles_to_serve, suspended_marker_path
+        if not runner._multiplex_on() or not runner._running or runner._served_profile_homes is None:
+            return {"error": "host multiplexer is not ready"}
+        async with runner._reconcile_lock():
+            active = getattr(runner, "_primary_profile_name", None) or "default"
+            if not isinstance(name, str) or not name or name == active or "/" in name or "\\" in name or ".." in name:
+                return {"error": "a non-launch profile name is required"}
+            installed = dict(profiles_to_serve(True, include_parked=True))
+            if name not in installed:
+                return {"error": f"unknown profile '{name}'"}
+            profile_home = installed[name]
+            if profile_home.is_symlink():
+                return {"error": f"unsafe profile path for '{name}'"}
+            marker = suspended_marker_path(profile_home)
+            if marker.is_symlink():
+                return {"error": f"unsafe suspended marker for '{name}'"}
+            known = dict(runner._served_profile_homes)
+            if park:
+                # Persist .suspended BEFORE unserving so periodic reconcile/restart never re-adds it.
+                fd = os.open(marker, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+                try:
+                    os.fchmod(fd, 0o600)
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                if name not in known:
+                    authorities = getattr(runner, "session_authorities", None)
+                    if authorities is not None and authorities.for_home(profile_home) is not None:
+                        retired = await runner._unserve_profile(name, profile_home)
+                        runner._record_served_profiles(active, list(known.items()))
+                        if not retired or authorities.for_home(profile_home) is not None:
+                            return {
+                                "error": f"profile '{name}' teardown incomplete: ownership retained",
+                                "ownership_retained": True,
+                                "served_profiles": runner.served_profile_names(),
+                            }
+                        return {"parked": name, "already_parked": False, "served_profiles": runner.served_profile_names()}
+                    return {"parked": name, "already_parked": True, "served_profiles": runner.served_profile_names()}
+                retired = await runner._unserve_profile(name, known.pop(name))
+                runner._record_served_profiles(active, list(known.items()))
+                if not retired:
+                    return {
+                        "error": f"profile '{name}' teardown incomplete: ownership retained",
+                        "ownership_retained": True,
+                        "served_profiles": runner.served_profile_names(),
+                    }
+                return {"parked": name, "already_parked": False, "served_profiles": runner.served_profile_names()}
+            marker.unlink(missing_ok=True)
+            if parked_marker_path(profile_home).exists():
+                return {"error": f"profile '{name}' is parked (gateway.parked)"}
+            if name in known:
+                return {"unparked": name, "already_served": True, "served_profiles": runner.served_profile_names()}
+            known[name] = profile_home
+            result = await runner._apply_profile_changes(known, [name], [], [], reason="control-socket")
+            if name not in result["served_profiles"]:
+                return {"error": f"profile '{name}' was removed or parked during startup"}
+            return {"unparked": name, "already_served": False, "served_profiles": result["served_profiles"]}
+
+    def handler(params):
+        future = asyncio.run_coroutine_threadsafe(apply(params.get("name")), loop)
+        try:
+            return future.result(timeout=10.0)
+        except TimeoutError:
+            return {"pending": True, "served_profiles": runner.served_profile_names()}
+        except Exception as exc:
+            logger.warning("Profile %s request failed", "park" if park else "unpark", exc_info=True)
+            return {"error": f"{type(exc).__name__}: {exc}"}
+
+    return handler
+
+
+def park_profile_verb(runner):
+    return _park_unpark_verb(runner, park=True)
+
+
+def unpark_profile_verb(runner):
+    return _park_unpark_verb(runner, park=False)
 
 
 def _mcp_config_reconciler(runner=None):

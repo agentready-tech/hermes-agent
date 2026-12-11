@@ -1121,9 +1121,13 @@ def parked_marker_path(home: Path) -> Path:
     return Path(home) / "gateway.parked"
 
 
+def suspended_marker_path(home: Path) -> Path:
+    return Path(home) / ".suspended"
+
+
 def profile_is_parked(home: Path) -> bool:
     """Marker contents are deliberately irrelevant, including for provisioning."""
-    return parked_marker_path(home).exists()
+    return parked_marker_path(home).exists() or suspended_marker_path(home).exists()
 
 
 _parked_default_warned: set[Path] = set()

@@ -980,7 +980,9 @@ class GatewayAdapterLifecycleMixin:
                 publish_runtime_status(served_profiles=[])
             return 0
         try:
-            from hermes_cli.profiles import get_active_profile_name, profiles_to_serve, profile_is_parked
+            from hermes_cli.profiles import (
+                get_active_profile_name, parked_marker_path, profiles_to_serve, profile_is_parked,
+            )
         except Exception:
             return 0
         if self._multiplex_on():
@@ -991,7 +993,8 @@ class GatewayAdapterLifecycleMixin:
             active = get_active_profile_name() or "default"  # launch profile, pre-identity (adapter boot)
         for name, home in profiles_to_serve(True, include_parked=True):
             if name != "default" and profile_is_parked(home):
-                logger.info("profile '%s' is parked (gateway.parked); not served by this gateway", name)
+                marker_label = "gateway.parked" if parked_marker_path(home).exists() else ".suspended"
+                logger.info("profile '%s' is parked (%s); not served by this gateway", name, marker_label)
         connected = 0
         claimed = self._primary_resource_claims(active)
         profile_homes = _multiplex_profile_homes(self.config)
