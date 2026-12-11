@@ -149,10 +149,25 @@ def acquire_install_lock(
         handle.close()
 
 
-def _file_sha256(path: Path) -> str:
+def _check_deadline(deadline: float | None, clock: Callable[[], float], stage: str) -> float | None:
+    if deadline is None:
+        return None
+    remaining = deadline - clock()
+    if remaining <= 0:
+        raise InitTimeoutError(f"CLI tools 45s budget exhausted during {stage}")
+    return remaining
+
+
+def _file_sha256(
+    path: Path,
+    *,
+    deadline: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
         while True:
+            _check_deadline(deadline, clock, f"hashing {path.name}")
             chunk = stream.read(_CHUNK_BYTES)
             if not chunk:
                 break
@@ -160,12 +175,19 @@ def _file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def compute_installed_content_sha256(version_dir: Path) -> str:
+def compute_installed_content_sha256(
+    version_dir: Path,
+    *,
+    deadline: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> str:
     """Compute deterministic SHA-256 over all files and symlinks inside version_dir."""
     if version_dir.is_symlink() or not version_dir.is_dir():
         raise ChecksumMismatchError(f"Invalid version directory: {version_dir}")
+    _check_deadline(deadline, clock, "content hashing")
     entries: list[tuple[str, Path]] = []
     for root, dirs, files in os.walk(version_dir, followlinks=False):
+        _check_deadline(deadline, clock, "content scan")
         root_path = Path(root)
         # Do not follow symlinks that happen to point to directories; treat them as entries below.
         kept_dirs: list[str] = []
@@ -183,6 +205,7 @@ def compute_installed_content_sha256(version_dir: Path) -> str:
     entries.sort(key=lambda item: item[0])
     overall = hashlib.sha256()
     for relpath, entry in entries:
+        _check_deadline(deadline, clock, f"content hashing {relpath}")
         info = entry.lstat()
         if stat.S_ISLNK(info.st_mode):
             mode = "symlink"
@@ -190,7 +213,7 @@ def compute_installed_content_sha256(version_dir: Path) -> str:
             entry_sha = hashlib.sha256(target_bytes).hexdigest()
         elif stat.S_ISREG(info.st_mode):
             mode = f"{stat.S_IMODE(info.st_mode):04o}"
-            entry_sha = _file_sha256(entry)
+            entry_sha = _file_sha256(entry, deadline=deadline, clock=clock)
         else:
             raise ChecksumMismatchError(f"Unsupported file type in cli-tools version dir: {relpath}")
         overall.update(f"{relpath}\0{mode}\0{entry_sha}\n".encode("utf-8"))
@@ -219,12 +242,36 @@ def _check_symlink_within_dest(link_path: Path, link_target: str, dest_root: Pat
         raise DownloadFailedError(f"Escaping symlink in archive: {link_target!r}")
 
 
-def _extract_tar(archive_path: Path, dest_dir: Path, mode: str) -> None:
+def _copy_stream_with_deadline(
+    src,
+    out,
+    *,
+    deadline: float | None,
+    clock: Callable[[], float],
+    stage: str,
+) -> None:
+    while True:
+        _check_deadline(deadline, clock, stage)
+        chunk = src.read(_CHUNK_BYTES)
+        if not chunk:
+            break
+        out.write(chunk)
+
+
+def _extract_tar(
+    archive_path: Path,
+    dest_dir: Path,
+    mode: str,
+    *,
+    deadline: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> None:
     dest_root = dest_dir.resolve()
     with tarfile.open(archive_path, mode) as tf:
         members = tf.getmembers()
         deferred_symlinks: list[tuple[Path, str]] = []
         for member in members:
+            _check_deadline(deadline, clock, "archive extraction")
             rel = _validate_rel_member(member.name)
             if rel == Path("."):
                 continue
@@ -253,7 +300,7 @@ def _extract_tar(archive_path: Path, dest_dir: Path, mode: str) -> None:
                 if src is None:
                     raise DownloadFailedError(f"Unreadable archive member: {member.name!r}")
                 with src, target_path.open("wb") as out:
-                    shutil.copyfileobj(src, out, _CHUNK_BYTES)
+                    _copy_stream_with_deadline(src, out, deadline=deadline, clock=clock, stage="archive extraction")
                 fmode = stat.S_IMODE(member.mode) or 0o644
                 target_path.chmod(fmode)
             else:
@@ -262,10 +309,17 @@ def _extract_tar(archive_path: Path, dest_dir: Path, mode: str) -> None:
             _check_symlink_within_dest(lpath, ltarget, dest_dir)
 
 
-def _extract_zip(archive_path: Path, dest_dir: Path) -> None:
+def _extract_zip(
+    archive_path: Path,
+    dest_dir: Path,
+    *,
+    deadline: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> None:
     dest_root = dest_dir.resolve()
     with zipfile.ZipFile(archive_path, "r") as zf:
         for info in zf.infolist():
+            _check_deadline(deadline, clock, "zip extraction")
             rel = _validate_rel_member(info.filename)
             if rel == Path("."):
                 continue
@@ -285,7 +339,7 @@ def _extract_zip(archive_path: Path, dest_dir: Path) -> None:
             else:
                 target_path.parent.mkdir(parents=True, exist_ok=True)
                 with zf.open(info, "r") as src, target_path.open("wb") as out:
-                    shutil.copyfileobj(src, out, _CHUNK_BYTES)
+                    _copy_stream_with_deadline(src, out, deadline=deadline, clock=clock, stage="zip extraction")
                 fmode = stat.S_IMODE(unix_mode) or 0o644
                 target_path.chmod(fmode)
 
@@ -323,34 +377,56 @@ def _ensure_entrypoint_binary(dest_dir: Path, tool: str, bin_name: str) -> None:
     os.symlink(rel_target, entry)
 
 
-def safe_extract(archive_path: Path, dest_dir: Path, tool: str, bin_name: str, url: str = "") -> None:
+def safe_extract(
+    archive_path: Path,
+    dest_dir: Path,
+    tool: str,
+    bin_name: str,
+    url: str = "",
+    *,
+    deadline: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> None:
     """Safely unpack archive (tar.gz, tar.xz, tar, zip) or single binary into dest_dir."""
+    _check_deadline(deadline, clock, "unpack start")
     dest_dir.mkdir(parents=True, exist_ok=True)
     lower = url.lower().split("?", 1)[0]
     extracted = False
     if tarfile.is_tarfile(archive_path) or lower.endswith((".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar")):
         if lower.endswith((".tar.gz", ".tgz")):
-            _extract_tar(archive_path, dest_dir, "r:gz")
+            _extract_tar(archive_path, dest_dir, "r:gz", deadline=deadline, clock=clock)
             extracted = True
         elif lower.endswith((".tar.xz", ".txz")):
-            _extract_tar(archive_path, dest_dir, "r:xz")
+            _extract_tar(archive_path, dest_dir, "r:xz", deadline=deadline, clock=clock)
             extracted = True
         elif lower.endswith(".tar"):
-            _extract_tar(archive_path, dest_dir, "r:")
+            _extract_tar(archive_path, dest_dir, "r:", deadline=deadline, clock=clock)
             extracted = True
         elif tarfile.is_tarfile(archive_path):
-            _extract_tar(archive_path, dest_dir, "r:*")
+            _extract_tar(archive_path, dest_dir, "r:*", deadline=deadline, clock=clock)
             extracted = True
     elif zipfile.is_zipfile(archive_path) or lower.endswith(".zip"):
-        _extract_zip(archive_path, dest_dir)
+        _extract_zip(archive_path, dest_dir, deadline=deadline, clock=clock)
         extracted = True
 
     if not extracted:
         target = dest_dir / bin_name
-        shutil.copyfile(archive_path, target)
+        with archive_path.open("rb") as src, target.open("wb") as out:
+            _copy_stream_with_deadline(src, out, deadline=deadline, clock=clock, stage="binary copy")
         target.chmod(0o755)
 
     _ensure_entrypoint_binary(dest_dir, tool, bin_name)
+
+
+def _set_response_timeout(response: Any, remaining_sec: float) -> None:
+    fp = getattr(response, "fp", None)
+    raw = getattr(fp, "raw", None)
+    sock = getattr(raw, "_sock", None)
+    if sock is not None and hasattr(sock, "settimeout"):
+        try:
+            sock.settimeout(max(0.05, remaining_sec))
+        except OSError:
+            pass
 
 
 def default_downloader(
@@ -363,16 +439,14 @@ def default_downloader(
 ) -> None:
     if not (url.startswith("https://") or url.startswith("http://")):
         raise DownloadFailedError(f"Unsupported cli-tools URL scheme: {url!r}")
-    remaining = deadline - clock()
-    if remaining <= 0:
-        raise InitTimeoutError("CLI tools budget exhausted before download")
-    timeout = max(0.1, min(connect_timeout, remaining))
+    remaining = _check_deadline(deadline, clock, "download connect")
+    timeout = max(0.05, min(connect_timeout, remaining))
     req = urllib.request.Request(url, headers={"User-Agent": "agentsee-cli-tools-bootstrap/1"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as response, dest_path.open("wb") as out:
             while True:
-                if clock() >= deadline:
-                    raise InitTimeoutError("CLI tools 45s budget exhausted during download")
+                rem = _check_deadline(deadline, clock, "download read")
+                _set_response_timeout(response, rem)
                 chunk = response.read(_CHUNK_BYTES)
                 if not chunk:
                     break
@@ -380,7 +454,8 @@ def default_downloader(
     except InitTimeoutError:
         raise
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        if isinstance(exc, TimeoutError) or clock() >= deadline:
+        reason = getattr(exc, "reason", None)
+        if isinstance(exc, TimeoutError) or isinstance(reason, TimeoutError) or clock() >= deadline:
             raise InitTimeoutError(f"Download timed out for {url}") from exc
         raise DownloadFailedError(f"Failed downloading {url}: {exc}") from exc
 
@@ -466,7 +541,11 @@ def _verify_cached_version(
     archive_sha256: str,
     expected_content_sha256: str | None,
     tool_index: dict[str, Any],
+    *,
+    deadline: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> tuple[Path, str] | None:
+    _check_deadline(deadline, clock, f"cache verification for {tool}")
     key = _version_key(version, archive_sha256)
     version_dir = root / "versions" / tool / key
     if not version_dir.is_dir() or version_dir.is_symlink():
@@ -482,10 +561,71 @@ def _verify_cached_version(
         return None
     if not isinstance(expected_content_sha256, str) or not _SHA256_RE.fullmatch(expected_content_sha256):
         return None
-    actual = compute_installed_content_sha256(version_dir)
+    actual = compute_installed_content_sha256(version_dir, deadline=deadline, clock=clock)
     if actual != expected_content_sha256:
         return None
     return version_dir, actual
+
+
+def _reconcile_installed_pins(
+    root: Path,
+    versions_index: dict[str, Any],
+    installed_pins: dict[str, Any],
+    *,
+    deadline: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> bool:
+    """Repair crash-window drift between current/<tool> symlinks, bin/<tool>, and installed-pins.json."""
+    tools_index = versions_index.get("tools", {}) if isinstance(versions_index.get("tools"), dict) else {}
+    current_dir = root / "current"
+    known_tools = set(installed_pins)
+    if current_dir.is_dir():
+        known_tools |= {entry.name for entry in current_dir.iterdir() if _SAFE_TOKEN_RE.fullmatch(entry.name)}
+
+    changed = False
+    for tool in sorted(known_tools):
+        _check_deadline(deadline, clock, f"pin reconciliation for {tool}")
+        current_link = current_dir / tool
+        if not current_link.is_symlink():
+            if not os.path.lexists(current_link) and installed_pins.get(tool) is not None:
+                installed_pins[tool] = None
+                changed = True
+            continue
+        raw_target = os.readlink(current_link)
+        resolved = (current_link.parent / raw_target).resolve()
+        tool_versions_root = (root / "versions" / tool).resolve()
+        if resolved.parent != tool_versions_root:
+            continue
+        key = resolved.name
+        tool_index = tools_index.get(tool, {}) if isinstance(tools_index, dict) else {}
+        indexed = tool_index.get(key) if isinstance(tool_index, dict) else None
+        if not isinstance(indexed, dict):
+            continue
+        version = indexed.get("version")
+        archive_sha256 = indexed.get("archiveSha256")
+        bin_name = indexed.get("binName") or DEFAULT_BIN_NAMES.get(tool, tool)
+        if not isinstance(version, str) or not _SHA256_RE.fullmatch(str(archive_sha256 or "")):
+            continue
+        verified = _verify_cached_version(
+            root, tool, version, archive_sha256, None, tool_index, deadline=deadline, clock=clock
+        )
+        if verified is None:
+            continue
+        version_dir, actual_sha = verified
+        expected_pin = {
+            "version": version,
+            "archiveSha256": archive_sha256,
+            "installedContentSha256": actual_sha,
+            "activePath": str(version_dir),
+        }
+        bin_link = root / "bin" / bin_name
+        expected_bin_target = f"../current/{tool}/{bin_name}"
+        if not (bin_link.is_symlink() and os.readlink(bin_link) == expected_bin_target):
+            _atomic_symlink(expected_bin_target, bin_link)
+        if installed_pins.get(tool) != expected_pin:
+            installed_pins[tool] = expected_pin
+            changed = True
+    return changed
 
 
 def _apply_rollback_target(
@@ -493,30 +633,50 @@ def _apply_rollback_target(
     rollback_data: dict[str, Any],
     versions_index: dict[str, Any],
     installed_pins: dict[str, Any],
+    *,
+    expected_tools: set[str] | frozenset[str] = (),
+    deadline: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> tuple[bool, dict[str, Any]]:
-    raw_targets = rollback_data.get("baselineInstalledCliTools", rollback_data)
-    if not isinstance(raw_targets, dict):
-        raise ChecksumMismatchError("Invalid rollback-target.json structure")
+    _check_deadline(deadline, clock, "rollback validation")
+    if not isinstance(rollback_data, dict) or "baselineInstalledCliTools" not in rollback_data:
+        raise ChecksumMismatchError("rollback-target.json must contain baselineInstalledCliTools")
+    raw_targets = rollback_data["baselineInstalledCliTools"]
+    if not isinstance(raw_targets, dict) or not raw_targets:
+        raise ChecksumMismatchError("rollback-target.json baselineInstalledCliTools must be a non-empty snapshot")
+
+    current_dir = root / "current"
+    required_tools = set(expected_tools) | {k for k in installed_pins if _SAFE_TOKEN_RE.fullmatch(k)}
+    if current_dir.is_dir():
+        required_tools |= {entry.name for entry in current_dir.iterdir() if _SAFE_TOKEN_RE.fullmatch(entry.name)}
+    missing_tools = sorted(tool for tool in required_tools if tool not in raw_targets)
+    if missing_tools:
+        raise ChecksumMismatchError(f"Incomplete rollback snapshot; missing baseline entries for {missing_tools}")
+
+    tools_index = versions_index.setdefault("tools", {})
+    validated_plan: dict[str, tuple[str, str, str, Path, str] | None] = {}
     tool_statuses: dict[str, Any] = {}
     overall_ok = True
     first_reason: str | None = None
-    tools_index = versions_index.setdefault("tools", {})
 
+    # Phase 1: validate EVERY baseline entry before mutating ANY symlink or receipt.
     for tool in sorted(raw_targets):
+        _check_deadline(deadline, clock, f"rollback validation for {tool}")
+        if not _SAFE_TOKEN_RE.fullmatch(tool):
+            overall_ok = False
+            first_reason = first_reason or "checksum_mismatch"
+            tool_statuses[tool] = {"version": _active_version_or_none(installed_pins, tool), "status": "degraded", "reason": "checksum_mismatch", "error": "Invalid rollback tool key"}
+            continue
         target = raw_targets[tool]
-        bin_name = DEFAULT_BIN_NAMES.get(tool, tool)
         if target is None:
-            _remove_symlink(root / "current" / tool)
-            _remove_symlink(root / "bin" / bin_name)
-            installed_pins[tool] = None
+            validated_plan[tool] = None
             tool_statuses[tool] = {"version": None, "status": "ok"}
             continue
         if not isinstance(target, dict):
             overall_ok = False
             first_reason = first_reason or "checksum_mismatch"
-            current_pin = installed_pins.get(tool)
             tool_statuses[tool] = {
-                "version": current_pin.get("version") if isinstance(current_pin, dict) else None,
+                "version": _active_version_or_none(installed_pins, tool),
                 "status": "degraded",
                 "reason": "checksum_mismatch",
                 "error": "Invalid rollback target entry",
@@ -525,16 +685,19 @@ def _apply_rollback_target(
         version = target.get("version")
         archive_sha256 = target.get("archiveSha256")
         content_sha256 = target.get("installedContentSha256")
+        bin_name = target.get("binName") or DEFAULT_BIN_NAMES.get(tool, tool)
         if (
             not isinstance(version, str)
+            or not _SAFE_TOKEN_RE.fullmatch(version)
             or not _SHA256_RE.fullmatch(str(archive_sha256 or ""))
             or not _SHA256_RE.fullmatch(str(content_sha256 or ""))
+            or not isinstance(bin_name, str)
+            or not _SAFE_TOKEN_RE.fullmatch(bin_name)
         ):
             overall_ok = False
             first_reason = first_reason or "checksum_mismatch"
-            current_pin = installed_pins.get(tool)
             tool_statuses[tool] = {
-                "version": current_pin.get("version") if isinstance(current_pin, dict) else None,
+                "version": _active_version_or_none(installed_pins, tool),
                 "status": "degraded",
                 "reason": "checksum_mismatch",
                 "error": "Incomplete rollback target pin",
@@ -542,20 +705,42 @@ def _apply_rollback_target(
             continue
 
         verified = _verify_cached_version(
-            root, tool, version, archive_sha256, content_sha256, tools_index.get(tool, {})
+            root, tool, version, archive_sha256, content_sha256, tools_index.get(tool, {}),
+            deadline=deadline, clock=clock,
         )
         if verified is None:
             overall_ok = False
             first_reason = first_reason or "checksum_mismatch"
-            current_pin = installed_pins.get(tool)
             tool_statuses[tool] = {
-                "version": current_pin.get("version") if isinstance(current_pin, dict) else None,
+                "version": _active_version_or_none(installed_pins, tool),
                 "status": "degraded",
                 "reason": "checksum_mismatch",
                 "error": f"Cached baseline {version} missing or failed installedContentSha256",
             }
             continue
         version_dir, actual_sha = verified
+        validated_plan[tool] = (version, archive_sha256, actual_sha, version_dir, bin_name)
+        tool_statuses[tool] = {"version": version, "status": "ok"}
+
+    if not overall_ok:
+        return False, {
+            "status": "degraded",
+            "reason": first_reason or "checksum_mismatch",
+            "rollbackMode": True,
+            "tools": tool_statuses,
+        }
+
+    # Phase 2: apply all validated baseline transitions.
+    _check_deadline(deadline, clock, "rollback symlink activation")
+    for tool in sorted(validated_plan):
+        entry = validated_plan[tool]
+        default_bin = DEFAULT_BIN_NAMES.get(tool, tool)
+        if entry is None:
+            _remove_symlink(root / "current" / tool)
+            _remove_symlink(root / "bin" / default_bin)
+            installed_pins[tool] = None
+            continue
+        version, archive_sha256, actual_sha, version_dir, bin_name = entry
         key = _version_key(version, archive_sha256)
         _atomic_symlink(f"../versions/{tool}/{key}", root / "current" / tool)
         _atomic_symlink(f"../current/{tool}/{bin_name}", root / "bin" / bin_name)
@@ -565,11 +750,10 @@ def _apply_rollback_target(
             "installedContentSha256": actual_sha,
             "activePath": str(version_dir),
         }
-        tool_statuses[tool] = {"version": version, "status": "ok"}
 
-    return overall_ok, {
-        "status": "ok" if overall_ok else "degraded",
-        "reason": first_reason,
+    return True, {
+        "status": "ok",
+        "reason": None,
         "rollbackMode": True,
         "tools": tool_statuses,
     }
@@ -611,6 +795,8 @@ def bootstrap(
             if versions_index.get("schemaVersion") != 1 or not isinstance(versions_index.get("tools"), dict):
                 versions_index = {"schemaVersion": 1, "tools": {}}
             installed_pins = _read_json_dict(pins_path)
+            if _reconcile_installed_pins(root, versions_index, installed_pins, deadline=deadline, clock=clock):
+                _atomic_write_json(pins_path, installed_pins)
 
             if rollback_path.is_file():
                 try:
@@ -618,9 +804,16 @@ def bootstrap(
                 except (OSError, ValueError) as exc:
                     raise ChecksumMismatchError(f"Unreadable rollback-target.json: {exc}") from exc
                 overall_ok, status_payload = _apply_rollback_target(
-                    root, rollback_data, versions_index, installed_pins
+                    root,
+                    rollback_data,
+                    versions_index,
+                    installed_pins,
+                    expected_tools=set(cli_tools),
+                    deadline=deadline,
+                    clock=clock,
                 )
-                _atomic_write_json(pins_path, installed_pins)
+                if overall_ok:
+                    _atomic_write_json(pins_path, installed_pins)
                 _atomic_write_json(status_path, status_payload)
                 return (0 if (overall_ok or best_effort) else 1), status_payload
 
@@ -635,6 +828,7 @@ def bootstrap(
                     tool_statuses[tool] = {"version": _active_version_or_none(installed_pins, tool), "status": "ok"}
                     continue
                 try:
+                    _check_deadline(deadline, clock, f"sync {tool}")
                     version, url, archive_sha256, bin_name = _validate_pin_spec(tool, pin)
                     target_key = _version_key(version, archive_sha256)
                     tool_index = versions_index["tools"].setdefault(tool, {})
@@ -657,21 +851,27 @@ def bootstrap(
                             archive_sha256,
                             current_pin.get("installedContentSha256"),
                             tool_index,
+                            deadline=deadline,
+                            clock=clock,
                         )
                         if verified is not None:
+                            _check_deadline(deadline, clock, f"activation of {tool}")
                             if not (bin_link.is_symlink() and os.readlink(bin_link) == f"../current/{tool}/{bin_name}"):
                                 _atomic_symlink(f"../current/{tool}/{bin_name}", bin_link)
                             tool_statuses[tool] = {"version": version, "status": "ok", "cached": True}
                             continue
 
                     # 2. Offline switch if already cached in versions/ + versions-index.json.
-                    cached = _verify_cached_version(root, tool, version, archive_sha256, None, tool_index)
+                    cached = _verify_cached_version(
+                        root, tool, version, archive_sha256, None, tool_index, deadline=deadline, clock=clock
+                    )
                     prev_key = None
                     if isinstance(current_pin, dict) and current_pin.get("version") and current_pin.get("archiveSha256"):
                         prev_key = _version_key(current_pin["version"], current_pin["archiveSha256"])
 
                     if cached is not None:
                         version_dir, content_sha = cached
+                        _check_deadline(deadline, clock, f"offline activation of {tool}")
                         _atomic_symlink(f"../versions/{tool}/{target_key}", current_link)
                         _atomic_symlink(f"../current/{tool}/{bin_name}", bin_link)
                         installed_pins[tool] = {
@@ -687,8 +887,7 @@ def bootstrap(
                         continue
 
                     # 3. Download, verify archiveSha256 BEFORE unpack, unpack, compute installedContentSha256.
-                    if clock() >= deadline:
-                        raise InitTimeoutError(f"CLI tools 45s budget exhausted before {tool}")
+                    _check_deadline(deadline, clock, f"pre-download {tool}")
                     tmp_dir = root / f".tmp.{tool}.{os.getpid()}"
                     tmp_dir.mkdir(parents=True, exist_ok=True)
                     try:
@@ -699,16 +898,17 @@ def bootstrap(
                             connect_timeout=HTTP_CONNECT_TIMEOUT_SEC,
                             deadline=deadline,
                         )
-                        actual_archive_sha = _file_sha256(archive_path)
+                        _check_deadline(deadline, clock, f"post-download {tool}")
+                        actual_archive_sha = _file_sha256(archive_path, deadline=deadline, clock=clock)
                         if actual_archive_sha != archive_sha256:
                             raise ChecksumMismatchError(
                                 f"Archive SHA-256 mismatch for {tool}: expected {archive_sha256}, got {actual_archive_sha}"
                             )
-                        if clock() >= deadline:
-                            raise InitTimeoutError(f"CLI tools 45s budget exhausted before unpacking {tool}")
+                        _check_deadline(deadline, clock, f"pre-unpack {tool}")
                         unpacked_dir = tmp_dir / "unpacked"
-                        safe_extract(archive_path, unpacked_dir, tool, bin_name, url)
-                        content_sha = compute_installed_content_sha256(unpacked_dir)
+                        safe_extract(archive_path, unpacked_dir, tool, bin_name, url, deadline=deadline, clock=clock)
+                        content_sha = compute_installed_content_sha256(unpacked_dir, deadline=deadline, clock=clock)
+                        _check_deadline(deadline, clock, f"staging {tool}")
 
                         tool_versions_parent = root / "versions" / tool
                         tool_versions_parent.mkdir(parents=True, exist_ok=True)
@@ -731,6 +931,7 @@ def bootstrap(
                         "installedAt": installed_at,
                     }
                     _atomic_write_json(index_path, versions_index)
+                    _check_deadline(deadline, clock, f"activation of {tool}")
                     _atomic_symlink(f"../versions/{tool}/{target_key}", current_link)
                     _atomic_symlink(f"../current/{tool}/{bin_name}", bin_link)
                     installed_pins[tool] = {
@@ -791,7 +992,7 @@ def bootstrap(
         status_payload = {
             "status": "degraded",
             "reason": "init_timeout",
-            "rollbackMode": False,
+            "rollbackMode": rollback_path.is_file(),
             "tools": tool_statuses,
         }
         _atomic_write_json(status_path, status_payload)

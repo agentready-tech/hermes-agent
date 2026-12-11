@@ -43,6 +43,15 @@ def workload(name, container, namespace, *, update_strategy=None):
     return object_("StatefulSet", name, "apps/v1", spec=spec)
 
 
+def _validated_api_cidrs(cidrs):
+    validated = []
+    for raw in cidrs or ():
+        if not isinstance(raw, str):
+            raise ValueError("Invalid Kubernetes API CIDR")
+        validated.append(str(ipaddress.IPv4Network(raw, strict=True)))
+    return tuple(validated)
+
+
 def render(
     *,
     client,
@@ -56,6 +65,7 @@ def render(
     external_ssh=True,
     use_host_aliases=True,
     in_cluster_api=False,
+    kubernetes_api_cidrs=(),
     image_pull_secret=None,
     sandbox_update_strategy="OnDelete",
 ):
@@ -70,9 +80,12 @@ def render(
             raise ValueError("images must use immutable repository@sha256 digests")
     if sandbox_update_strategy not in ("OnDelete", "RollingUpdate"):
         raise ValueError("sandbox_update_strategy must be OnDelete or RollingUpdate")
+    api_cidrs = _validated_api_cidrs(kubernetes_api_cidrs)
     if panel_ip is None:
         if use_host_aliases or not in_cluster_api:
             raise ValueError("panel_ip is required when use_host_aliases or non-in-cluster API is used")
+        if not api_cidrs:
+            raise ValueError("kubernetes_api_cidrs is required when in_cluster_api is used without panel_ip")
     else:
         ipaddress.IPv4Address(panel_ip)
     namespace = "agentsee-" + client
@@ -182,11 +195,11 @@ def render(
         if name == "hermes":
             if panel_ip is not None:
                 api_dest = [{"ipBlock": {"cidr": panel_ip + "/32"}}]
-                egress += [{"to": api_dest, "ports": [{"protocol": "TCP", "port": 443}]}]
-                # Explicit private API endpoint: kubectl's in-cluster endpoint is set to the private control plane.
-                egress += [{"to": api_dest, "ports": [{"protocol": "TCP", "port": 6443}]}]
-            elif in_cluster_api:
-                egress += [{"ports": [{"protocol": "TCP", "port": 443}]}, {"ports": [{"protocol": "TCP", "port": 6443}]}]
+            else:
+                api_dest = [{"ipBlock": {"cidr": cidr}} for cidr in api_cidrs]
+            egress += [{"to": api_dest, "ports": [{"protocol": "TCP", "port": 443}]}]
+            # Explicit private API endpoint: kubectl's in-cluster endpoint is restricted to the pinned API CIDRs.
+            egress += [{"to": api_dest, "ports": [{"protocol": "TCP", "port": 6443}]}]
         objects.append(object_("NetworkPolicy", name + "-egress", "networking.k8s.io/v1", spec={
             "podSelector": {"matchLabels": {"app": name}}, "policyTypes": ["Egress"], "egress": egress}))
     if not in_cluster_api:
@@ -211,6 +224,8 @@ def main():
                         help="Do not inject panel_ip hostAliases (use DNS)")
     parser.add_argument("--in-cluster-api", dest="in_cluster_api", action="store_true",
                         help="Use default in-cluster https://kubernetes.default.svc")
+    parser.add_argument("--kubernetes-api-cidr", action="append", default=[], dest="kubernetes_api_cidrs",
+                        help="Explicit IPv4 CIDR(s) for in-cluster Kubernetes API NetworkPolicy egress")
     parser.add_argument("--image-pull-secret", default=None)
     print(json.dumps(render(**vars(parser.parse_args())), indent=2))
 

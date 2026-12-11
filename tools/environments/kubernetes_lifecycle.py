@@ -132,10 +132,46 @@ class IdleState:
             raise ValueError("Invalid Kubernetes sandbox idle state")
 
 
+_DEFAULT_NS_LABEL_RE = re.compile(r"^[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?$")
+
+
+def _extra_allowed_namespaces(explicit=None) -> frozenset[str]:
+    if explicit is not None:
+        raw_values = [explicit] if isinstance(explicit, str) else list(explicit)
+    else:
+        raw = os.environ.get("AGENTSEE_EXTRA_ALLOWED_NAMESPACES", "").strip()
+        if not raw:
+            return frozenset()
+        if raw.startswith("["):
+            parsed = json.loads(raw)
+            if not isinstance(parsed, list):
+                raise ValueError("AGENTSEE_EXTRA_ALLOWED_NAMESPACES JSON must be a list")
+            raw_values = parsed
+        else:
+            raw_values = [part.strip() for part in raw.split(",") if part.strip()]
+    allowed: set[str] = set()
+    for ns in raw_values:
+        if not isinstance(ns, str) or not _DEFAULT_NS_LABEL_RE.fullmatch(ns):
+            raise ValueError(f"Invalid extra allowed namespace: {ns!r}")
+        allowed.add(ns)
+    return frozenset(allowed)
+
+
 class SandboxLifecycle:
-    def __init__(self, home: Path, executable: str, namespace: str, idle_seconds: int, *, workload="sandbox"):
+    def __init__(self, home: Path, executable: str, namespace: str, idle_seconds: int, *,
+                 workload="sandbox", extra_allowed_namespaces=None):
         ident = re.fullmatch(r"env_([a-f0-9]{32})", home.name)
-        owned_namespace = f"agentsee-a-{ident[1]}" if ident else "agentsee-mike" if home.name == "mike" else None
+        extra = _extra_allowed_namespaces(extra_allowed_namespaces)
+        if ident:
+            owned_namespace = f"agentsee-a-{ident[1]}"
+        elif (
+            namespace in extra
+            and _DEFAULT_NS_LABEL_RE.fullmatch(home.name)
+            and namespace in (f"agentsee-{home.name}", home.name)
+        ):
+            owned_namespace = namespace
+        else:
+            owned_namespace = None
         if namespace != owned_namespace or workload not in {"sandbox", "agy-a", "agy-b"}:
             raise ValueError("On-demand Kubernetes sandbox must match the managed profile namespace")
         if idle_seconds < 0:

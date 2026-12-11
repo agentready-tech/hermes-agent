@@ -225,23 +225,40 @@ class CliToolsBootstrapTests(unittest.TestCase):
         self.assertEqual(installed["agy"]["version"], "1.0.0")
         self.assertIsNone(installed["claudeCode"])
 
-    def test_budget_timeout_sets_degraded_null_and_honors_best_effort(self):
+    def test_budget_timeout_aborts_real_slow_http_body_and_mid_unpack_before_activation(self):
+        import http.server
+        import threading
+        import time
+
+        tar_bytes = make_tar_gz({"agy": b"v1", "claude": b"v1"})
+        sha = hashlib.sha256(tar_bytes).hexdigest()
+
+        class SlowBodyHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Length", "1024")
+                self.end_headers()
+                self.wfile.write(b"partial-chunk")
+                self.wfile.flush()
+                time.sleep(0.9)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlowBodyHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        port = server.server_address[1]
+
         pins = {
-            "agy": {"version": "1.0.0", "url": "https://example.invalid/agy", "sha256": "a" * 64},
-            "claudeCode": {"version": "1.0.0", "url": "https://example.invalid/claude", "sha256": "b" * 64},
+            "agy": {"version": "1.0.0", "url": f"http://127.0.0.1:{port}/agy.tgz", "sha256": sha},
+            "claudeCode": {"version": "1.0.0", "url": f"http://127.0.0.1:{port}/claude.tgz", "sha256": "b" * 64},
         }
-        now = [0.0]
-
-        def slow_clock():
-            return now[0]
-
-        def slow_download(url, dest_path, *, connect_timeout, deadline):
-            now[0] = 50.0
-            raise ctb.InitTimeoutError("exceeded 45s budget")
-
-        code_strict, status = ctb.bootstrap(
-            self.root, pins, best_effort=False, budget_sec=45.0, downloader=slow_download, clock=slow_clock
-        )
+        started = time.monotonic()
+        code_strict, status = ctb.bootstrap(self.root, pins, best_effort=False, budget_sec=0.35)
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 0.85)
         self.assertEqual(code_strict, 1)
         self.assertEqual(status["status"], "degraded")
         self.assertEqual(status["reason"], "init_timeout")
@@ -252,12 +269,108 @@ class CliToolsBootstrapTests(unittest.TestCase):
         self.assertIsNone(installed["claudeCode"])
         self.assertEqual(list(self.root.glob(".tmp.*")), [])
 
-        now[0] = 0.0
-        code_best_effort, status2 = ctb.bootstrap(
-            self.root, pins, best_effort=True, budget_sec=45.0, downloader=slow_download, clock=slow_clock
-        )
+        # Best-effort mode returns 0 on timeout.
+        code_best_effort, status2 = ctb.bootstrap(self.root, pins, best_effort=True, budget_sec=0.25)
         self.assertEqual(code_best_effort, 0)
         self.assertEqual(status2["status"], "degraded")
+        self.assertEqual(status2["reason"], "init_timeout")
+
+        # Real deadline exhaustion during safe_extract aborts BEFORE activating symlinks.
+        ticks = iter([0.0] * 4 + [100.0] * 20)
+        dl, _ = self._serve_bytes({"https://example.invalid/agy.tgz": tar_bytes})
+        code_unpack, status_unpack = ctb.bootstrap(
+            self.root,
+            {"agy": {"version": "2.0.0", "url": "https://example.invalid/agy.tgz", "sha256": sha}},
+            best_effort=False,
+            budget_sec=45.0,
+            downloader=dl,
+            clock=lambda: next(ticks, 100.0),
+        )
+        self.assertEqual(code_unpack, 1)
+        self.assertEqual(status_unpack["reason"], "init_timeout")
+        self.assertFalse(os.path.lexists(self.root / "current/agy"))
+
+    def test_crash_between_symlink_flip_and_receipt_write_reconciles_on_next_start(self):
+        agy_v1 = make_tar_gz({"agy": b"v1"})
+        agy_v2 = make_tar_gz({"agy": b"v2"})
+        sha = lambda b: hashlib.sha256(b).hexdigest()
+        dl, calls = self._serve_bytes({
+            "https://example.invalid/agy-1.tgz": agy_v1,
+            "https://example.invalid/agy-2.tgz": agy_v2,
+        })
+        pin_v1 = {"version": "1.0.0", "url": "https://example.invalid/agy-1.tgz", "sha256": sha(agy_v1)}
+        pin_v2 = {"version": "2.0.0", "url": "https://example.invalid/agy-2.tgz", "sha256": sha(agy_v2)}
+        self.assertEqual(ctb.bootstrap(self.root, {"agy": pin_v1}, downloader=dl)[0], 0)
+        self.assertEqual(ctb.bootstrap(self.root, {"agy": pin_v2}, downloader=dl)[0], 0)
+
+        # Simulate crash after flipping current/agy back to v1 BEFORE updating bin/agy and installed-pins.json.
+        v1_key = f"1.0.0-{sha(agy_v1)[:12]}"
+        os.unlink(self.root / "current/agy")
+        os.symlink(f"../versions/agy/{v1_key}", self.root / "current/agy")
+        # Re-bootstrap with v1 pin MUST reconcile bin/agy + installed-pins.json without hitting network.
+        calls.clear()
+        code, status = ctb.bootstrap(self.root, {"agy": pin_v1}, downloader=dl)
+        self.assertEqual(code, 0)
+        self.assertEqual(calls, [])
+        installed = json.loads((self.root / "installed-pins.json").read_text())
+        self.assertEqual(installed["agy"]["version"], "1.0.0")
+        self.assertEqual((self.root / "bin/agy").read_bytes(), b"v1")
+
+    def test_rollback_target_rejects_empty_incomplete_or_partially_corrupt_snapshot_without_partial_flip(self):
+        agy_v1 = make_tar_gz({"agy": b"v1"})
+        agy_v2 = make_tar_gz({"agy": b"v2"})
+        claude_v1 = b"c1"
+        claude_v2 = b"c2"
+        sha = lambda b: hashlib.sha256(b).hexdigest()
+        dl, _ = self._serve_bytes({
+            "https://example.invalid/agy-1.tgz": agy_v1,
+            "https://example.invalid/agy-2.tgz": agy_v2,
+            "https://example.invalid/claude-1": claude_v1,
+            "https://example.invalid/claude-2": claude_v2,
+        })
+        ctb.bootstrap(
+            self.root,
+            {
+                "agy": {"version": "1.0.0", "url": "https://example.invalid/agy-1.tgz", "sha256": sha(agy_v1)},
+                "claudeCode": {"version": "1.0.0", "url": "https://example.invalid/claude-1", "sha256": sha(claude_v1)},
+            },
+            downloader=dl,
+        )
+        baseline = json.loads((self.root / "installed-pins.json").read_text())
+        ctb.bootstrap(
+            self.root,
+            {
+                "agy": {"version": "2.0.0", "url": "https://example.invalid/agy-2.tgz", "sha256": sha(agy_v2)},
+                "claudeCode": {"version": "2.0.0", "url": "https://example.invalid/claude-2", "sha256": sha(claude_v2)},
+            },
+            downloader=dl,
+        )
+
+        # Empty object {} and empty baselineInstalledCliTools MUST fail closed.
+        for bad_rollback in ({}, {"baselineInstalledCliTools": {}}, {"baselineInstalledCliTools": {"agy": baseline["agy"]}}):
+            (self.root / "rollback-target.json").write_text(json.dumps(bad_rollback))
+            code, status = ctb.bootstrap(self.root, {"agy": None, "claudeCode": None}, best_effort=False)
+            self.assertEqual(code, 1)
+            self.assertEqual(status["reason"], "checksum_mismatch")
+            self.assertEqual((self.root / "current/agy/agy").read_bytes(), b"v2")
+            self.assertEqual((self.root / "current/claudeCode/claude").read_bytes(), b"c2")
+
+        # Partial corruption (valid agy baseline + tampered claudeCode sha) MUST NOT flip agy alone!
+        (self.root / "rollback-target.json").write_text(json.dumps({
+            "baselineInstalledCliTools": {
+                "agy": {k: baseline["agy"][k] for k in ("version", "archiveSha256", "installedContentSha256")},
+                "claudeCode": {
+                    "version": "1.0.0",
+                    "archiveSha256": baseline["claudeCode"]["archiveSha256"],
+                    "installedContentSha256": "0" * 64,
+                },
+            }
+        }))
+        code, status = ctb.bootstrap(self.root, {}, best_effort=False)
+        self.assertEqual(code, 1)
+        self.assertEqual(status["reason"], "checksum_mismatch")
+        self.assertEqual((self.root / "current/agy/agy").read_bytes(), b"v2")
+        self.assertEqual((self.root / "current/claudeCode/claude").read_bytes(), b"c2")
 
     def test_retention_keeps_current_and_one_previous_version(self):
         versions = []

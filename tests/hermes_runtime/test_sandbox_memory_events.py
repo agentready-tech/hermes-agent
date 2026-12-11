@@ -34,13 +34,17 @@ def test_identical_home_paths_in_different_pods_keep_distinct_stable_owners():
 
 
 
-@pytest.mark.parametrize(('profile', 'namespace'), (
-    ('mike', 'agentsee-mike'),
-    ('env_' + 'a' * 32, 'agentsee-a-' + 'a' * 32),
+@pytest.mark.parametrize(('profile', 'namespace', 'extra_ns'), (
+    ('mike', 'agentsee-mike', 'agentsee-mike'),
+    ('env_' + 'a' * 32, 'agentsee-a-' + 'a' * 32, ''),
 ))
-def test_shared_profile_keeps_its_existing_watchdog_owner(profile, namespace, monkeypatch):
+def test_shared_profile_keeps_its_existing_watchdog_owner(profile, namespace, extra_ns, monkeypatch):
     from pathlib import Path
 
+    if extra_ns:
+        monkeypatch.setenv('AGENTSEE_EXTRA_ALLOWED_NAMESPACES', extra_ns)
+    else:
+        monkeypatch.delenv('AGENTSEE_EXTRA_ALLOWED_NAMESPACES', raising=False)
     home = Path('/root/.hermes')
     target = {'namespace': namespace, 'pod': 'sandbox-0', 'container': 'sandbox'}
     env = SimpleNamespace(kubernetes_identity=target)
@@ -52,6 +56,19 @@ def test_shared_profile_keeps_its_existing_watchdog_owner(profile, namespace, mo
     incorrect = bridge.owner_identity(env)
     monkeypatch.setattr(bridge, 'get_hermes_home', lambda: home)
     assert bridge.owner_identity(env) != incorrect
+
+
+def test_legacy_watchdog_profile_requires_explicit_extra_allowed_namespaces(monkeypatch):
+    from pathlib import Path
+
+    monkeypatch.delenv('AGENTSEE_EXTRA_ALLOWED_NAMESPACES', raising=False)
+    home = Path('/root/.hermes')
+    target = {'namespace': 'agentsee-mike', 'pod': 'sandbox-0', 'container': 'sandbox'}
+    env = SimpleNamespace(kubernetes_identity=target)
+    monkeypatch.setattr(bridge, 'get_hermes_home', lambda: home)
+    shared_owner = bridge.owner_identity(env)
+    monkeypatch.setattr(bridge, 'get_hermes_home', lambda: home / 'profiles' / 'mike')
+    assert bridge.owner_identity(env) != shared_owner
 
 
 def test_retry_after_bridge_restart_deduplicates_real_native_inbox(home, monkeypatch):

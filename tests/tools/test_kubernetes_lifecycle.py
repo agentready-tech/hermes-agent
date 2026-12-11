@@ -791,14 +791,27 @@ def test_cold_wake_retries_scale_with_the_observed_resource_version(managed_sand
     ("env_" + "a" * 32, "sandbox", 0, False),
     ("env_" + "a" * 32, "sandbox", 300, True),
 ])
-def test_only_job_enrolled_sandbox_uses_recreate(tmp_path, profile, workload, idle_seconds, managed):
+def test_only_job_enrolled_sandbox_uses_recreate(tmp_path, monkeypatch, profile, workload, idle_seconds, managed):
     home = tmp_path / profile
     home.mkdir()
-    namespace = "agentsee-mike" if profile == "mike" else "agentsee-a-" + profile[4:]
+    if profile == "mike":
+        monkeypatch.setenv("AGENTSEE_EXTRA_ALLOWED_NAMESPACES", "agentsee-mike")
+        namespace = "agentsee-mike"
+    else:
+        monkeypatch.delenv("AGENTSEE_EXTRA_ALLOWED_NAMESPACES", raising=False)
+        namespace = "agentsee-a-" + profile[4:]
     lifecycle = SandboxLifecycle(home, "kubectl", namespace, idle_seconds, workload=workload)
     assert not lifecycle.recreates_pod
     _enroll_job(lifecycle)
     assert lifecycle.recreates_pod is managed
+
+
+def test_legacy_namespace_rejected_without_extra_allowed_namespaces(tmp_path, monkeypatch):
+    monkeypatch.delenv("AGENTSEE_EXTRA_ALLOWED_NAMESPACES", raising=False)
+    home = tmp_path / "mike"
+    home.mkdir()
+    with pytest.raises(ValueError, match="managed profile namespace"):
+        SandboxLifecycle(home, "kubectl", "agentsee-mike", 300)
 
 
 def test_bound_rfb_input_cannot_enter_replacing_generation(managed_sandbox, monkeypatch):

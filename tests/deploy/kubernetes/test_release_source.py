@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from deploy.kubernetes.release_source import MANIFEST, PLUGIN, PLUGIN_MANIFEST, PLUGIN_REVISION, export, verify
+from deploy.kubernetes.release_source import EXCLUDED_IMAGE_FILES, MANIFEST, PLUGIN, PLUGIN_MANIFEST, PLUGIN_REVISION, export, source_path, verify
 
 
 class SourceInventoryTests(unittest.TestCase):
@@ -21,7 +21,7 @@ class SourceInventoryTests(unittest.TestCase):
         self.module.write_text('"""Committed continuation implementation."""\n')
         self.revision = "a" * 40
         (self.root / "tools/facts.json").write_text("{}")
-        manifest = {"sourceRevision": self.revision, "moduleRoots": ["agent", "tools", "plugins"],
+        manifest = {"sourceRevision": self.revision, "moduleRoots": ["agent", "tools", "plugins", "deploy"],
                     "files": {"agent/tool_continuation.py": hashlib.sha256(self.module.read_bytes()).hexdigest()}}
         (self.root / MANIFEST).write_text(json.dumps(manifest))
         (self.root / "install-stamp.json").write_text(json.dumps({"commit": self.revision, "dirty": False}))
@@ -87,6 +87,22 @@ class SourceInventoryTests(unittest.TestCase):
         (repo / "main.py").write_text("changed\n")
         with self.assertRaisesRegex(ValueError, "dirty build checkout"):
             export(repo, self.root / "rejected-again", revision)
+
+    def test_operator_and_legacy_retirement_scripts_are_excluded_from_image_source(self):
+        for rel in (
+            "deploy/kubernetes/retire_public_runtime.py",
+            "deploy/kubernetes/promote_private_runtime.py",
+            "deploy/kubernetes/publish_release.py",
+            "deploy/agentready-agy/package_inert_agy.py",
+        ):
+            self.assertIn(rel, EXCLUDED_IMAGE_FILES)
+            self.assertFalse(source_path(rel))
+            target = self.root / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("pass\n")
+            with self.assertRaisesRegex(ValueError, "Unversioned application"):
+                verify(self.root)
+            target.unlink()
 
 
 if __name__ == "__main__":

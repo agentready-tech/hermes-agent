@@ -52,6 +52,15 @@ def _validate_posix_subpath(value, label, prefix=None):
     return path
 
 
+def _validated_api_cidrs(cidrs):
+    validated = []
+    for raw in cidrs or ():
+        if not isinstance(raw, str):
+            raise ValueError('Invalid Kubernetes API CIDR')
+        validated.append(str(ipaddress.IPv4Network(raw, strict=True)))
+    return tuple(validated)
+
+
 def render_shared(
     *,
     worker,
@@ -66,6 +75,8 @@ def render_shared(
     cli_tools_best_effort=False,
     image_pull_secret='agentsee-ghcr-pull',
     in_cluster_api=False,
+    kubernetes_api_cidrs=(),
+    extra_allowed_namespaces=(),
 ):
     """Start inactive so the operator can stage resources before moving any ownership."""
     if not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,62}', worker):
@@ -80,9 +91,13 @@ def render_shared(
     )
     if not re.fullmatch(r'\S+@sha256:[a-f0-9]{64}', image):
         raise ValueError('Shared Hermes image must be an immutable digest')
+    api_cidrs = _validated_api_cidrs(kubernetes_api_cidrs)
+    extra_ns = _validated_extra_namespaces(extra_allowed_namespaces)
     if panel_ip is None:
         if not in_cluster_api:
             raise ValueError('panel_ip is required when in_cluster_api is disabled')
+        if not api_cidrs:
+            raise ValueError('kubernetes_api_cidrs is required when in_cluster_api is used without panel_ip')
         address = None
     else:
         address = str(ipaddress.IPv4Address(panel_ip))
@@ -103,6 +118,8 @@ def render_shared(
     if not in_cluster_api:
         env['KUBERNETES_SERVICE_HOST'] = address
         env['KUBERNETES_SERVICE_PORT'] = '6443'
+    if extra_ns:
+        env['AGENTSEE_EXTRA_ALLOWED_NAMESPACES'] = ','.join(sorted(extra_ns))
     mounts = [
         {'name': 'runtime', 'mountPath': HOME, 'mountPropagation': 'HostToContainer'},
         {'name': 'firecracker-sockets', 'mountPath': FIRECRACKER_SOCKETS, 'readOnly': True},
@@ -198,8 +215,11 @@ def render_shared(
             'to': [{'ipBlock': {'cidr': address + '/32'}}],
             'ports': [{'protocol': 'TCP', 'port': 443}, {'protocol': 'TCP', 'port': 6443}],
         })
-    elif in_cluster_api:
-        egress.insert(1, {'ports': [{'protocol': 'TCP', 'port': 443}, {'protocol': 'TCP', 'port': 6443}]})
+    else:
+        egress.insert(1, {
+            'to': [{'ipBlock': {'cidr': cidr}} for cidr in api_cidrs],
+            'ports': [{'protocol': 'TCP', 'port': 443}, {'protocol': 'TCP', 'port': 6443}],
+        })
     policy = object_('NetworkPolicy', NAME, 'networking.k8s.io/v1', spec={
         'podSelector': {'matchLabels': labels},
         'policyTypes': ['Ingress', 'Egress'],

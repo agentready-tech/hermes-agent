@@ -63,6 +63,16 @@ def test_shared_plan_mounts_only_the_operator_runtime_root_socket_and_cli_tools(
 
 
 def test_shared_plan_supports_standalone_in_cluster_api_and_optional_pull_secret():
+    with pytest.raises(ValueError, match="kubernetes_api_cidrs"):
+        render_shared(
+            worker='vps-01',
+            root='/srv/agentsee/shared-hermes',
+            image='fixture/runtime@sha256:' + '1' * 64,
+            memory_limit='2Gi',
+            image_pull_secret=None,
+            in_cluster_api=True,
+        )
+
     plan = render_shared(
         worker='vps-01',
         root='/srv/agentsee/shared-hermes',
@@ -70,6 +80,8 @@ def test_shared_plan_supports_standalone_in_cluster_api_and_optional_pull_secret
         memory_limit='2Gi',
         image_pull_secret=None,
         in_cluster_api=True,
+        kubernetes_api_cidrs=('10.43.0.1/32', '10.216.0.1/32'),
+        extra_allowed_namespaces=('custom-tenant',),
     )
     workload, = (resource for resource in plan['items'] if resource['kind'] == 'StatefulSet')
     spec = workload['spec']['template']['spec']
@@ -77,9 +89,12 @@ def test_shared_plan_supports_standalone_in_cluster_api_and_optional_pull_secret
     main_env = {entry['name']: entry['value'] for entry in spec['containers'][0]['env']}
     assert 'KUBERNETES_SERVICE_HOST' not in main_env
     assert 'KUBERNETES_SERVICE_PORT' not in main_env
+    assert main_env['AGENTSEE_EXTRA_ALLOWED_NAMESPACES'] == 'custom-tenant'
     policy, = (resource for resource in plan['items'] if resource['kind'] == 'NetworkPolicy')
+    assert all(rule.get('to') for rule in policy['spec']['egress'])
     assert any(
-        rule.get('ports') == [{'protocol': 'TCP', 'port': 443}, {'protocol': 'TCP', 'port': 6443}]
+        rule.get('to') == [{'ipBlock': {'cidr': '10.43.0.1/32'}}, {'ipBlock': {'cidr': '10.216.0.1/32'}}]
+        and rule.get('ports') == [{'protocol': 'TCP', 'port': 443}, {'protocol': 'TCP', 'port': 6443}]
         for rule in policy['spec']['egress']
     )
 

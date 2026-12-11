@@ -1,5 +1,7 @@
 """New tenants omit the owner's migration-only SSH files and configure standalone/OnDelete options."""
 
+import pytest
+
 from deploy.kubernetes.render import render
 
 
@@ -24,6 +26,20 @@ def test_new_tenant_has_no_owner_ssh_mounts_and_starts_inactive():
 
 
 def test_standalone_in_cluster_api_without_host_aliases_and_optional_pull_secret():
+    with pytest.raises(ValueError, match="kubernetes_api_cidrs"):
+        render(
+            client="new-tenant",
+            worker="vps-01",
+            root="/srv/agentsee/agents/fixture",
+            home="/root/.hermes",
+            hermes_image="fixture/runtime@sha256:" + "1" * 64,
+            sandbox_image="fixture/sandbox@sha256:" + "2" * 64,
+            external_ssh=False,
+            use_host_aliases=False,
+            in_cluster_api=True,
+            image_pull_secret=None,
+        )
+
     rendered = render(
         client="new-tenant",
         worker="vps-01",
@@ -34,6 +50,7 @@ def test_standalone_in_cluster_api_without_host_aliases_and_optional_pull_secret
         external_ssh=False,
         use_host_aliases=False,
         in_cluster_api=True,
+        kubernetes_api_cidrs=("10.43.0.1/32", "192.168.10.5/32"),
         image_pull_secret=None,
     )
     hermes = next(item for item in rendered["items"] if item["kind"] == "StatefulSet" and item["metadata"]["name"] == "hermes")
@@ -43,6 +60,14 @@ def test_standalone_in_cluster_api_without_host_aliases_and_optional_pull_secret
     env = {item["name"]: item["value"] for item in pod["containers"][0]["env"]}
     assert "KUBERNETES_SERVICE_HOST" not in env
     assert "KUBERNETES_SERVICE_PORT" not in env
+
+    hermes_net = next(item for item in rendered["items"] if item["kind"] == "NetworkPolicy" and item["metadata"]["name"] == "hermes-egress")
+    assert all(rule.get("to") for rule in hermes_net["spec"]["egress"])
+    api_rules = [rule for rule in hermes_net["spec"]["egress"] if rule.get("ports") in (
+        [{"protocol": "TCP", "port": 443}], [{"protocol": "TCP", "port": 6443}]
+    )]
+    assert len(api_rules) == 2
+    assert all(rule["to"] == [{"ipBlock": {"cidr": "10.43.0.1/32"}}, {"ipBlock": {"cidr": "192.168.10.5/32"}}] for rule in api_rules)
 
     with_secret = plan(image_pull_secret="agentsee-ghcr-pull")
     for item in with_secret["items"]:

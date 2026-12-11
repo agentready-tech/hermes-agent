@@ -6,7 +6,10 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
+import tarfile
+import tempfile
 from pathlib import Path
 
 if __package__:
@@ -22,34 +25,141 @@ SOURCE_REPOSITORY = "agentready-tech/hermes-agent"
 PUBLISHER_REPOSITORY = "agentready-tech/AgentReady"
 AGY_SYMLINK_TARGET = "/opt/agentsee-cli-tools/current/agy/agy"
 
-_CLEAN_IMAGE_PROBE = r"""
-import json, os
-from pathlib import Path
+_FORBIDDEN_LAYER_FILENAMES = frozenset({
+    "registry-images.json",
+    "inert-agy",
+    "cli_linux_x64.tar.gz",
+    "package_inert_agy.py",
+    "runtime-images.json",
+    "retire_public_runtime.py",
+    "retire_private_destination.py",
+    "promote_private_runtime.py",
+    "publish_release.py",
+    "retire-public-runtime-request.json",
+})
+_FORBIDDEN_LAYER_EXACT_PATHS = frozenset({
+    "usr/local/bin/claude",
+    "usr/bin/claude",
+})
+_FORBIDDEN_LAYER_SUBSTRINGS = (
+    "@anthropic-ai/claude-code",
+    "public-retirement/",
+    "inert-agy",
+)
+_SCAN_TEXT_SUFFIXES = frozenset({".py", ".json", ".sh", ".yaml", ".yml", ".toml", ".txt"})
+_FORBIDDEN_TEXT_MARKERS = (
+    b"agentsee-mike",
+    b"registry-images.json",
+    b"inert-agy",
+)
 
-forbidden_paths = [
-    "/usr/local/bin/claude",
-    "/usr/bin/claude",
-    "/usr/local/lib/node_modules/@anthropic-ai/claude-code",
-    "/opt/hermes/deploy/kubernetes/registry-images.json",
-    "/opt/agentsee/deploy/kubernetes/registry-images.json",
-]
-for path in forbidden_paths:
-    if os.path.lexists(path):
-        raise SystemExit(f"Forbidden artifact present in public image: {path}")
 
-agy = Path("/opt/hermes/inert/antigravity/agy")
-if not agy.is_symlink():
-    raise SystemExit("/opt/hermes/inert/antigravity/agy must be a symlink, never a bundled binary")
-if os.readlink(agy) != "/opt/agentsee-cli-tools/current/agy/agy":
-    raise SystemExit(f"Unexpected agy symlink target: {os.readlink(agy)}")
+def _blob_path_for_digest(layout: Path, digest_value: str) -> Path:
+    if not isinstance(digest_value, str) or not digest_value.startswith("sha256:"):
+        raise ValueError(f"Unsupported OCI digest: {digest_value!r}")
+    hex_part = digest_value.removeprefix("sha256:")
+    if not re.fullmatch(r"[a-f0-9]{64}", hex_part):
+        raise ValueError(f"Invalid OCI sha256 digest: {digest_value!r}")
+    blob = layout / "blobs/sha256" / hex_part
+    if not blob.is_file():
+        raise ValueError(f"Missing OCI blob: {blob}")
+    return blob
 
-for root in ("/opt/hermes", "/opt/agentsee"):
-    base = Path(root)
-    if base.exists() and any(p.name == "registry-images.json" for p in base.rglob("registry-images.json")):
-        raise SystemExit(f"Forbidden registry-images.json found under {root}")
 
-print(json.dumps({"cleanPublicImageVerified": True, "agySymlinkTarget": os.readlink(agy)}))
-"""
+def _collect_manifest_layer_digests(layout: Path) -> list[str]:
+    index = json.loads((layout / "index.json").read_text(encoding="utf-8"))
+    manifests_queue = [entry["digest"] for entry in index.get("manifests", [])]
+    seen_manifests: set[str] = set()
+    layer_digests: list[str] = []
+    seen_layers: set[str] = set()
+    while manifests_queue:
+        digest_value = manifests_queue.pop(0)
+        if digest_value in seen_manifests:
+            continue
+        seen_manifests.add(digest_value)
+        manifest = json.loads(_blob_path_for_digest(layout, digest_value).read_text(encoding="utf-8"))
+        if isinstance(manifest.get("manifests"), list):
+            for child in manifest["manifests"]:
+                manifests_queue.append(child["digest"])
+            continue
+        for layer in manifest.get("layers", []):
+            layer_digest = layer.get("digest", "")
+            if layer_digest not in seen_layers:
+                seen_layers.add(layer_digest)
+                layer_digests.append(layer_digest)
+    return layer_digests
+
+
+def _norm_member_path(name: str) -> str:
+    clean = name.replace("\\", "/")
+    while clean.startswith("./"):
+        clean = clean[2:]
+    return clean.lstrip("/")
+
+
+def _check_tar_layer(blob: Path) -> tuple[bool, bool]:
+    """Scan every archive member in a single OCI tar layer blob (never collapsed)."""
+    agy_symlink_ok = False
+    has_app_content = False
+    with tarfile.open(blob, "r:*") as tf:
+        for member in tf.getmembers():
+            norm = _norm_member_path(member.name)
+            if not norm or norm == ".":
+                continue
+            parts = norm.split("/")
+            basename = parts[-1]
+            if (
+                basename in _FORBIDDEN_LAYER_FILENAMES
+                or norm in _FORBIDDEN_LAYER_EXACT_PATHS
+                or any(sub in norm for sub in _FORBIDDEN_LAYER_SUBSTRINGS)
+            ):
+                raise ValueError(f"Forbidden artifact in OCI layer {blob.name}: {norm}")
+            if norm.startswith(("opt/hermes/", "opt/agentsee/", "etc/hermes/")):
+                has_app_content = True
+            if norm == "opt/hermes/inert/antigravity/agy":
+                if not member.issym() or member.linkname != AGY_SYMLINK_TARGET:
+                    raise ValueError(
+                        f"Invalid /opt/hermes/inert/antigravity/agy in layer {blob.name}: "
+                        f"type={member.type!r} linkname={member.linkname!r}"
+                    )
+                agy_symlink_ok = True
+            if (
+                member.isreg()
+                and 0 < member.size <= 2 * 1024 * 1024
+                and norm.startswith(("opt/hermes/", "opt/agentsee/", "usr/local/lib/agentsee/", "etc/hermes/"))
+                and ".venv" not in parts
+                and "node_modules" not in parts
+                and Path(norm).suffix in _SCAN_TEXT_SUFFIXES
+            ):
+                stream = tf.extractfile(member)
+                if stream is not None:
+                    content = stream.read()
+                    for marker in _FORBIDDEN_TEXT_MARKERS:
+                        if marker in content:
+                            raise ValueError(
+                                f"Forbidden marker {marker.decode('utf-8', 'replace')} in OCI layer {blob.name}: {norm}"
+                            )
+    return agy_symlink_ok, has_app_content
+
+
+def verify_oci_layout_layers(layout: Path, *, require_agy_symlink: bool = True) -> dict:
+    """Inspect EVERY layer blob in an OCI layout (catches artifacts even if removed in later layers)."""
+    layer_digests = _collect_manifest_layer_digests(layout)
+    if not layer_digests:
+        raise ValueError("OCI layout contains no image layers to scan")
+    agy_seen = False
+    for layer_digest in layer_digests:
+        blob = _blob_path_for_digest(layout, layer_digest)
+        found_agy, _ = _check_tar_layer(blob)
+        if found_agy:
+            agy_seen = True
+    if require_agy_symlink and not agy_seen:
+        raise ValueError(f"Missing required symlink /opt/hermes/inert/antigravity/agy -> {AGY_SYMLINK_TARGET}")
+    return {
+        "cleanPublicImageVerified": True,
+        "layersScanned": len(layer_digests),
+        "agySymlinkTarget": AGY_SYMLINK_TARGET if agy_seen else None,
+    }
 
 
 def output_root() -> Path:
@@ -65,18 +175,18 @@ def record_failure(detail: bytes) -> None:
     failure.chmod(0o600)
 
 
-def run(args: list[str], *, data: bytes | None = None, log: str | None = None) -> bytes:
+def run(args: list[str], *, data: bytes | None = None, log: str | None = None, env: dict[str, str] | None = None) -> bytes:
     if log:
         with (output_root() / log).open("ab+") as stream:
             try:
-                subprocess.run(args, input=data, stdout=stream, stderr=subprocess.STDOUT, check=True, timeout=5400)
+                subprocess.run(args, input=data, stdout=stream, stderr=subprocess.STDOUT, check=True, timeout=5400, env=env)
             except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
                 stream.seek(0, os.SEEK_END)
                 stream.seek(max(0, stream.tell() - 20000))
                 record_failure(stream.read())
                 raise
         return b""
-    result = subprocess.run(args, input=data, capture_output=True, check=False, timeout=600)
+    result = subprocess.run(args, input=data, capture_output=True, check=False, timeout=600, env=env)
     if result.returncode:
         record_failure(result.stdout + result.stderr)
         raise RuntimeError(f"Release command failed: {args[0]} {args[1]}")
@@ -123,15 +233,13 @@ def prepare(revision: str, version: str) -> Path:
 
 
 def verify_clean_image_layers(candidate: str) -> dict:
-    raw = run([
-        "docker", "run", "--rm", "--platform", "linux/amd64", "--network", "none", "--read-only",
-        "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
-        "--entrypoint", "/opt/hermes/.venv/bin/python", candidate, "-c", _CLEAN_IMAGE_PROBE,
-    ])
-    proof = json.loads(raw)
-    if proof.get("cleanPublicImageVerified") is not True or proof.get("agySymlinkTarget") != AGY_SYMLINK_TARGET:
-        raise ValueError("Clean public image verification failed")
-    return proof
+    with tempfile.TemporaryDirectory(prefix="agentsee-layer-scan-") as temp_dir:
+        layout = Path(temp_dir) / "oci"
+        run([
+            "skopeo", "copy", "--dest-oci-accept-uncompressed-layers",
+            "docker-daemon:" + candidate, "oci:" + str(layout) + ":verify",
+        ])
+        return verify_oci_layout_layers(layout, require_agy_symlink=True)
 
 
 def build(source: Path, revision: str, version: str) -> tuple[str, dict]:
@@ -220,8 +328,19 @@ def verify_registry_pull(image: str, candidate: str) -> dict:
         raise ValueError('Registry verification requires the canonical versioned registry reference')
     phase("verifying_registry_pull")
     layout = output_root() / "oci"
-    run(["skopeo", "copy", "--all", "--preserve-digests", "--dest-oci-accept-uncompressed-layers",
-         "docker://" + image, "oci:" + str(layout) + ":" + candidate], log="registry-pull.log")
+    if layout.exists():
+        shutil.rmtree(layout)
+    with tempfile.TemporaryDirectory(prefix="agentsee-anon-pull-") as anon_auth:
+        anon_env = {
+            **os.environ,
+            "DOCKER_CONFIG": anon_auth,
+            "REGISTRY_AUTH_FILE": str(Path(anon_auth) / "auth.json"),
+        }
+        run([
+            "skopeo", "copy", "--all", "--preserve-digests", "--src-no-creds",
+            "--dest-oci-accept-uncompressed-layers",
+            "docker://" + image, "oci:" + str(layout) + ":" + candidate,
+        ], log="registry-pull.log", env=anon_env)
     index = json.loads((layout / "index.json").read_text())
     if (len(index["manifests"]) != 1 or index["manifests"][0]["digest"] != image.split("@", 1)[1]
             or index['manifests'][0].get('annotations', {}).get('org.opencontainers.image.ref.name') != candidate):
@@ -230,8 +349,14 @@ def verify_registry_pull(image: str, candidate: str) -> dict:
         with blob.open("rb") as stream:
             if hashlib.file_digest(stream, "sha256").hexdigest() != blob.name:
                 raise ValueError("Registry blob checksum mismatch")
-    return {'registryFullPullVerified': True, 'delivery': 'kubernetes-native-ghcr-pull',
-            'imageArchivePublished': False}
+    layer_proof = verify_oci_layout_layers(layout, require_agy_symlink=True)
+    return {
+        'registryFullPullVerified': True,
+        'anonymousPullVerified': True,
+        'layersScanned': layer_proof['layersScanned'],
+        'delivery': 'kubernetes-native-ghcr-pull',
+        'imageArchivePublished': False,
+    }
 
 
 def main() -> None:

@@ -15,6 +15,13 @@ PLUGIN = "plugins/model-providers/claude-subscription-directsdk-experimental"
 PLUGIN_REVISION = "2da429264671788748f69bca7d5a2216c1885b92"
 MODULE_ROOTS = frozenset({"agent", "gateway", "tools", "hermes_runtime", "hermes_cli",
     "hermes_platform", "plugins", "cron", "tui_gateway", "pm", "acp_adapter", "docker", "deploy", "scripts"})
+EXCLUDED_IMAGE_FILES = frozenset({
+    "deploy/kubernetes/retire_public_runtime.py",
+    "deploy/kubernetes/retire_private_destination.py",
+    "deploy/kubernetes/promote_private_runtime.py",
+    "deploy/kubernetes/publish_release.py",
+    "deploy/agentready-agy/package_inert_agy.py",
+})
 
 
 def git(root: Path, *args: str) -> str:
@@ -23,7 +30,7 @@ def git(root: Path, *args: str) -> str:
 
 def source_path(name: str) -> bool:
     parts = Path(name).parts
-    return name.endswith(".py") and (len(parts) == 1 or parts[0] in MODULE_ROOTS)
+    return name.endswith(".py") and name not in EXCLUDED_IMAGE_FILES and (len(parts) == 1 or parts[0] in MODULE_ROOTS)
 
 
 def digest(path: Path) -> str:
