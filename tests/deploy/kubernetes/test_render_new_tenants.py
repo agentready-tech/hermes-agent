@@ -1,4 +1,4 @@
-"""New tenants omit the owner's migration-only SSH files without changing defaults."""
+"""New tenants omit the owner's migration-only SSH files and configure standalone/OnDelete options."""
 
 from deploy.kubernetes.render import render
 
@@ -16,8 +16,38 @@ def test_new_tenant_has_no_owner_ssh_mounts_and_starts_inactive():
         assert workload["spec"]["replicas"] == 0
         pod = workload["spec"]["template"]["spec"]
         assert pod["nodeSelector"] == {"agentsee.io/worker": "fixture-node"}
+        assert "imagePullSecrets" not in pod
         for container in pod["containers"]:
             assert not any(mount["mountPath"].startswith("/root/.ssh/") for mount in container["volumeMounts"])
+    sandbox = next(item for item in workloads if item["metadata"]["name"] == "sandbox")
+    assert sandbox["spec"]["updateStrategy"] == {"type": "OnDelete"}
+
+
+def test_standalone_in_cluster_api_without_host_aliases_and_optional_pull_secret():
+    rendered = render(
+        client="new-tenant",
+        worker="vps-01",
+        root="/srv/agentsee/agents/fixture",
+        home="/root/.hermes",
+        hermes_image="fixture/runtime@sha256:" + "1" * 64,
+        sandbox_image="fixture/sandbox@sha256:" + "2" * 64,
+        external_ssh=False,
+        use_host_aliases=False,
+        in_cluster_api=True,
+        image_pull_secret=None,
+    )
+    hermes = next(item for item in rendered["items"] if item["kind"] == "StatefulSet" and item["metadata"]["name"] == "hermes")
+    pod = hermes["spec"]["template"]["spec"]
+    assert "hostAliases" not in pod
+    assert "imagePullSecrets" not in pod
+    env = {item["name"]: item["value"] for item in pod["containers"][0]["env"]}
+    assert "KUBERNETES_SERVICE_HOST" not in env
+    assert "KUBERNETES_SERVICE_PORT" not in env
+
+    with_secret = plan(image_pull_secret="agentsee-ghcr-pull")
+    for item in with_secret["items"]:
+        if item["kind"] == "StatefulSet":
+            assert item["spec"]["template"]["spec"]["imagePullSecrets"] == [{"name": "agentsee-ghcr-pull"}]
 
 
 def test_migration_default_retains_readonly_owner_ssh_mounts():

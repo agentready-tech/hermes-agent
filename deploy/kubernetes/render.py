@@ -5,6 +5,7 @@ the runbook's cold cutover; replicas=0 prevents duplicate pollers/VPN identities
 """
 
 import argparse
+import ipaddress
 import json
 from pathlib import PurePosixPath
 import re
@@ -18,21 +19,46 @@ def mount(source, destination, readonly=False):
     return {"name": "data", "subPath": source, "mountPath": destination, "readOnly": readonly}
 
 
-def workload(name, container, namespace):
-    return object_("StatefulSet", name, "apps/v1", spec={
-        "replicas": 0, "serviceName": name,
+def workload(name, container, namespace, *, update_strategy=None):
+    spec = {
+        "replicas": 0,
+        "serviceName": name,
         "selector": {"matchLabels": {"app": name}},
-        "template": {"metadata": {"labels": {"app": name}}, "spec": {
-            "nodeSelector": {"agentsee.io/worker": "hermes-vm"},
-            "automountServiceAccountToken": False,
-            "terminationGracePeriodSeconds": 60,
-            "containers": [container],
-            "volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": "data"}},
-                        {"name": "tmp", "emptyDir": {"sizeLimit": "512Mi"}}],
-        }}})
+        "template": {
+            "metadata": {"labels": {"app": name}},
+            "spec": {
+                "nodeSelector": {"agentsee.io/worker": "hermes-vm"},
+                "automountServiceAccountToken": False,
+                "terminationGracePeriodSeconds": 60,
+                "containers": [container],
+                "volumes": [
+                    {"name": "data", "persistentVolumeClaim": {"claimName": "data"}},
+                    {"name": "tmp", "emptyDir": {"sizeLimit": "512Mi"}},
+                ],
+            },
+        },
+    }
+    if update_strategy is not None:
+        spec["updateStrategy"] = {"type": update_strategy}
+    return object_("StatefulSet", name, "apps/v1", spec=spec)
 
 
-def render(*, client, worker, root, home, hermes_image, sandbox_image, panel_ip, vpn=False, external_ssh=True):
+def render(
+    *,
+    client,
+    worker,
+    root,
+    home,
+    hermes_image,
+    sandbox_image,
+    panel_ip=None,
+    vpn=False,
+    external_ssh=True,
+    use_host_aliases=True,
+    in_cluster_api=False,
+    image_pull_secret=None,
+    sandbox_update_strategy="OnDelete",
+):
     if not re.fullmatch(r"[a-z0-9](?:[-a-z0-9]{0,38}[a-z0-9])?", client):
         raise ValueError("client must be a DNS label, at most 40 characters")
     for value in (root, home):
@@ -42,8 +68,13 @@ def render(*, client, worker, root, home, hermes_image, sandbox_image, panel_ip,
     for image in (hermes_image, sandbox_image):
         if not re.fullmatch(r"\S+@sha256:[0-9a-f]{64}", image):
             raise ValueError("images must use immutable repository@sha256 digests")
-    import ipaddress
-    ipaddress.IPv4Address(panel_ip)
+    if sandbox_update_strategy not in ("OnDelete", "RollingUpdate"):
+        raise ValueError("sandbox_update_strategy must be OnDelete or RollingUpdate")
+    if panel_ip is None:
+        if use_host_aliases or not in_cluster_api:
+            raise ValueError("panel_ip is required when use_host_aliases or non-in-cluster API is used")
+    else:
+        ipaddress.IPv4Address(panel_ip)
     namespace = "agentsee-" + client
     base = "home/sandboxes/docker/default/"
     ssh = [mount("external/ssh/" + p, "/root/.ssh/" + p, True)
@@ -68,14 +99,15 @@ def render(*, client, worker, root, home, hermes_image, sandbox_image, panel_ip,
                          {"name": "kubectl-cache", "mountPath": "/root/.kube"},
                          {"name": "opt-data", "mountPath": "/opt/data"}],
     }, namespace)
-    hermes["spec"]["template"]["spec"].update({
-        "serviceAccountName": "hermes", "automountServiceAccountToken": True,
-        "hostAliases": [{"ip": panel_ip, "hostnames": ["agent-ready.tech"]}],
+    hermes_pod_spec = hermes["spec"]["template"]["spec"]
+    hermes_pod_spec.update({
+        "serviceAccountName": "hermes",
+        "automountServiceAccountToken": True,
     })
-    hermes["spec"]["template"]["spec"]["volumes"].append({
-        "name": "kubectl-cache", "emptyDir": {"sizeLimit": "64Mi"}})
-    hermes["spec"]["template"]["spec"]["volumes"].append({
-        "name": "opt-data", "emptyDir": {"sizeLimit": "1Mi"}})
+    if use_host_aliases:
+        hermes_pod_spec["hostAliases"] = [{"ip": panel_ip, "hostnames": ["agent-ready.tech"]}]
+    hermes_pod_spec["volumes"].append({"name": "kubectl-cache", "emptyDir": {"sizeLimit": "64Mi"}})
+    hermes_pod_spec["volumes"].append({"name": "opt-data", "emptyDir": {"sizeLimit": "1Mi"}})
     mounts = [mount(base + "home", "/root"), mount(base + "desktop-home", "/home/pn"),
               mount(base + "desktop-machine-id", "/etc/machine-id", True),
               mount(base + "workspace", "/workspace"), mount("home/workspace", home + "/workspace"), *ssh]
@@ -100,13 +132,16 @@ def render(*, client, worker, root, home, hermes_image, sandbox_image, panel_ip,
         "resources": {"requests": {"cpu": "100m", "memory": "1Gi"}, "limits": limits},
         # no-tmp: ok — remote Pod scratch volume, not the controller's filesystem.
         "volumeMounts": [*mounts, {"name": "tmp", "mountPath": "/tmp"}, {"name": "shm", "mountPath": "/dev/shm"}],
-    }, namespace)
+    }, namespace, update_strategy=sandbox_update_strategy)
     sandbox["spec"]["template"]["spec"].update({"dnsPolicy": "Default"})
     sandbox["spec"]["template"]["spec"]["volumes"].append({
         "name": "shm", "emptyDir": {"medium": "Memory", "sizeLimit": "1Gi"}})
     for item in (hermes, sandbox):
-        item["spec"]["template"]["spec"]["nodeSelector"]["agentsee.io/worker"] = worker
-        container = item["spec"]["template"]["spec"]["containers"][0]
+        pod_spec = item["spec"]["template"]["spec"]
+        pod_spec["nodeSelector"]["agentsee.io/worker"] = worker
+        if image_pull_secret:
+            pod_spec["imagePullSecrets"] = [{"name": image_pull_secret}]
+        container = pod_spec["containers"][0]
         container["command"] = ["/usr/local/bin/agentsee-init", "-g", "--", *container["command"]]
     rules = [{"apiGroups": [""], "resources": ["pods"], "resourceNames": ["sandbox-0"], "verbs": ["get"]},
              {"apiGroups": [""], "resources": ["pods/exec"], "resourceNames": ["sandbox-0"], "verbs": ["get", "create"]},
@@ -136,22 +171,28 @@ def render(*, client, worker, root, home, hermes_image, sandbox_image, panel_ip,
     # Public egress is needed for provider APIs, Telegram and VPN endpoints. Deny management,
     # other tenants, service CIDRs and metadata by default. Node traffic also needs host firewall rules.
     for name in ("hermes", "sandbox"):
-        destinations = [{"ipBlock": {"cidr": "0.0.0.0/0", "except": [
-            "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"]}}]
+        public_dest = {"ipBlock": {"cidr": "0.0.0.0/0", "except": [
+            "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"]}}
+        egress = [
+            {"to": [public_dest]},
+            {"to": [{"namespaceSelector": {"matchLabels": {
+                "kubernetes.io/metadata.name": "kube-system"}}, "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}}}],
+             "ports": [{"protocol": p, "port": 53} for p in ("UDP", "TCP")]},
+        ]
         if name == "hermes":
-            destinations.append({"ipBlock": {"cidr": panel_ip + "/32"}})
-        egress = [{"to": [destinations[0]]}, {"to": [{"namespaceSelector": {"matchLabels": {
-            "kubernetes.io/metadata.name": "kube-system"}}, "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}}}],
-            "ports": [{"protocol": p, "port": 53} for p in ("UDP", "TCP")]}]
-        if name == "hermes":
-            egress += [{"to": destinations[1:], "ports": [{"protocol": "TCP", "port": 443}]}]
-            # Explicit private API endpoint: kubectl's in-cluster endpoint is set to the private control plane.
-            egress += [{"to": destinations[1:], "ports": [{"protocol": "TCP", "port": 6443}]}]
+            if panel_ip is not None:
+                api_dest = [{"ipBlock": {"cidr": panel_ip + "/32"}}]
+                egress += [{"to": api_dest, "ports": [{"protocol": "TCP", "port": 443}]}]
+                # Explicit private API endpoint: kubectl's in-cluster endpoint is set to the private control plane.
+                egress += [{"to": api_dest, "ports": [{"protocol": "TCP", "port": 6443}]}]
+            elif in_cluster_api:
+                egress += [{"ports": [{"protocol": "TCP", "port": 443}]}, {"ports": [{"protocol": "TCP", "port": 6443}]}]
         objects.append(object_("NetworkPolicy", name + "-egress", "networking.k8s.io/v1", spec={
             "podSelector": {"matchLabels": {"app": name}}, "policyTypes": ["Egress"], "egress": egress}))
-    hermes["spec"]["template"]["spec"]["containers"][0]["env"] += [
-        {"name": "KUBERNETES_SERVICE_HOST", "value": panel_ip},
-        {"name": "KUBERNETES_SERVICE_PORT", "value": "6443"}]
+    if not in_cluster_api:
+        hermes["spec"]["template"]["spec"]["containers"][0]["env"] += [
+            {"name": "KUBERNETES_SERVICE_HOST", "value": panel_ip},
+            {"name": "KUBERNETES_SERVICE_PORT", "value": "6443"}]
     for item in objects:
         if item["kind"] not in {"Namespace", "PersistentVolume"}:
             item["metadata"]["namespace"] = namespace
@@ -160,11 +201,17 @@ def render(*, client, worker, root, home, hermes_image, sandbox_image, panel_ip,
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for key in ("client", "worker", "root", "home", "hermes-image", "sandbox-image", "panel-ip"):
+    for key in ("client", "worker", "root", "home", "hermes-image", "sandbox-image"):
         parser.add_argument("--" + key, required=True)
+    parser.add_argument("--panel-ip", default=None)
     parser.add_argument("--vpn", action="store_true", help="NetBird + device-plugin TUN allocation (optional)")
     parser.add_argument("--no-external-ssh", dest="external_ssh", action="store_false",
                         help="New empty tenant: do not inherit migration-specific SSH files")
+    parser.add_argument("--no-host-aliases", dest="use_host_aliases", action="store_false",
+                        help="Do not inject panel_ip hostAliases (use DNS)")
+    parser.add_argument("--in-cluster-api", dest="in_cluster_api", action="store_true",
+                        help="Use default in-cluster https://kubernetes.default.svc")
+    parser.add_argument("--image-pull-secret", default=None)
     print(json.dumps(render(**vars(parser.parse_args())), indent=2))
 
 

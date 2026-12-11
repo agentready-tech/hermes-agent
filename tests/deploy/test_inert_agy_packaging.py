@@ -70,3 +70,16 @@ def test_pin_and_inert_package_verifier(tmp_path, monkeypatch):
     # Make the fixture removable by a non-root test runner.
     output.parent.chmod(0o700)
     output.parent.parent.chmod(0o700)
+
+
+def test_dockerfile_agentready_excludes_cli_binaries_and_links_agy_to_cli_tools():
+    dockerfile = (Path(__file__).resolve().parents[2] / "Dockerfile.agentready").read_text()
+    assert "inert-agy-archive" not in dockerfile
+    assert "package_inert_agy.py" not in dockerfile
+    assert "npm install" not in dockerfile
+    assert "install.cjs" not in dockerfile
+    assert "claude --version" not in dockerfile
+    assert "/opt/agentsee-cli-tools/bin" in dockerfile
+    assert "ln -s /opt/agentsee-cli-tools/current/agy/agy /opt/hermes/inert/antigravity/agy" in dockerfile
+    assert "deploy/agentready-agy/agy_offline_settings.json" in dockerfile
+    assert "claude-subscription-directsdk-experimental" in dockerfile

@@ -1,4 +1,4 @@
-"""CI-only clean-source common Hermes image publication; never deploys agents."""
+"""CI-only clean-source common public Hermes image publication; never deploys agents."""
 
 from __future__ import annotations
 
@@ -10,17 +10,46 @@ import subprocess
 from pathlib import Path
 
 if __package__:
-    from .promote_private_runtime import verify_package
     from .release_source import export, git
 else:
-    from promote_private_runtime import verify_package
     from release_source import export, git
 
 ROOT = Path(__file__).resolve().parents[2]
-IMAGE = "ghcr.io/agentready-tech/agentsee-hermes-runtime"
-PACKAGE = "orgs/agentready-tech/packages/container/" + IMAGE.rsplit("/", 1)[1]
+IMAGE = "ghcr.io/agentready-tech/agentsee-worker-hermes"
+PACKAGE_NAME = IMAGE.rsplit("/", 1)[1]
+PACKAGE = "orgs/agentready-tech/packages/container/" + PACKAGE_NAME
 SOURCE_REPOSITORY = "agentready-tech/hermes-agent"
 PUBLISHER_REPOSITORY = "agentready-tech/AgentReady"
+AGY_SYMLINK_TARGET = "/opt/agentsee-cli-tools/current/agy/agy"
+
+_CLEAN_IMAGE_PROBE = r"""
+import json, os
+from pathlib import Path
+
+forbidden_paths = [
+    "/usr/local/bin/claude",
+    "/usr/bin/claude",
+    "/usr/local/lib/node_modules/@anthropic-ai/claude-code",
+    "/opt/hermes/deploy/kubernetes/registry-images.json",
+    "/opt/agentsee/deploy/kubernetes/registry-images.json",
+]
+for path in forbidden_paths:
+    if os.path.lexists(path):
+        raise SystemExit(f"Forbidden artifact present in public image: {path}")
+
+agy = Path("/opt/hermes/inert/antigravity/agy")
+if not agy.is_symlink():
+    raise SystemExit("/opt/hermes/inert/antigravity/agy must be a symlink, never a bundled binary")
+if os.readlink(agy) != "/opt/agentsee-cli-tools/current/agy/agy":
+    raise SystemExit(f"Unexpected agy symlink target: {os.readlink(agy)}")
+
+for root in ("/opt/hermes", "/opt/agentsee"):
+    base = Path(root)
+    if base.exists() and any(p.name == "registry-images.json" for p in base.rglob("registry-images.json")):
+        raise SystemExit(f"Forbidden registry-images.json found under {root}")
+
+print(json.dumps({"cleanPublicImageVerified": True, "agySymlinkTarget": os.readlink(agy)}))
+"""
 
 
 def output_root() -> Path:
@@ -93,6 +122,18 @@ def prepare(revision: str, version: str) -> Path:
     return source
 
 
+def verify_clean_image_layers(candidate: str) -> dict:
+    raw = run([
+        "docker", "run", "--rm", "--platform", "linux/amd64", "--network", "none", "--read-only",
+        "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
+        "--entrypoint", "/opt/hermes/.venv/bin/python", candidate, "-c", _CLEAN_IMAGE_PROBE,
+    ])
+    proof = json.loads(raw)
+    if proof.get("cleanPublicImageVerified") is not True or proof.get("agySymlinkTarget") != AGY_SYMLINK_TARGET:
+        raise ValueError("Clean public image verification failed")
+    return proof
+
+
 def build(source: Path, revision: str, version: str) -> tuple[str, dict]:
     native = "agentsee-native-source:" + revision
     candidate = IMAGE + ":" + version
@@ -111,6 +152,7 @@ def build(source: Path, revision: str, version: str) -> tuple[str, dict]:
     proof = json.loads(result)
     if proof["sourceRevision"] != revision or not proof["cleanSourceVerified"]:
         raise ValueError("Built image does not match the release source")
+    proof.update(verify_clean_image_layers(candidate))
     labels = json.loads(run(["docker", "image", "inspect", "--format", "{{json .Config.Labels}}", candidate]))
     if (labels["org.opencontainers.image.revision"] != revision or labels["org.opencontainers.image.version"] != version
             or labels.get("org.opencontainers.image.source") != "https://github.com/" + SOURCE_REPOSITORY):
@@ -119,8 +161,22 @@ def build(source: Path, revision: str, version: str) -> tuple[str, dict]:
     return candidate, proof
 
 
+def verify_public_package(value: dict, expected_repository: str = PUBLISHER_REPOSITORY) -> dict:
+    if expected_repository not in (SOURCE_REPOSITORY, PUBLISHER_REPOSITORY) or value.get("visibility") != "public":
+        raise ValueError("PUBLIC_CANONICAL_PACKAGE_REQUIRED")
+    if (type(value.get("id")) is not int or value["id"] <= 0
+            or value.get("name") != PACKAGE_NAME
+            or (value.get("owner") or {}).get("login") != "agentready-tech"
+            or os.environ.get("GITHUB_REPOSITORY") != PUBLISHER_REPOSITORY):
+        raise ValueError("EXACT_PUBLIC_PACKAGE_AND_PUBLISHER_REQUIRED")
+    observed_repository = (value.get("repository") or {}).get("full_name")
+    if observed_repository is not None and observed_repository != expected_repository:
+        raise ValueError("PACKAGE_REPOSITORY_ASSOCIATION_CHANGED")
+    return value
+
+
 def registration(package: dict) -> dict:
-    verify_package(package, PUBLISHER_REPOSITORY)
+    verify_public_package(package, PUBLISHER_REPOSITORY)
     return {"packageVisibility": package["visibility"], "sourceRepository": SOURCE_REPOSITORY,
             "packagePublisherRepository": PUBLISHER_REPOSITORY, "packageId": package["id"],
             "packageRepositoryAssociationAvailable": bool((package.get("repository") or {}).get("full_name"))}
@@ -140,7 +196,7 @@ def registry_preflight(candidate: str) -> None:
     run(["skopeo", "login", "--username", username, "--password-stdin", "ghcr.io"], data=token)
     package_check = subprocess.run(["gh", "api", PACKAGE], capture_output=True, check=False, timeout=120)
     if package_check.returncode:
-        raise ValueError("The private canonical package must already exist before any release build")
+        raise ValueError("The public canonical package must already exist before any release build")
     registration(json.loads(package_check.stdout))
     absent = subprocess.run(["skopeo", "inspect", "docker://" + candidate], capture_output=True, check=False, timeout=120)
     if not absent.returncode or not any(x in absent.stderr.decode(errors="replace").lower()
@@ -182,7 +238,7 @@ def main() -> None:
     os.umask(0o077)
     output_root().mkdir(exist_ok=False)
     revision, version = release_request()
-    phase("verifying_private_publication_access")
+    phase("verifying_public_publication_access")
     registry_preflight(IMAGE + ":" + version)
     phase("exporting_committed_fork")
     source = prepare(revision, version)
@@ -194,7 +250,7 @@ def main() -> None:
                "workflowRunId": int(os.environ["GITHUB_RUN_ID"]), "workflowAttempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
                "publisherRepository": PUBLISHER_REPOSITORY, "publisherSourceRevision": os.environ["GITHUB_SHA"],
                "commonRuntimeForAllAgents": True, "fullSourceBuild": True,
-               "private": package["packageVisibility"] == "private", **package,
+               "private": False, "cleanPublicImageVerified": True, **package,
                **pull_proof, "sourceProof": proof,
                "productionTestsPerformed": False, "agentConfigurationIncluded": False}
     (output_root() / "release-proof.json").write_text(json.dumps(receipt, indent=2))

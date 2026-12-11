@@ -1,0 +1,853 @@
+"""Bootstrap pinned CLI tools (claude, agy) into the persistent cli-tools volume."""
+
+from __future__ import annotations
+
+import argparse
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import tarfile
+import time
+from typing import Any, Callable
+import urllib.error
+import urllib.request
+import zipfile
+
+DEFAULT_ROOT = Path("/opt/agentsee-cli-tools")
+DEFAULT_PROFILE_PATH = Path("/run/agentsee/worker-runtime-profile/profile.json")
+CLI_TOOLS_INIT_BUDGET_SEC = 45.0
+LOCK_TIMEOUT_SEC = 10.0
+HTTP_CONNECT_TIMEOUT_SEC = 5.0
+RETAIN_VERSIONS = 2
+
+DEFAULT_BIN_NAMES: dict[str, str] = {
+    "claudeCode": "claude",
+    "agy": "agy",
+}
+SEARCH_BIN_CANDIDATES: dict[str, tuple[str, ...]] = {
+    "agy": ("agy", "antigravity"),
+    "claudeCode": ("claude",),
+}
+_SHA256_RE = re.compile(r"^[a-f0-9]{64}$")
+_SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_CHUNK_BYTES = 65536
+
+
+class InitTimeoutError(RuntimeError):
+    reason = "init_timeout"
+
+
+class ChecksumMismatchError(ValueError):
+    reason = "checksum_mismatch"
+
+
+class DownloadFailedError(RuntimeError):
+    reason = "download_failed"
+
+
+def _fsync_dir(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _atomic_write_json(path: Path, payload: Any, mode: int = 0o644) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    raw = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    fd, tmp_name = os.mkstemp(prefix=f".{path.name}.", dir=path.parent) if hasattr(os, "mkstemp") else (None, None)
+    if fd is None:
+        import tempfile
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            os.fchmod(stream.fileno(), mode)
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp_path, path)
+        _fsync_dir(path.parent)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def _atomic_symlink(target: str, link_path: Path) -> None:
+    link_path.parent.mkdir(parents=True, exist_ok=True)
+    if link_path.exists() and not link_path.is_symlink():
+        if link_path.is_dir():
+            shutil.rmtree(link_path)
+        else:
+            link_path.unlink()
+    tmp_link = link_path.with_name(f".{link_path.name}.tmp.{os.getpid()}")
+    tmp_link.unlink(missing_ok=True)
+    try:
+        os.symlink(target, tmp_link)
+        os.replace(tmp_link, link_path)
+        _fsync_dir(link_path.parent)
+    finally:
+        tmp_link.unlink(missing_ok=True)
+
+
+def _remove_symlink(link_path: Path) -> None:
+    if os.path.lexists(link_path):
+        if link_path.is_symlink() or not link_path.is_dir():
+            link_path.unlink()
+        else:
+            shutil.rmtree(link_path)
+        _fsync_dir(link_path.parent)
+
+
+def _read_json_dict(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+@contextmanager
+def acquire_install_lock(
+    lock_path: Path,
+    *,
+    timeout_sec: float,
+    clock: Callable[[], float] = time.monotonic,
+):
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    if lock_path.is_symlink():
+        raise DownloadFailedError(f"Unsafe lock path: {lock_path}")
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    handle = os.fdopen(fd, "r+b")
+    try:
+        deadline = clock() + max(0.0, timeout_sec)
+        while True:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if clock() >= deadline:
+                    raise InitTimeoutError("Timed out waiting for cli-tools .install.lock") from None
+                time.sleep(min(0.05, max(0.005, deadline - clock())))
+        try:
+            yield
+        finally:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+    finally:
+        handle.close()
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while True:
+            chunk = stream.read(_CHUNK_BYTES)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def compute_installed_content_sha256(version_dir: Path) -> str:
+    """Compute deterministic SHA-256 over all files and symlinks inside version_dir."""
+    if version_dir.is_symlink() or not version_dir.is_dir():
+        raise ChecksumMismatchError(f"Invalid version directory: {version_dir}")
+    entries: list[tuple[str, Path]] = []
+    for root, dirs, files in os.walk(version_dir, followlinks=False):
+        root_path = Path(root)
+        # Do not follow symlinks that happen to point to directories; treat them as entries below.
+        kept_dirs: list[str] = []
+        for dname in sorted(dirs):
+            dpath = root_path / dname
+            if dpath.is_symlink():
+                entries.append((dpath.relative_to(version_dir).as_posix(), dpath))
+            else:
+                kept_dirs.append(dname)
+        dirs[:] = kept_dirs
+        for fname in sorted(files):
+            fpath = root_path / fname
+            entries.append((fpath.relative_to(version_dir).as_posix(), fpath))
+
+    entries.sort(key=lambda item: item[0])
+    overall = hashlib.sha256()
+    for relpath, entry in entries:
+        info = entry.lstat()
+        if stat.S_ISLNK(info.st_mode):
+            mode = "symlink"
+            target_bytes = b"symlink:" + os.readlink(entry).encode("utf-8")
+            entry_sha = hashlib.sha256(target_bytes).hexdigest()
+        elif stat.S_ISREG(info.st_mode):
+            mode = f"{stat.S_IMODE(info.st_mode):04o}"
+            entry_sha = _file_sha256(entry)
+        else:
+            raise ChecksumMismatchError(f"Unsupported file type in cli-tools version dir: {relpath}")
+        overall.update(f"{relpath}\0{mode}\0{entry_sha}\n".encode("utf-8"))
+    return overall.hexdigest()
+
+
+def _validate_rel_member(name: str) -> Path:
+    if "\0" in name or name.startswith("/"):
+        raise DownloadFailedError(f"Unsafe archive member path: {name!r}")
+    # Normalize Windows separators just in case, reject drive letters or traversal.
+    clean = name.replace("\\", "/").lstrip("./") if name.startswith("./") else name.replace("\\", "/")
+    if clean in ("", "."):
+        return Path(".")
+    parts = [part for part in clean.split("/") if part not in ("", ".")]
+    if any(part == ".." or ":" in part for part in parts):
+        raise DownloadFailedError(f"Archive path traversal rejected: {name!r}")
+    return Path(*parts)
+
+
+def _check_symlink_within_dest(link_path: Path, link_target: str, dest_root: Path) -> None:
+    if "\0" in link_target or os.path.isabs(link_target):
+        raise DownloadFailedError(f"Unsafe symlink target in archive: {link_target!r}")
+    resolved_root = dest_root.resolve()
+    resolved_target = (link_path.parent / link_target).resolve()
+    if resolved_target != resolved_root and not resolved_target.is_relative_to(resolved_root):
+        raise DownloadFailedError(f"Escaping symlink in archive: {link_target!r}")
+
+
+def _extract_tar(archive_path: Path, dest_dir: Path, mode: str) -> None:
+    dest_root = dest_dir.resolve()
+    with tarfile.open(archive_path, mode) as tf:
+        members = tf.getmembers()
+        deferred_symlinks: list[tuple[Path, str]] = []
+        for member in members:
+            rel = _validate_rel_member(member.name)
+            if rel == Path("."):
+                continue
+            target_path = dest_dir / rel
+            if not target_path.parent.resolve().is_relative_to(dest_root):
+                raise DownloadFailedError(f"Archive member escapes destination: {member.name!r}")
+            if member.isdir():
+                target_path.mkdir(parents=True, exist_ok=True)
+            elif member.issym():
+                _check_symlink_within_dest(target_path, member.linkname, dest_dir)
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                if os.path.lexists(target_path):
+                    target_path.unlink()
+                os.symlink(member.linkname, target_path)
+                deferred_symlinks.append((target_path, member.linkname))
+            elif member.islnk():
+                link_rel = _validate_rel_member(member.linkname)
+                source_path = dest_dir / link_rel
+                if not source_path.resolve().is_relative_to(dest_root) or not source_path.is_file():
+                    raise DownloadFailedError(f"Unsafe hardlink in archive: {member.name!r}")
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                os.link(source_path, target_path)
+            elif member.isreg():
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                src = tf.extractfile(member)
+                if src is None:
+                    raise DownloadFailedError(f"Unreadable archive member: {member.name!r}")
+                with src, target_path.open("wb") as out:
+                    shutil.copyfileobj(src, out, _CHUNK_BYTES)
+                fmode = stat.S_IMODE(member.mode) or 0o644
+                target_path.chmod(fmode)
+            else:
+                raise DownloadFailedError(f"Unsupported special file in archive: {member.name!r}")
+        for lpath, ltarget in deferred_symlinks:
+            _check_symlink_within_dest(lpath, ltarget, dest_dir)
+
+
+def _extract_zip(archive_path: Path, dest_dir: Path) -> None:
+    dest_root = dest_dir.resolve()
+    with zipfile.ZipFile(archive_path, "r") as zf:
+        for info in zf.infolist():
+            rel = _validate_rel_member(info.filename)
+            if rel == Path("."):
+                continue
+            target_path = dest_dir / rel
+            if not target_path.parent.resolve().is_relative_to(dest_root):
+                raise DownloadFailedError(f"Zip member escapes destination: {info.filename!r}")
+            unix_mode = info.external_attr >> 16
+            if info.is_dir():
+                target_path.mkdir(parents=True, exist_ok=True)
+            elif stat.S_ISLNK(unix_mode):
+                link_target = zf.read(info).decode("utf-8")
+                _check_symlink_within_dest(target_path, link_target, dest_dir)
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                if os.path.lexists(target_path):
+                    target_path.unlink()
+                os.symlink(link_target, target_path)
+            else:
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(info, "r") as src, target_path.open("wb") as out:
+                    shutil.copyfileobj(src, out, _CHUNK_BYTES)
+                fmode = stat.S_IMODE(unix_mode) or 0o644
+                target_path.chmod(fmode)
+
+
+def _ensure_entrypoint_binary(dest_dir: Path, tool: str, bin_name: str) -> None:
+    entry = dest_dir / bin_name
+    if entry.is_symlink():
+        _check_symlink_within_dest(entry, os.readlink(entry), dest_dir)
+        resolved = entry.resolve()
+        if not resolved.is_file():
+            raise DownloadFailedError(f"Missing target for {bin_name} symlink")
+        resolved.chmod(stat.S_IMODE(resolved.stat().st_mode) | 0o755)
+        return
+    if entry.is_file():
+        entry.chmod(stat.S_IMODE(entry.stat().st_mode) | 0o755)
+        return
+
+    candidates = SEARCH_BIN_CANDIDATES.get(tool, (bin_name,))
+    found: Path | None = None
+    all_files: list[Path] = []
+    for root, _, files in os.walk(dest_dir, followlinks=False):
+        root_path = Path(root)
+        for fname in sorted(files):
+            candidate = root_path / fname
+            if candidate.is_file() and not candidate.is_symlink():
+                all_files.append(candidate)
+                if fname in candidates and found is None:
+                    found = candidate
+    if found is None and len(all_files) == 1:
+        found = all_files[0]
+    if found is None:
+        raise DownloadFailedError(f"Could not locate {bin_name} executable inside {tool} package")
+    found.chmod(stat.S_IMODE(found.stat().st_mode) | 0o755)
+    rel_target = os.path.relpath(found, start=dest_dir)
+    os.symlink(rel_target, entry)
+
+
+def safe_extract(archive_path: Path, dest_dir: Path, tool: str, bin_name: str, url: str = "") -> None:
+    """Safely unpack archive (tar.gz, tar.xz, tar, zip) or single binary into dest_dir."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    lower = url.lower().split("?", 1)[0]
+    extracted = False
+    if tarfile.is_tarfile(archive_path) or lower.endswith((".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar")):
+        if lower.endswith((".tar.gz", ".tgz")):
+            _extract_tar(archive_path, dest_dir, "r:gz")
+            extracted = True
+        elif lower.endswith((".tar.xz", ".txz")):
+            _extract_tar(archive_path, dest_dir, "r:xz")
+            extracted = True
+        elif lower.endswith(".tar"):
+            _extract_tar(archive_path, dest_dir, "r:")
+            extracted = True
+        elif tarfile.is_tarfile(archive_path):
+            _extract_tar(archive_path, dest_dir, "r:*")
+            extracted = True
+    elif zipfile.is_zipfile(archive_path) or lower.endswith(".zip"):
+        _extract_zip(archive_path, dest_dir)
+        extracted = True
+
+    if not extracted:
+        target = dest_dir / bin_name
+        shutil.copyfile(archive_path, target)
+        target.chmod(0o755)
+
+    _ensure_entrypoint_binary(dest_dir, tool, bin_name)
+
+
+def default_downloader(
+    url: str,
+    dest_path: Path,
+    *,
+    connect_timeout: float = HTTP_CONNECT_TIMEOUT_SEC,
+    deadline: float,
+    clock: Callable[[], float] = time.monotonic,
+) -> None:
+    if not (url.startswith("https://") or url.startswith("http://")):
+        raise DownloadFailedError(f"Unsupported cli-tools URL scheme: {url!r}")
+    remaining = deadline - clock()
+    if remaining <= 0:
+        raise InitTimeoutError("CLI tools budget exhausted before download")
+    timeout = max(0.1, min(connect_timeout, remaining))
+    req = urllib.request.Request(url, headers={"User-Agent": "agentsee-cli-tools-bootstrap/1"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as response, dest_path.open("wb") as out:
+            while True:
+                if clock() >= deadline:
+                    raise InitTimeoutError("CLI tools 45s budget exhausted during download")
+                chunk = response.read(_CHUNK_BYTES)
+                if not chunk:
+                    break
+                out.write(chunk)
+    except InitTimeoutError:
+        raise
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        if isinstance(exc, TimeoutError) or clock() >= deadline:
+            raise InitTimeoutError(f"Download timed out for {url}") from exc
+        raise DownloadFailedError(f"Failed downloading {url}: {exc}") from exc
+
+
+def _validate_pin_spec(tool: str, pin: Any) -> tuple[str, str, str, str]:
+    if not _SAFE_TOKEN_RE.fullmatch(tool):
+        raise ValueError(f"Invalid CLI tool name: {tool!r}")
+    if not isinstance(pin, dict):
+        raise ValueError(f"Invalid pin object for {tool}")
+    version = pin.get("version")
+    url = pin.get("url")
+    archive_sha256 = pin.get("sha256")
+    bin_name = pin.get("binName") or DEFAULT_BIN_NAMES.get(tool, tool)
+    if (
+        not isinstance(version, str)
+        or not _SAFE_TOKEN_RE.fullmatch(version)
+        or not isinstance(url, str)
+        or not url
+        or not isinstance(archive_sha256, str)
+        or not _SHA256_RE.fullmatch(archive_sha256)
+        or not isinstance(bin_name, str)
+        or not _SAFE_TOKEN_RE.fullmatch(bin_name)
+    ):
+        raise ValueError(f"Invalid pin fields for {tool}")
+    return version, url, archive_sha256, bin_name
+
+
+def _version_key(version: str, archive_sha256: str) -> str:
+    return f"{version}-{archive_sha256[:12]}"
+
+
+def _cleanup_stale_tmps(root: Path) -> None:
+    for item in root.iterdir():
+        if item.name.startswith(".tmp."):
+            if item.is_symlink() or not item.is_dir():
+                item.unlink(missing_ok=True)
+            else:
+                shutil.rmtree(item, ignore_errors=True)
+
+
+def _prune_old_versions(
+    root: Path,
+    tool: str,
+    versions_index: dict[str, Any],
+    keep_keys: list[str],
+) -> None:
+    tool_versions_dir = root / "versions" / tool
+    tool_index = versions_index.setdefault("tools", {}).setdefault(tool, {})
+    ordered_keep: list[str] = []
+    for key in keep_keys:
+        if key and key not in ordered_keep:
+            ordered_keep.append(key)
+    # Fill remaining retention slots (current + 1 previous) using latest installedAt.
+    if len(ordered_keep) < RETAIN_VERSIONS:
+        remaining_keys = [
+            key
+            for key, _ in sorted(
+                tool_index.items(),
+                key=lambda pair: (str(pair[1].get("installedAt", "")), pair[0]),
+                reverse=True,
+            )
+            if key not in ordered_keep
+        ]
+        ordered_keep.extend(remaining_keys[: RETAIN_VERSIONS - len(ordered_keep)])
+    keep_set = set(ordered_keep[:RETAIN_VERSIONS])
+
+    if tool_versions_dir.is_dir():
+        for entry in list(tool_versions_dir.iterdir()):
+            if entry.name not in keep_set:
+                if entry.is_symlink() or not entry.is_dir():
+                    entry.unlink(missing_ok=True)
+                else:
+                    shutil.rmtree(entry, ignore_errors=True)
+    for key in list(tool_index):
+        if key not in keep_set:
+            tool_index.pop(key, None)
+
+
+def _verify_cached_version(
+    root: Path,
+    tool: str,
+    version: str,
+    archive_sha256: str,
+    expected_content_sha256: str | None,
+    tool_index: dict[str, Any],
+) -> tuple[Path, str] | None:
+    key = _version_key(version, archive_sha256)
+    version_dir = root / "versions" / tool / key
+    if not version_dir.is_dir() or version_dir.is_symlink():
+        return None
+    indexed = tool_index.get(key)
+    if expected_content_sha256 is None:
+        if not isinstance(indexed, dict):
+            return None
+        if indexed.get("version") != version or indexed.get("archiveSha256") != archive_sha256:
+            return None
+        expected_content_sha256 = indexed.get("installedContentSha256")
+    elif isinstance(indexed, dict) and indexed.get("installedContentSha256") not in (None, expected_content_sha256):
+        return None
+    if not isinstance(expected_content_sha256, str) or not _SHA256_RE.fullmatch(expected_content_sha256):
+        return None
+    actual = compute_installed_content_sha256(version_dir)
+    if actual != expected_content_sha256:
+        return None
+    return version_dir, actual
+
+
+def _apply_rollback_target(
+    root: Path,
+    rollback_data: dict[str, Any],
+    versions_index: dict[str, Any],
+    installed_pins: dict[str, Any],
+) -> tuple[bool, dict[str, Any]]:
+    raw_targets = rollback_data.get("baselineInstalledCliTools", rollback_data)
+    if not isinstance(raw_targets, dict):
+        raise ChecksumMismatchError("Invalid rollback-target.json structure")
+    tool_statuses: dict[str, Any] = {}
+    overall_ok = True
+    first_reason: str | None = None
+    tools_index = versions_index.setdefault("tools", {})
+
+    for tool in sorted(raw_targets):
+        target = raw_targets[tool]
+        bin_name = DEFAULT_BIN_NAMES.get(tool, tool)
+        if target is None:
+            _remove_symlink(root / "current" / tool)
+            _remove_symlink(root / "bin" / bin_name)
+            installed_pins[tool] = None
+            tool_statuses[tool] = {"version": None, "status": "ok"}
+            continue
+        if not isinstance(target, dict):
+            overall_ok = False
+            first_reason = first_reason or "checksum_mismatch"
+            current_pin = installed_pins.get(tool)
+            tool_statuses[tool] = {
+                "version": current_pin.get("version") if isinstance(current_pin, dict) else None,
+                "status": "degraded",
+                "reason": "checksum_mismatch",
+                "error": "Invalid rollback target entry",
+            }
+            continue
+        version = target.get("version")
+        archive_sha256 = target.get("archiveSha256")
+        content_sha256 = target.get("installedContentSha256")
+        if (
+            not isinstance(version, str)
+            or not _SHA256_RE.fullmatch(str(archive_sha256 or ""))
+            or not _SHA256_RE.fullmatch(str(content_sha256 or ""))
+        ):
+            overall_ok = False
+            first_reason = first_reason or "checksum_mismatch"
+            current_pin = installed_pins.get(tool)
+            tool_statuses[tool] = {
+                "version": current_pin.get("version") if isinstance(current_pin, dict) else None,
+                "status": "degraded",
+                "reason": "checksum_mismatch",
+                "error": "Incomplete rollback target pin",
+            }
+            continue
+
+        verified = _verify_cached_version(
+            root, tool, version, archive_sha256, content_sha256, tools_index.get(tool, {})
+        )
+        if verified is None:
+            overall_ok = False
+            first_reason = first_reason or "checksum_mismatch"
+            current_pin = installed_pins.get(tool)
+            tool_statuses[tool] = {
+                "version": current_pin.get("version") if isinstance(current_pin, dict) else None,
+                "status": "degraded",
+                "reason": "checksum_mismatch",
+                "error": f"Cached baseline {version} missing or failed installedContentSha256",
+            }
+            continue
+        version_dir, actual_sha = verified
+        key = _version_key(version, archive_sha256)
+        _atomic_symlink(f"../versions/{tool}/{key}", root / "current" / tool)
+        _atomic_symlink(f"../current/{tool}/{bin_name}", root / "bin" / bin_name)
+        installed_pins[tool] = {
+            "version": version,
+            "archiveSha256": archive_sha256,
+            "installedContentSha256": actual_sha,
+            "activePath": str(version_dir),
+        }
+        tool_statuses[tool] = {"version": version, "status": "ok"}
+
+    return overall_ok, {
+        "status": "ok" if overall_ok else "degraded",
+        "reason": first_reason,
+        "rollbackMode": True,
+        "tools": tool_statuses,
+    }
+
+
+def _active_version_or_none(installed_pins: dict[str, Any], tool: str) -> str | None:
+    entry = installed_pins.get(tool)
+    return entry.get("version") if isinstance(entry, dict) else None
+
+
+def bootstrap(
+    root: Path,
+    cli_tools: dict[str, Any],
+    *,
+    best_effort: bool = False,
+    budget_sec: float = CLI_TOOLS_INIT_BUDGET_SEC,
+    lock_timeout_sec: float = LOCK_TIMEOUT_SEC,
+    downloader: Callable[..., None] | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> tuple[int, dict[str, Any]]:
+    """Synchronize pinned CLI tools onto the persistent cli-tools volume."""
+    root = Path(root)
+    for subdir in ("versions", "current", "bin", "metadata"):
+        (root / subdir).mkdir(parents=True, exist_ok=True)
+    pins_path = root / "installed-pins.json"
+    status_path = root / "status.json"
+    index_path = root / "metadata" / "versions-index.json"
+    rollback_path = root / "rollback-target.json"
+    lock_path = root / ".install.lock"
+    download_fn = downloader or default_downloader
+    deadline = clock() + budget_sec
+
+    try:
+        lock_budget = min(lock_timeout_sec, max(0.0, deadline - clock()))
+        ctx = acquire_install_lock(lock_path, timeout_sec=lock_budget, clock=clock)
+        with ctx:
+            _cleanup_stale_tmps(root)
+            versions_index = _read_json_dict(index_path)
+            if versions_index.get("schemaVersion") != 1 or not isinstance(versions_index.get("tools"), dict):
+                versions_index = {"schemaVersion": 1, "tools": {}}
+            installed_pins = _read_json_dict(pins_path)
+
+            if rollback_path.is_file():
+                try:
+                    rollback_data = json.loads(rollback_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError) as exc:
+                    raise ChecksumMismatchError(f"Unreadable rollback-target.json: {exc}") from exc
+                overall_ok, status_payload = _apply_rollback_target(
+                    root, rollback_data, versions_index, installed_pins
+                )
+                _atomic_write_json(pins_path, installed_pins)
+                _atomic_write_json(status_path, status_payload)
+                return (0 if (overall_ok or best_effort) else 1), status_payload
+
+            tool_statuses: dict[str, Any] = {}
+            overall_ok = True
+            first_reason: str | None = None
+            sorted_tools = sorted(cli_tools)
+            for idx, tool in enumerate(sorted_tools):
+                pin = cli_tools[tool]
+                if pin is None:
+                    installed_pins.setdefault(tool, None)
+                    tool_statuses[tool] = {"version": _active_version_or_none(installed_pins, tool), "status": "ok"}
+                    continue
+                try:
+                    version, url, archive_sha256, bin_name = _validate_pin_spec(tool, pin)
+                    target_key = _version_key(version, archive_sha256)
+                    tool_index = versions_index["tools"].setdefault(tool, {})
+                    current_pin = installed_pins.get(tool)
+                    current_link = root / "current" / tool
+                    bin_link = root / "bin" / bin_name
+
+                    # 1. Active cache hit check.
+                    if (
+                        isinstance(current_pin, dict)
+                        and current_pin.get("version") == version
+                        and current_pin.get("archiveSha256") == archive_sha256
+                        and current_link.is_symlink()
+                        and current_link.resolve() == (root / "versions" / tool / target_key).resolve()
+                    ):
+                        verified = _verify_cached_version(
+                            root,
+                            tool,
+                            version,
+                            archive_sha256,
+                            current_pin.get("installedContentSha256"),
+                            tool_index,
+                        )
+                        if verified is not None:
+                            if not (bin_link.is_symlink() and os.readlink(bin_link) == f"../current/{tool}/{bin_name}"):
+                                _atomic_symlink(f"../current/{tool}/{bin_name}", bin_link)
+                            tool_statuses[tool] = {"version": version, "status": "ok", "cached": True}
+                            continue
+
+                    # 2. Offline switch if already cached in versions/ + versions-index.json.
+                    cached = _verify_cached_version(root, tool, version, archive_sha256, None, tool_index)
+                    prev_key = None
+                    if isinstance(current_pin, dict) and current_pin.get("version") and current_pin.get("archiveSha256"):
+                        prev_key = _version_key(current_pin["version"], current_pin["archiveSha256"])
+
+                    if cached is not None:
+                        version_dir, content_sha = cached
+                        _atomic_symlink(f"../versions/{tool}/{target_key}", current_link)
+                        _atomic_symlink(f"../current/{tool}/{bin_name}", bin_link)
+                        installed_pins[tool] = {
+                            "version": version,
+                            "archiveSha256": archive_sha256,
+                            "installedContentSha256": content_sha,
+                            "activePath": str(version_dir),
+                        }
+                        _atomic_write_json(pins_path, installed_pins)
+                        _prune_old_versions(root, tool, versions_index, [target_key, prev_key or ""])
+                        _atomic_write_json(index_path, versions_index)
+                        tool_statuses[tool] = {"version": version, "status": "ok", "cached": True}
+                        continue
+
+                    # 3. Download, verify archiveSha256 BEFORE unpack, unpack, compute installedContentSha256.
+                    if clock() >= deadline:
+                        raise InitTimeoutError(f"CLI tools 45s budget exhausted before {tool}")
+                    tmp_dir = root / f".tmp.{tool}.{os.getpid()}"
+                    tmp_dir.mkdir(parents=True, exist_ok=True)
+                    try:
+                        archive_path = tmp_dir / "archive"
+                        download_fn(
+                            url,
+                            archive_path,
+                            connect_timeout=HTTP_CONNECT_TIMEOUT_SEC,
+                            deadline=deadline,
+                        )
+                        actual_archive_sha = _file_sha256(archive_path)
+                        if actual_archive_sha != archive_sha256:
+                            raise ChecksumMismatchError(
+                                f"Archive SHA-256 mismatch for {tool}: expected {archive_sha256}, got {actual_archive_sha}"
+                            )
+                        if clock() >= deadline:
+                            raise InitTimeoutError(f"CLI tools 45s budget exhausted before unpacking {tool}")
+                        unpacked_dir = tmp_dir / "unpacked"
+                        safe_extract(archive_path, unpacked_dir, tool, bin_name, url)
+                        content_sha = compute_installed_content_sha256(unpacked_dir)
+
+                        tool_versions_parent = root / "versions" / tool
+                        tool_versions_parent.mkdir(parents=True, exist_ok=True)
+                        dest_dir = tool_versions_parent / target_key
+                        if os.path.lexists(dest_dir):
+                            stale_dir = tmp_dir / "stale"
+                            os.replace(dest_dir, stale_dir)
+                        os.replace(unpacked_dir, dest_dir)
+                        _fsync_dir(tool_versions_parent)
+                    finally:
+                        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+                    installed_at = datetime.now(timezone.utc).isoformat()
+                    tool_index[target_key] = {
+                        "version": version,
+                        "archiveSha256": archive_sha256,
+                        "installedContentSha256": content_sha,
+                        "path": str(dest_dir),
+                        "binName": bin_name,
+                        "installedAt": installed_at,
+                    }
+                    _atomic_write_json(index_path, versions_index)
+                    _atomic_symlink(f"../versions/{tool}/{target_key}", current_link)
+                    _atomic_symlink(f"../current/{tool}/{bin_name}", bin_link)
+                    installed_pins[tool] = {
+                        "version": version,
+                        "archiveSha256": archive_sha256,
+                        "installedContentSha256": content_sha,
+                        "activePath": str(dest_dir),
+                    }
+                    _atomic_write_json(pins_path, installed_pins)
+                    _prune_old_versions(root, tool, versions_index, [target_key, prev_key or ""])
+                    _atomic_write_json(index_path, versions_index)
+                    tool_statuses[tool] = {"version": version, "status": "ok", "cached": False}
+
+                except (InitTimeoutError, ChecksumMismatchError, DownloadFailedError, OSError, ValueError) as exc:
+                    overall_ok = False
+                    reason = getattr(exc, "reason", "download_failed")
+                    first_reason = first_reason or reason
+                    if tool not in installed_pins:
+                        installed_pins[tool] = None
+                    tool_statuses[tool] = {
+                        "version": _active_version_or_none(installed_pins, tool),
+                        "status": "degraded",
+                        "reason": reason,
+                        "error": str(exc)[:200],
+                    }
+                    if isinstance(exc, InitTimeoutError):
+                        for rest_tool in sorted_tools[idx + 1 :]:
+                            if rest_tool not in installed_pins:
+                                installed_pins[rest_tool] = None
+                            tool_statuses[rest_tool] = {
+                                "version": _active_version_or_none(installed_pins, rest_tool),
+                                "status": "degraded",
+                                "reason": "init_timeout",
+                                "error": "CLI tools 45s budget exhausted",
+                            }
+                        break
+
+            _atomic_write_json(pins_path, installed_pins)
+            status_payload = {
+                "status": "ok" if overall_ok else "degraded",
+                "reason": None if overall_ok else (first_reason or "download_failed"),
+                "rollbackMode": False,
+                "tools": tool_statuses,
+            }
+            _atomic_write_json(status_path, status_payload)
+            return (0 if (overall_ok or best_effort) else 1), status_payload
+    except InitTimeoutError as exc:
+        installed_pins = _read_json_dict(pins_path)
+        tool_statuses = {
+            tool: {
+                "version": _active_version_or_none(installed_pins, tool),
+                "status": "degraded",
+                "reason": "init_timeout",
+                "error": str(exc)[:200],
+            }
+            for tool in sorted(cli_tools)
+        }
+        status_payload = {
+            "status": "degraded",
+            "reason": "init_timeout",
+            "rollbackMode": False,
+            "tools": tool_statuses,
+        }
+        _atomic_write_json(status_path, status_payload)
+        return (0 if best_effort else 1), status_payload
+    except ChecksumMismatchError as exc:
+        status_payload = {
+            "status": "degraded",
+            "reason": "checksum_mismatch",
+            "rollbackMode": True,
+            "tools": {},
+            "error": str(exc)[:200],
+        }
+        _atomic_write_json(status_path, status_payload)
+        return (0 if best_effort else 1), status_payload
+
+
+def _load_cli_tools_from_args(args: argparse.Namespace) -> tuple[dict[str, Any], bool]:
+    best_effort = args.best_effort
+    if args.pins_json is not None:
+        cli_tools = json.loads(args.pins_json) if args.pins_json.strip() else {}
+    elif args.profile is not None and args.profile.is_file():
+        profile = json.loads(args.profile.read_text(encoding="utf-8"))
+        cli_tools = profile.get("cliTools") or {}
+        if best_effort is None:
+            best_effort = bool(profile.get("cliToolsBestEffort", False))
+    else:
+        raw_env = os.environ.get("AGENTSEE_CLI_TOOLS_JSON", "")
+        cli_tools = json.loads(raw_env) if raw_env.strip() else {}
+    if best_effort is None:
+        best_effort = os.environ.get("AGENTSEE_CLI_TOOLS_BEST_EFFORT", "").lower() in ("1", "true", "yes")
+    if not isinstance(cli_tools, dict):
+        raise ValueError("cliTools must be a JSON object")
+    return cli_tools, bool(best_effort)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--root",
+        type=Path,
+        default=Path(os.environ.get("AGENTSEE_CLI_TOOLS_ROOT", str(DEFAULT_ROOT))),
+    )
+    parser.add_argument(
+        "--profile",
+        type=Path,
+        default=Path(os.environ.get("AGENTSEE_WORKER_RUNTIME_PROFILE_PATH", str(DEFAULT_PROFILE_PATH))),
+    )
+    parser.add_argument("--pins-json", default=None)
+    parser.add_argument("--best-effort", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--budget-sec", type=float, default=CLI_TOOLS_INIT_BUDGET_SEC)
+    args = parser.parse_args(argv)
+    cli_tools, best_effort = _load_cli_tools_from_args(args)
+    code, status = bootstrap(args.root, cli_tools, best_effort=best_effort, budget_sec=args.budget_sec)
+    print(json.dumps(status, sort_keys=True))
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,4 +1,4 @@
-"""Private publication authority and the immutable Hermes source identity stay separate."""
+"""Public publication authority, clean image guardrails, and immutable Hermes source identity."""
 import json
 import os
 from pathlib import Path
@@ -16,11 +16,11 @@ class PublicationTests(unittest.TestCase):
         environment.start()
         self.addCleanup(environment.stop)
 
-    def test_visibility_never_substitutes_for_repository_ownership(self):
+    def test_visibility_must_be_public_and_repository_ownership_is_enforced(self):
         for visibility in ("public", "private", "internal"):
-            value = {"id": 16663531, "name": "agentsee-hermes-runtime", "owner": {"login": "agentready-tech"},
+            value = {"id": 16663531, "name": "agentsee-worker-hermes", "owner": {"login": "agentready-tech"},
                 "visibility": visibility, "repository": {"full_name": publish.PUBLISHER_REPOSITORY}}
-            if visibility == "private":
+            if visibility == "public":
                 self.assertEqual(publish.registration(value)["packageVisibility"], visibility)
             else:
                 with self.assertRaises(ValueError):
@@ -30,14 +30,14 @@ class PublicationTests(unittest.TestCase):
                     publish.registration({**value, "repository": repository})
         with self.assertRaises(ValueError):
             publish.registration({"repository": {"full_name": "agentready-tech/hermes-agent"}})
-        observed = {"id": 16663531, "name": "agentsee-hermes-runtime", "owner": {"login": "agentready-tech"},
-                    "visibility": "private", "repository": None}
+        observed = {"id": 16663531, "name": "agentsee-worker-hermes", "owner": {"login": "agentready-tech"},
+                    "visibility": "public", "repository": None}
         self.assertFalse(publish.registration(observed)['packageRepositoryAssociationAvailable'])
 
     def test_published_manifest_uses_the_same_package_before_and_after_push(self):
-        package = {"id": 16663531, "name": "agentsee-hermes-runtime", "owner": {"login": "agentready-tech"},
-            "visibility": "private", "repository": {"full_name": publish.PUBLISHER_REPOSITORY}}
-        path = "orgs/agentready-tech/packages/container/agentsee-hermes-runtime"
+        package = {"id": 16663531, "name": "agentsee-worker-hermes", "owner": {"login": "agentready-tech"},
+            "visibility": "public", "repository": {"full_name": publish.PUBLISHER_REPOSITORY}}
+        path = "orgs/agentready-tech/packages/container/agentsee-worker-hermes"
         digest = "sha256:" + "a" * 64
         calls = []
 
@@ -65,10 +65,23 @@ class PublicationTests(unittest.TestCase):
                 patch.object(publish.subprocess, "run", side_effect=lookup):
             image, facts = publish.publish(publish.IMAGE + ":2026.11.7.1")
         self.assertEqual(image, publish.IMAGE + "@" + digest)
-        self.assertEqual(facts["packageVisibility"], "private")
+        self.assertEqual(facts["packageVisibility"], "public")
         self.assertEqual(facts["sourceRepository"], publish.SOURCE_REPOSITORY)
         self.assertEqual(facts["packagePublisherRepository"], publish.PUBLISHER_REPOSITORY)
         self.assertIn(["gh", "api", path], calls)
+
+    def test_clean_image_probe_rejects_bundled_claude_regular_agy_or_registry_images(self):
+        proof_ok = json.dumps({"cleanPublicImageVerified": True, "agySymlinkTarget": publish.AGY_SYMLINK_TARGET}).encode()
+        with patch.object(publish, "run", return_value=proof_ok) as runner:
+            result = publish.verify_clean_image_layers("fixture/image:1")
+        self.assertTrue(result["cleanPublicImageVerified"])
+        cmd = runner.call_args.args[0]
+        self.assertIn("--network", cmd)
+        self.assertIn("/usr/local/bin/claude", cmd[-1])
+        self.assertIn("registry-images.json", cmd[-1])
+        with patch.object(publish, "run", return_value=json.dumps({"cleanPublicImageVerified": True, "agySymlinkTarget": "/wrong"}).encode()):
+            with self.assertRaisesRegex(ValueError, "Clean public image verification failed"):
+                publish.verify_clean_image_layers("fixture/image:1")
 
     def test_registry_failure_is_checked_before_source_export_and_build(self):
         with tempfile.TemporaryDirectory() as directory, \
