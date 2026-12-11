@@ -217,32 +217,85 @@ class ParkUnparkProfileTests(unittest.IsolatedAsyncioTestCase):
             await server.stop()
 
     async def test_park_refuses_to_confirm_when_turn_retains_ownership(self) -> None:
+        from types import SimpleNamespace
+        from gateway.session_authorities import SessionAuthorities
+
         alpha = _mkprofile(self.home, "alpha", "TELEGRAM_BOT_TOKEN=alpha-tok\n")
         runner = self._make_runner()
-        authorities = MagicMock()
-        authorities.for_home.side_effect = lambda h: MagicMock() if Path(h) == alpha else None
+        authorities = SessionAuthorities(self.home, multiplexed=True)
+        launch_auth = SimpleNamespace(
+            profile_id=str(self.home.resolve()),
+            runner=runner,
+            retiring=False,
+            retired=False,
+            sessions={},
+            adopted={},
+            pending_stops={},
+            native_waiters={},
+            waiters={},
+        )
+        alpha_auth = SimpleNamespace(
+            profile_id=str(alpha.resolve()),
+            runner=runner,
+            retiring=False,
+            retired=False,
+            sessions={},
+            adopted={},
+            pending_stops={},
+            native_waiters={},
+            waiters={},
+        )
+        authorities.add(self.home, launch_auth, name="default")
+        authorities.add(alpha, alpha_auth, name="alpha")
         runner.session_authorities = authorities
         await runner._start_secondary_profile_adapters()
 
         park_handler = park_profile_verb(runner)
-        with patch("gateway.run_runtime.unserve_profile_runtime", return_value=False), \
-                patch("gateway.run_runtime.release_profile_home"):
+        turn_busy = True
+        unserve_calls = 0
+        released: list[Path] = []
+
+        async def _fake_join(_authority, _timeout):
+            nonlocal unserve_calls
+            unserve_calls += 1
+            if turn_busy:
+                raise TimeoutError("turn still running")
+
+        with patch("gateway.session_runtime_workers.stop_authority_work"), \
+                patch("gateway.session_runtime_workers.join_authority_work", side_effect=_fake_join), \
+                patch("gateway.session_cron.unbind_owner"), \
+                patch("gateway.run_runtime._publish_served_set"), \
+                patch("gateway.run_runtime.release_profile_home", side_effect=lambda _r, h: released.append(Path(h))):
+            # 1. Initial park fails to settle while turn runs; ownership stays in SessionAuthorities.
             res = await asyncio.to_thread(park_handler, {"name": "alpha"})
-        self.assertTrue(res["ownership_retained"])
-        self.assertIn("ownership retained", res["error"])
-        self.assertNotIn("parked", res)
+            self.assertTrue(res["ownership_retained"])
+            self.assertIn("ownership retained", res["error"])
+            self.assertNotIn("parked", res)
+            self.assertIsNotNone(authorities.for_home(alpha))
+            self.assertEqual(released, [])
 
-        # Retry while ownership is still held must NOT claim already_parked.
-        retry = await asyncio.to_thread(park_handler, {"name": "alpha"})
-        self.assertTrue(retry["ownership_retained"])
-        self.assertNotIn("parked", retry)
+            # 2. Retry while writer still busy triggers teardown again and still refuses confirmation.
+            retry_busy = await asyncio.to_thread(park_handler, {"name": "alpha"})
+            self.assertTrue(retry_busy["ownership_retained"])
+            self.assertNotIn("parked", retry_busy)
+            self.assertEqual(unserve_calls, 2)
+            self.assertIsNotNone(authorities.for_home(alpha))
+            self.assertEqual(released, [])
 
-        # Once ownership clears, retry reports clean parked state.
-        authorities.for_home.side_effect = None
-        authorities.for_home.return_value = None
-        cleared = await asyncio.to_thread(park_handler, {"name": "alpha"})
-        self.assertEqual(cleared["parked"], "alpha")
-        self.assertTrue(cleared["already_parked"])
+            # 3. Once writer finishes (WITHOUT manual registry mutation), retry completes teardown!
+            turn_busy = False
+            finished = await asyncio.to_thread(park_handler, {"name": "alpha"})
+            self.assertEqual(finished["parked"], "alpha")
+            self.assertFalse(finished["already_parked"])
+            self.assertEqual(unserve_calls, 3)
+            self.assertIsNone(authorities.for_home(alpha))
+            self.assertEqual([p.resolve() for p in released], [alpha.resolve()])
+
+            # 4. Subsequent park after clean teardown is idempotent.
+            already = await asyncio.to_thread(park_handler, {"name": "alpha"})
+            self.assertEqual(already["parked"], "alpha")
+            self.assertTrue(already["already_parked"])
+            self.assertEqual(unserve_calls, 3)
 
 
 if __name__ == "__main__":

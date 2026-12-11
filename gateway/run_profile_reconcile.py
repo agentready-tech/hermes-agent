@@ -494,11 +494,15 @@ def _park_unpark_verb(runner, *, park: bool):
                 if name not in known:
                     authorities = getattr(runner, "session_authorities", None)
                     if authorities is not None and authorities.for_home(profile_home) is not None:
-                        return {
-                            "error": f"profile '{name}' teardown incomplete: ownership retained",
-                            "ownership_retained": True,
-                            "served_profiles": runner.served_profile_names(),
-                        }
+                        retired = await runner._unserve_profile(name, profile_home)
+                        runner._record_served_profiles(active, list(known.items()))
+                        if not retired or authorities.for_home(profile_home) is not None:
+                            return {
+                                "error": f"profile '{name}' teardown incomplete: ownership retained",
+                                "ownership_retained": True,
+                                "served_profiles": runner.served_profile_names(),
+                            }
+                        return {"parked": name, "already_parked": False, "served_profiles": runner.served_profile_names()}
                     return {"parked": name, "already_parked": True, "served_profiles": runner.served_profile_names()}
                 retired = await runner._unserve_profile(name, known.pop(name))
                 runner._record_served_profiles(active, list(known.items()))
