@@ -216,6 +216,34 @@ class ParkUnparkProfileTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await server.stop()
 
+    async def test_park_refuses_to_confirm_when_turn_retains_ownership(self) -> None:
+        alpha = _mkprofile(self.home, "alpha", "TELEGRAM_BOT_TOKEN=alpha-tok\n")
+        runner = self._make_runner()
+        authorities = MagicMock()
+        authorities.for_home.side_effect = lambda h: MagicMock() if Path(h) == alpha else None
+        runner.session_authorities = authorities
+        await runner._start_secondary_profile_adapters()
+
+        park_handler = park_profile_verb(runner)
+        with patch("gateway.run_runtime.unserve_profile_runtime", return_value=False), \
+                patch("gateway.run_runtime.release_profile_home"):
+            res = await asyncio.to_thread(park_handler, {"name": "alpha"})
+        self.assertTrue(res["ownership_retained"])
+        self.assertIn("ownership retained", res["error"])
+        self.assertNotIn("parked", res)
+
+        # Retry while ownership is still held must NOT claim already_parked.
+        retry = await asyncio.to_thread(park_handler, {"name": "alpha"})
+        self.assertTrue(retry["ownership_retained"])
+        self.assertNotIn("parked", retry)
+
+        # Once ownership clears, retry reports clean parked state.
+        authorities.for_home.side_effect = None
+        authorities.for_home.return_value = None
+        cleared = await asyncio.to_thread(park_handler, {"name": "alpha"})
+        self.assertEqual(cleared["parked"], "alpha")
+        self.assertTrue(cleared["already_parked"])
+
 
 if __name__ == "__main__":
     unittest.main()

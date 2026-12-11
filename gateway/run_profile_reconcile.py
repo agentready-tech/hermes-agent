@@ -321,7 +321,7 @@ class GatewayProfileReconcileMixin:
             except Exception:
                 logger.warning("MCP tool discovery failed for profile '%s'", profile_name, exc_info=True)
 
-    async def _unserve_profile(self, name: str, home: Path) -> None:
+    async def _unserve_profile(self, name: str, home: Path) -> bool:
         """Stop and unroute one profile: cancel its reconnects, tear down its adapters, drop its
         bookkeeping and release this process's handles into its home so the deleter's rmtree succeeds.
         The releasing process is not always the deleter (#130244): under multiplexing THIS gateway
@@ -371,7 +371,7 @@ class GatewayProfileReconcileMixin:
                 # served set (ingress is gone above) but keeps its reservation and store handles until
                 # this process exits. Raising here aborted the reconcile for every other profile.
                 logger.error("[MULTIPLEX] Profile '%s' unrouted, but a turn outlived its Stop; ownership retained", name)
-                return
+                return False
             # The reservation (gateway.lock) is released LAST: a deleter waiting on it may rmtree the
             # home as soon as it goes, so every handle this process holds there must close first.
             try:
@@ -404,6 +404,7 @@ class GatewayProfileReconcileMixin:
             finally:
                 release_profile_home(self, home)
             logger.info("[MULTIPLEX] Profile '%s' unserved — %d adapter(s) stopped and unrouted", name, len(adapters))
+            return True
 
 
 def _profile_lifecycle_verb(runner, *, serve: bool):
@@ -491,9 +492,22 @@ def _park_unpark_verb(runner, *, park: bool):
                 finally:
                     os.close(fd)
                 if name not in known:
+                    authorities = getattr(runner, "session_authorities", None)
+                    if authorities is not None and authorities.for_home(profile_home) is not None:
+                        return {
+                            "error": f"profile '{name}' teardown incomplete: ownership retained",
+                            "ownership_retained": True,
+                            "served_profiles": runner.served_profile_names(),
+                        }
                     return {"parked": name, "already_parked": True, "served_profiles": runner.served_profile_names()}
-                await runner._unserve_profile(name, known.pop(name))
+                retired = await runner._unserve_profile(name, known.pop(name))
                 runner._record_served_profiles(active, list(known.items()))
+                if not retired:
+                    return {
+                        "error": f"profile '{name}' teardown incomplete: ownership retained",
+                        "ownership_retained": True,
+                        "served_profiles": runner.served_profile_names(),
+                    }
                 return {"parked": name, "already_parked": False, "served_profiles": runner.served_profile_names()}
             marker.unlink(missing_ok=True)
             if parked_marker_path(profile_home).exists():
