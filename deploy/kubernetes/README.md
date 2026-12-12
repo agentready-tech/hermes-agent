@@ -204,17 +204,11 @@ Expected root-owned bundle on that worker (0700 parent):
 ```text
 /srv/agentsee/mike/
   home/                         # cold copy of complete /root/.hermes
-  external/ssh/
-    config
-    known_hosts_gitlab
-    slotegrator_gitlab_ed25519
 ```
 
-Keep all UIDs, modes, symlinks, ACLs and xattrs. The three SSH files are the
-current external binds of both live containers; inventory again before cutover
-and add any newly introduced external binds. Do not copy arbitrary host dirs.
+Keep all UIDs, modes, symlinks, ACLs and xattrs. Do not copy arbitrary host dirs.
 Hermes mounts the complete home; sandbox receives only the **existing** selected
-subdirectories and the three read-only GitLab files. In particular:
+subdirectories. In particular:
 
 * `sandboxes/docker/default/home` → `/root`;
 * `sandboxes/docker/default/desktop-home` → `/home/pn`, including Chromium profile
@@ -376,9 +370,8 @@ plugin for its device test; absent optional prerequisites are reported as skips.
 
 ## New agentsee tenants
 
-Panel provisioning uses this renderer with `external_ssh=False` (CLI:
-`--no-external-ssh`). This removes all three migration-only owner SSH mounts;
-the default remains enabled for compatibility with the existing migration plan.
+Panel provisioning uses this renderer to produce clean, isolated tenant plans without
+any owner-specific mounts or hardcoded external SSH keys.
 The caller supplies a fresh home, credentials and a clean sandbox image. Never
 seed another customer from an existing agent's home or private container image.
 

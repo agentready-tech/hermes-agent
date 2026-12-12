@@ -51,6 +51,7 @@ _FORBIDDEN_TEXT_MARKERS = (
     b"agentsee-mike",
     b"registry-images.json",
     b"inert-agy",
+    b"slotegrator",
 )
 
 

@@ -52,6 +52,24 @@ def _validated_api_cidrs(cidrs):
     return tuple(validated)
 
 
+_HOSTNAME_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
+)
+
+
+def _validated_panel_hosts(hosts):
+    validated = []
+    for raw in hosts or ():
+        if not isinstance(raw, str):
+            raise ValueError("Invalid panel host")
+        host = raw.strip().lower()
+        if len(host) > 253 or not _HOSTNAME_RE.fullmatch(host):
+            raise ValueError(f"Invalid panel host: {raw!r}")
+        if host not in validated:
+            validated.append(host)
+    return tuple(validated)
+
+
 def render(
     *,
     client,
@@ -62,8 +80,8 @@ def render(
     sandbox_image,
     panel_ip=None,
     vpn=False,
-    external_ssh=True,
     use_host_aliases=True,
+    panel_hosts=(),
     in_cluster_api=False,
     kubernetes_api_cidrs=(),
     image_pull_secret=None,
@@ -81,6 +99,7 @@ def render(
     if sandbox_update_strategy not in ("OnDelete", "RollingUpdate"):
         raise ValueError("sandbox_update_strategy must be OnDelete or RollingUpdate")
     api_cidrs = _validated_api_cidrs(kubernetes_api_cidrs)
+    hosts = _validated_panel_hosts(panel_hosts)
     if panel_ip is None:
         if use_host_aliases or not in_cluster_api:
             raise ValueError("panel_ip is required when use_host_aliases or non-in-cluster API is used")
@@ -88,10 +107,10 @@ def render(
             raise ValueError("kubernetes_api_cidrs is required when in_cluster_api is used without panel_ip")
     else:
         ipaddress.IPv4Address(panel_ip)
+    if use_host_aliases and not hosts:
+        raise ValueError("panel_hosts is required when use_host_aliases is True")
     namespace = "agentsee-" + client
     base = "home/sandboxes/docker/default/"
-    ssh = [mount("external/ssh/" + p, "/root/.ssh/" + p, True)
-           for p in ("config", "known_hosts_gitlab", "slotegrator_gitlab_ed25519")] if external_ssh else []
     environment = {"HOME": "/root", "HERMES_HOME": home, "HERMES_WRITE_SAFE_ROOT": home,
                    # no-tmp: ok — runtime path INSIDE the Pod's explicit scratch volume.
                    "HERMES_ALLOW_ROOT_GATEWAY": "1", "XDG_RUNTIME_DIR": "/tmp/hermes-runtime"}
@@ -108,7 +127,7 @@ def render(
         "resources": {"requests": {"cpu": "100m", "memory": "512Mi"},
                       "limits": {"cpu": "2", "memory": "2Gi"}},
         # no-tmp: ok — remote Pod scratch volume, not the controller's filesystem.
-        "volumeMounts": [mount("home", home), *ssh, {"name": "tmp", "mountPath": "/tmp"},
+        "volumeMounts": [mount("home", home), {"name": "tmp", "mountPath": "/tmp"},
                          {"name": "kubectl-cache", "mountPath": "/root/.kube"},
                          {"name": "opt-data", "mountPath": "/opt/data"}],
     }, namespace)
@@ -118,12 +137,12 @@ def render(
         "automountServiceAccountToken": True,
     })
     if use_host_aliases:
-        hermes_pod_spec["hostAliases"] = [{"ip": panel_ip, "hostnames": ["agent-ready.tech"]}]
+        hermes_pod_spec["hostAliases"] = [{"ip": panel_ip, "hostnames": list(hosts)}]
     hermes_pod_spec["volumes"].append({"name": "kubectl-cache", "emptyDir": {"sizeLimit": "64Mi"}})
     hermes_pod_spec["volumes"].append({"name": "opt-data", "emptyDir": {"sizeLimit": "1Mi"}})
     mounts = [mount(base + "home", "/root"), mount(base + "desktop-home", "/home/pn"),
               mount(base + "desktop-machine-id", "/etc/machine-id", True),
-              mount(base + "workspace", "/workspace"), mount("home/workspace", home + "/workspace"), *ssh]
+              mount(base + "workspace", "/workspace"), mount("home/workspace", home + "/workspace")]
     mounts += [mount("home/" + p, home + "/" + p, True) for p in (
         "attachments", "composer-pastes", "images", "skills", "cache/audio", "cache/delegation",
         "cache/documents", "cache/generated", "cache/images", "cache/screenshots", "cache/spillover",
@@ -217,9 +236,9 @@ def main():
     for key in ("client", "worker", "root", "home", "hermes-image", "sandbox-image"):
         parser.add_argument("--" + key, required=True)
     parser.add_argument("--panel-ip", default=None)
+    parser.add_argument("--panel-host", action="append", default=[], dest="panel_hosts",
+                        help="Hostname(s) mapped to panel_ip when hostAliases are enabled")
     parser.add_argument("--vpn", action="store_true", help="NetBird + device-plugin TUN allocation (optional)")
-    parser.add_argument("--no-external-ssh", dest="external_ssh", action="store_false",
-                        help="New empty tenant: do not inherit migration-specific SSH files")
     parser.add_argument("--no-host-aliases", dest="use_host_aliases", action="store_false",
                         help="Do not inject panel_ip hostAliases (use DNS)")
     parser.add_argument("--in-cluster-api", dest="in_cluster_api", action="store_true",

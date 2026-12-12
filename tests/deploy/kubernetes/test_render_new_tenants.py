@@ -1,4 +1,6 @@
-"""New tenants omit the owner's migration-only SSH files and configure standalone/OnDelete options."""
+"""New tenants configure standalone/OnDelete options without owner SSH mounts or hardcoded panel domains."""
+
+import json
 
 import pytest
 
@@ -6,13 +8,23 @@ from deploy.kubernetes.render import render
 
 
 def plan(**options):
-    return render(client="new-tenant", worker="fixture-node", root="/srv/agentsee/agents/fixture",
-                  home="/root/.hermes", hermes_image="fixture/runtime@sha256:" + "1" * 64,
-                  sandbox_image="fixture/sandbox@sha256:" + "2" * 64, panel_ip="10.216.0.1", **options)
+    defaults = {"panel_hosts": ("panel.example.test",)}
+    defaults.update(options)
+    return render(
+        client="new-tenant",
+        worker="fixture-node",
+        root="/srv/agentsee/agents/fixture",
+        home="/root/.hermes",
+        hermes_image="fixture/runtime@sha256:" + "1" * 64,
+        sandbox_image="fixture/sandbox@sha256:" + "2" * 64,
+        panel_ip="10.216.0.1",
+        **defaults,
+    )
 
 
 def test_new_tenant_has_no_owner_ssh_mounts_and_starts_inactive():
-    workloads = [item for item in plan(external_ssh=False)["items"] if item["kind"] == "StatefulSet"]
+    rendered = plan()
+    workloads = [item for item in rendered["items"] if item["kind"] == "StatefulSet"]
     assert len(workloads) == 2
     for workload in workloads:
         assert workload["spec"]["replicas"] == 0
@@ -23,6 +35,21 @@ def test_new_tenant_has_no_owner_ssh_mounts_and_starts_inactive():
             assert not any(mount["mountPath"].startswith("/root/.ssh/") for mount in container["volumeMounts"])
     sandbox = next(item for item in workloads if item["metadata"]["name"] == "sandbox")
     assert sandbox["spec"]["updateStrategy"] == {"type": "OnDelete"}
+    serialized = json.dumps(rendered)
+    assert "slotegrator" not in serialized
+    assert "agent-ready.tech" not in serialized
+    assert "agent-see.ai" not in serialized
+    hermes = next(item for item in workloads if item["metadata"]["name"] == "hermes")
+    assert hermes["spec"]["template"]["spec"]["hostAliases"] == [
+        {"ip": "10.216.0.1", "hostnames": ["panel.example.test"]}
+    ]
+
+
+def test_panel_hosts_validation_for_host_aliases():
+    with pytest.raises(ValueError, match="panel_hosts"):
+        plan(panel_hosts=())
+    with pytest.raises(ValueError, match="Invalid panel host"):
+        plan(panel_hosts=("https://bad.example.com",))
 
 
 def test_standalone_in_cluster_api_without_host_aliases_and_optional_pull_secret():
@@ -34,7 +61,6 @@ def test_standalone_in_cluster_api_without_host_aliases_and_optional_pull_secret
             home="/root/.hermes",
             hermes_image="fixture/runtime@sha256:" + "1" * 64,
             sandbox_image="fixture/sandbox@sha256:" + "2" * 64,
-            external_ssh=False,
             use_host_aliases=False,
             in_cluster_api=True,
             image_pull_secret=None,
@@ -47,7 +73,6 @@ def test_standalone_in_cluster_api_without_host_aliases_and_optional_pull_secret
         home="/root/.hermes",
         hermes_image="fixture/runtime@sha256:" + "1" * 64,
         sandbox_image="fixture/sandbox@sha256:" + "2" * 64,
-        external_ssh=False,
         use_host_aliases=False,
         in_cluster_api=True,
         kubernetes_api_cidrs=("10.43.0.1/32", "192.168.10.5/32"),
@@ -73,12 +98,3 @@ def test_standalone_in_cluster_api_without_host_aliases_and_optional_pull_secret
     for item in with_secret["items"]:
         if item["kind"] == "StatefulSet":
             assert item["spec"]["template"]["spec"]["imagePullSecrets"] == [{"name": "agentsee-ghcr-pull"}]
-
-
-def test_migration_default_retains_readonly_owner_ssh_mounts():
-    workloads = [item for item in plan()["items"] if item["kind"] == "StatefulSet"]
-    for workload in workloads:
-        mounts = workload["spec"]["template"]["spec"]["containers"][0]["volumeMounts"]
-        ssh = [mount for mount in mounts if mount["mountPath"].startswith("/root/.ssh/")]
-        assert len(ssh) == 3
-        assert all(mount["readOnly"] is True for mount in ssh)
