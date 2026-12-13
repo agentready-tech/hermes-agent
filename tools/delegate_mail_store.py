@@ -63,14 +63,16 @@ def pending_mail_rows(conn, *, message_ids=None):
     conn.row_factory = sqlite3.Row
     exact = f" AND m.message_id IN ({','.join('?' for _ in message_ids)})" if message_ids is not None else ""
     rows = conn.execute(
-        f"SELECT m.* FROM delegation_mail m "
-        f"WHERE m.delivered_at IS NULL AND COALESCE(m.kind, 'message') != 'child_goal'{exact} ORDER BY m.rowid",
+        f"SELECT m.*,p.assignment_id AS recipient_assignment FROM delegation_mail m "
+        f"LEFT JOIN delegated_projects p ON p.session_id=m.target_session_id "
+        f"WHERE m.delivered_at IS NULL AND COALESCE(p.archived,0)=0 "
+        f"AND COALESCE(m.kind, 'message') != 'child_goal'{exact} ORDER BY m.rowid",
         message_ids or (),
     ).fetchall()
     result = []
     for row in rows:
         origin = json.loads(row["origin_json"] or "{}")
-        aid = origin.get("assignment_id")
+        aid = origin.get("assignment_id") or row["recipient_assignment"]
         if aid and _assignment_state(conn, aid) != "open":
             continue
         result.append(row)
@@ -221,7 +223,22 @@ class MailStore(ProjectStore):
     def send(self, recipient, content, event_id=None, *, kind="message", wake=True, assignment_id=None):
         envelope = self.prepare_send(recipient, content, event_id, kind=kind, wake=wake, assignment_id=assignment_id)
         with _transaction() as conn:
-            return write_mail_row(conn, envelope)
+            result = write_mail_row(conn, envelope)
+            if result["message_id"] != envelope["identity"]:
+                result["duplicate"] = True
+                return result
+            project = self.nodes.get(envelope["target"])
+            if kind != "message" or not project:
+                return result
+            # The worker's default assignment gates dispatch, but does not own unscoped mail.
+            aid = envelope["origin"].get("assignment_id") or project.get("assignment_id")
+            if aid:
+                row = conn.execute("SELECT status FROM assignments WHERE assignment_id=?", (aid,)).fetchone()
+                if not row or row[0] in ("done", "cancelled"):
+                    raise ValueError(f"Assignment {aid} is closed and cannot accept mail")
+                if row[0] in ("blocked", "paused"):
+                    result["pending_reason"] = "assignment_" + row[0]
+            return result
 
     def acknowledge_recorded(self):
         with _transaction() as conn:

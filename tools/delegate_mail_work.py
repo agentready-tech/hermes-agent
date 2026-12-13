@@ -29,15 +29,22 @@ def _below(store, target, ancestor):
     return False
 
 
-def mail_wake_attempts(conn, subagent_id, mail_id):
+def _wake_counts(conn, subagent_id, mail_id):
+    # Keep event keys unique across holds without spending delivery attempts on cancelled wakes.
     return conn.execute(
-        """SELECT COUNT(*) FROM delegated_project_messages
+        """SELECT COUNT(*), COUNT(*) FILTER (WHERE state!='cancelled' OR
+                  COALESCE(json_extract(result_json,'$.reason'),'') NOT IN ('assignment_blocked','assignment_paused'))
+           FROM delegated_project_messages
            WHERE subagent_id=?
              AND (json_extract(options_json, '$.agent_mail_id')=?
                   OR event_key=? OR event_key LIKE ? OR event_key LIKE ? OR event_key LIKE ?)""",
         (subagent_id, mail_id, f"mail-wake:{mail_id}", f"mail-wake:{mail_id}:retry:%",
          f"goal:%:mail-wake:{mail_id}", f"goal:%:mail-wake:{mail_id}:retry:%"),
-    ).fetchone()[0]
+    ).fetchone()
+
+
+def mail_wake_attempts(conn, subagent_id, mail_id):
+    return _wake_counts(conn, subagent_id, mail_id)[1]
 
 
 def ensure_mail_input(parent, projects, project, *, mail_id=None):
@@ -69,8 +76,8 @@ def ensure_mail_input(parent, projects, project, *, mail_id=None):
         from tools.async_delegation import _MAX_DELIVERY_ATTEMPTS
 
         with _transaction() as conn:
-            prior_attempts = mail_wake_attempts(conn, project["subagent_id"], first["message_id"])
-        if prior_attempts >= _MAX_DELIVERY_ATTEMPTS:
+            prior_attempts, attempts = _wake_counts(conn, project["subagent_id"], first["message_id"])
+        if attempts >= _MAX_DELIVERY_ATTEMPTS:
             return
         event_key = (f"mail-wake:{first['message_id']}" if prior_attempts == 0
                      else f"mail-wake:{first['message_id']}:retry:{prior_attempts}")
@@ -156,6 +163,7 @@ def recover_result_mail(parent, store, project):
         rows = conn.execute(
             "SELECT message_id,result_json FROM delegated_project_messages WHERE subagent_id=? "
             "AND state NOT IN ('pending','running') "
+            "AND NOT (state='cancelled' AND COALESCE(json_extract(options_json,'$.agent_mail_wake'),0)=1) "
             "AND json_extract(origin_json,'$.mail_results')=1 "
             "AND NOT EXISTS(SELECT 1 FROM delegation_mail WHERE event_key='result:' || delegated_project_messages.message_id)",
             (project["subagent_id"],),

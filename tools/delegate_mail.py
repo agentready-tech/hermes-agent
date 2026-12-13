@@ -13,7 +13,8 @@ def mail_action(actor, action, recipient=None, message=None, event_id=None, time
             return {"self_id": store.self_id, "parent_id": store.parent(store.self_id), "agents": store.peers()}
         if action == "message":
             result = store.send(recipient, message, event_id)
-            publish_pending_mail()
+            if not result.get("duplicate") and not result.get("pending_reason"):
+                publish_pending_mail()
             return result
         if not isinstance(timeout_seconds, (int, float)) or isinstance(timeout_seconds, bool) or not 0 <= timeout_seconds <= 60:
             raise ValueError("timeout_seconds must be a number from 0 to 60")
