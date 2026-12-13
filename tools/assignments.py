@@ -319,6 +319,10 @@ class AssignmentStore:
         cols = ", ".join(f"{k}=?" for k in updates)
         with _transaction() as conn:
             conn.execute(f"UPDATE assignments SET {cols} WHERE assignment_id=?", (*updates.values(), cid))
+            if status in {"blocked", "paused"}:
+                from tools.delegate_project_store import retire_mail_wakes
+
+                retire_mail_wakes(conn, assignment_id=cid)
             row = conn.execute(f"SELECT {', '.join(_COLUMNS)} FROM assignments WHERE assignment_id=?", (cid,)).fetchone()
         updated = _row_to_dict(row)
         if status == "paused" and current["status"] != "paused":
@@ -462,7 +466,7 @@ def _handle_update(agent: Any, store: AssignmentStore, args: dict[str, Any]) -> 
 
 
 def _recover_held_inputs(agent: Any, store: AssignmentStore, assignment_id: str) -> None:
-    """Start worker inputs the claim loop held while the assignment was paused or blocked.
+    """Start worker inputs and mail the claim loop held while the assignment was paused or blocked.
 
     Best effort: the status update is already committed, and inputs stay saved for the next
     turn's recovery. Like the turn-start recovery, inputs without a wake route run inline here."""
@@ -470,8 +474,11 @@ def _recover_held_inputs(agent: Any, store: AssignmentStore, assignment_id: str)
 
     try:
         rows = store.db._read_all(
-            "SELECT DISTINCT subagent_id FROM delegated_project_messages WHERE assignment_id=? AND state='pending'",
-            (assignment_id,),
+            "SELECT p.subagent_id FROM delegated_projects p JOIN delegation_mail m ON m.target_session_id=p.session_id "
+            "WHERE p.archived=0 AND m.delivered_at IS NULL "
+            "AND COALESCE(json_extract(m.origin_json,'$.assignment_id'),p.assignment_id)=? "
+            "UNION SELECT subagent_id FROM delegated_project_messages WHERE assignment_id=? AND state='pending'",
+            (assignment_id, assignment_id),
         )
         if rows:
             recover_project_work(agent, {row[0] for row in rows})

@@ -6,7 +6,7 @@ import sqlite3
 import time
 
 from tools.async_delegation import _owner_liveness
-from tools.delegate_project_store import _transaction, mail_wake_satisfied
+from tools.delegate_project_store import _transaction, mail_wake_satisfied, retire_mail_wakes
 
 
 def repair_legacy_completion_route(conn, event, payload):
@@ -53,6 +53,9 @@ def repair_legacy_completion_route(conn, event, payload):
 
 def publish_recovery_wakeups():
     from tools.delegate_mail import publish_pending_mail
+    # Quiet assignments never get a recovery event, so repair old rows before filtering.
+    with _transaction() as conn:
+        retire_mail_wakes(conn)
     mail_count = publish_pending_mail()
     alive = _owner_liveness()
     if alive is None:

@@ -28,10 +28,12 @@ def set_project_paused(conn, subagent_id, paused, archive):
     conn.execute("UPDATE delegated_projects SET paused=?,archived=MAX(archived,?),updated_at=? WHERE subagent_id=?",
                  (int(paused), int(archive), time.time(), subagent_id))
     if archive:
+        retire_mail_wakes(conn, subagent_id=subagent_id)
         conn.execute("UPDATE delegated_project_messages SET state='cancelled',completed_at=?,published=1 WHERE subagent_id=? AND state='pending'", (time.time(), subagent_id))
 
 
 def cancel_assignment_inputs(conn, assignment_id):
+    retire_mail_wakes(conn, assignment_id=assignment_id)
     conn.execute(
         """UPDATE delegated_project_messages SET state='cancelled',completed_at=?,published=1
            WHERE state='pending' AND assignment_id=?
@@ -65,6 +67,28 @@ def mail_wake_satisfied(conn, message):
                  WHERE value=mail.message_id))""",
         (mail_id, message['message_id']),
     ).fetchone())
+
+
+def retire_mail_wakes(conn, *, subagent_id=None, assignment_id=None):
+    """Cancel only unclaimed mailbox dispatches. The receipt remains the source of truth."""
+    rows = conn.execute(
+        """SELECT m.message_id,p.archived,a.status FROM delegated_project_messages m
+           JOIN delegated_projects p USING(subagent_id)
+           LEFT JOIN assignments a ON a.assignment_id=COALESCE(
+               m.assignment_id,json_extract(m.origin_json,'$.assignment_id'),p.assignment_id)
+           WHERE m.state='pending' AND m.owner_pid IS NULL
+             AND json_extract(m.options_json,'$.agent_mail_wake')=1
+             AND (p.archived=1 OR a.status IN ('blocked','paused','done','cancelled'))
+             AND (? IS NULL OR m.subagent_id=?) AND (? IS NULL OR a.assignment_id=?)""",
+        (subagent_id, subagent_id, assignment_id, assignment_id),
+    ).fetchall()
+    for mid, archived, status in rows:
+        reason = "project_archived" if archived else f"assignment_{status}"
+        result = {"status": "cancelled", "reason": reason, "summary": f"Mailbox wake cancelled: {reason}"}
+        conn.execute(
+            "UPDATE delegated_project_messages SET state='cancelled',completed_at=?,published=1,"
+            "claim_token=NULL,result_json=? WHERE message_id=?", (time.time(), json.dumps(result), mid),
+        )
 
 
 def _assignment_state(conn, assignment_id):
@@ -203,12 +227,17 @@ class ProjectStore:
         message_id = "project-msg-" + uuid.uuid4().hex
         aid = assignment_id or project.get("assignment_id")
         with _transaction() as conn:
-            saved = conn.execute("SELECT archived FROM delegated_projects WHERE subagent_id=?",
+            saved = conn.execute("SELECT archived,paused,assignment_id FROM delegated_projects WHERE subagent_id=?",
                                  (project["subagent_id"],)).fetchone()
             if not saved:
                 raise ValueError("Unknown project subagent")
             if saved[0]:
                 raise ValueError("Project is archived")
+            if options and options.get("agent_mail_wake"):
+                # The assignment can change after mailbox selection. Fence the insert under BEGIN IMMEDIATE.
+                aid = aid or saved[2]
+                if saved[1] or _assignment_state(conn, aid) != "open":
+                    return None
             if aid and not project.get("assignment_id"):
                 conn.execute("UPDATE delegated_projects SET assignment_id=? WHERE subagent_id=? AND assignment_id IS NULL",
                              (aid, project["subagent_id"]))
@@ -227,6 +256,7 @@ class ProjectStore:
         from gateway.status import get_process_start_time
         alive = _owner_liveness()
         with _transaction() as conn:
+            retire_mail_wakes(conn, subagent_id=project["subagent_id"])
             state = conn.execute("SELECT archived,paused FROM delegated_projects WHERE subagent_id=?", (project["subagent_id"],)).fetchone()
             if not state or state[0] or state[1]:
                 return None
@@ -295,6 +325,8 @@ class ProjectStore:
     def release(self, message):
         with _transaction() as conn:
             conn.execute("UPDATE delegated_project_messages SET state='pending',owner_pid=NULL,claim_token=NULL WHERE message_id=? AND claim_token=?", (message["message_id"], message["claim_token"]))
+            if json.loads(message["options_json"]).get("agent_mail_wake"):
+                retire_mail_wakes(conn, subagent_id=message["subagent_id"])
 
     def committed_result(self, project, message):
         # The native loop persists assistant text before returning to the delegation worker.
