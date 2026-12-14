@@ -50,12 +50,13 @@ def remaining_exec_time(limit: float) -> float:
 def client_environment() -> dict[str, str]:
     """Keep the exec client's transport selection without exposing Hermes secrets.
 
-    These values belong to docker/ssh on the gateway, never the remote tool's env.
+    These values belong to the exec client on the gateway, never the remote tool's env.
     Dropping DOCKER_HOST would bypass a configured sandbox socket and use the default daemon.
     """
     keys = ("PATH", "HOME", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "DOCKER_API_VERSION",
             "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH", "SSH_AUTH_SOCK", "KUBECONFIG",
-            "KUBERNETES_SERVICE_HOST", "KUBERNETES_SERVICE_PORT", "KUBERNETES_SERVICE_PORT_HTTPS")
+            "KUBERNETES_SERVICE_HOST", "KUBERNETES_SERVICE_PORT", "KUBERNETES_SERVICE_PORT_HTTPS",
+            "AGENTSEE_EXTRA_ALLOWED_NAMESPACES")
     return {key: os.environ[key] for key in keys if key in os.environ}
 
 
