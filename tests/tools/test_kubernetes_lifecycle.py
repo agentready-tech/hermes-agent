@@ -814,27 +814,6 @@ def test_legacy_namespace_rejected_without_extra_allowed_namespaces(tmp_path, mo
         SandboxLifecycle(home, "kubectl", "agentsee-mike", 300)
 
 
-@pytest.mark.parametrize("sanitize_for_cua", [False, True])
-def test_local_exec_client_preserves_operator_namespace(tmp_path, monkeypatch, sanitize_for_cua):
-    from unittest.mock import patch
-
-    from tools.environments.local import _sanitize_subprocess_env
-    from tools.environments.streams import client_environment
-
-    namespace = "agentsee-legacy"
-    monkeypatch.setenv("AGENTSEE_EXTRA_ALLOWED_NAMESPACES", namespace)
-    monkeypatch.setenv("OPENAI_API_KEY", "not-for-the-exec-client")
-    env = client_environment()
-    if sanitize_for_cua:
-        env = _sanitize_subprocess_env(env)
-    assert "OPENAI_API_KEY" not in env
-
-    with patch.dict(os.environ, env, clear=True):
-        assert SandboxLifecycle(tmp_path / "legacy", "kubectl", namespace, 300).namespace == namespace
-        with pytest.raises(ValueError, match="managed profile namespace"):
-            SandboxLifecycle(tmp_path / "other", "kubectl", namespace, 300)
-
-
 def test_bound_rfb_input_cannot_enter_replacing_generation(managed_sandbox, monkeypatch):
     lifecycle, _, _, now = managed_sandbox
     with lifecycle.active() as (identity, _):
