@@ -73,7 +73,13 @@ async def multiplex_probe(runner, authority, primary, state, mode, peer):
                 runner.config.profile_routes = [route]
                 adapter.config.token = old_token
                 (transport / '.env').write_text('TELEGRAM_ALLOWED_USERS=fixture-user\nOPENAI_API_KEY=transport-decoy-key\n')
-        result = await authority.recover_native_sessions([(sid, source, adapter)])
+            from unittest.mock import patch
+            from gateway.run_runtime import recover_gateway_native_sessions
+            # Let startup reconstruct the receiving bot from the persisted runtime route.
+            with patch('gateway.session_hosted_service.ensure_hosted_service'):
+                result = await recover_gateway_native_sessions(runner)
+        else:
+            result = await authority.recover_native_sessions([(sid, source, adapter)])
         assert result[sid] == 'ready', result
         await authority.sessions[sid].task
         assert all(row['status'] == 'terminal' and row['outcome'] == 'completed' for row in rows(sid)), rows(sid)
@@ -132,6 +138,7 @@ async def multiplex_probe(runner, authority, primary, state, mode, peer):
         assert all(row['outcome'] == 'completed' for row in rows(entry.session_id))
         assert worker_scopes == [(str(state), 'runtime-fixture-key')] * 2 + [(str(state), 'runtime-fresh-key')], worker_scopes
     if mode == 'capture':
+        assert entry.transport_profile == 'transport', entry
         # A queued storage fixture derived from the actual committed callback envelope.
         # This is restart reauthorization evidence, not a native post-ACK kill claim.
         payload = deepcopy(committed[0]['payload'])

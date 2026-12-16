@@ -405,9 +405,21 @@ async def recover_gateway_native_sessions(runner):
             await recover_webhook_finalizations(authority)
             pending = {row['target_session_id'] for row in authority.db._read_all(
                 "SELECT DISTINCT target_session_id FROM session_admissions WHERE status IN ('queued','unknown')")}
-            bindings = [(owner, entry.origin, runner._adapter_for_source(entry.origin))
-                        for entry in runner.session_store.list_sessions() if entry.origin is not None
-                        for owner in [authority.logical_owner(entry.session_id)] if owner in pending]
+            if not pending:
+                continue
+            # Session IDs and compression lineages are local to a runtime profile.
+            # The receiving bot can belong to a different profile.
+            registry = getattr(runner, 'session_authorities', None)
+            profile = registry.profile_name(authority) if registry is not None else None
+            store = runner.session_store
+            bindings = []
+            for entry in store.list_sessions():
+                if entry.origin is None or store._named_profile_for_key(entry.session_key) != profile:
+                    continue
+                owner = authority.logical_owner(entry.session_id)
+                if owner in pending:
+                    source = runner._restored_source(entry)
+                    bindings.append((owner, source, runner._adapter_for_source(source)))
             outcome = await authority.recover_native_sessions(bindings)
         for sid, verdict in outcome.items():
             logger.info('Native session startup recovery %s (%s): %s', sid, authority.profile_id, verdict)
