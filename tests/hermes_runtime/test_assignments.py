@@ -854,3 +854,104 @@ def test_shared_worker_resumes_mail_for_its_explicit_assignment(worker, monkeypa
     assert len(delivered) == 1 and "For the other task" in delivered[0]
     with AssignmentStore(actor) as store:
         assert store.get(default)["status"] == "blocked"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("interim", "streaming"), [(False, False), (True, False), (True, True)])
+async def test_assignment_update_then_silence_keeps_report_for_telegram_and_panel(
+    main_home, monkeypatch, interim, streaming,
+):
+    import asyncio
+
+    from gateway import delivery_ledger
+    from gateway.config import Platform
+    from gateway.platforms.event import MessageEvent
+    from gateway.run import GatewayRunner
+    from gateway.session_authority import initialize_session_authority
+    from openai.types.chat import ChatCompletion
+    from hermes_runtime.adapters.main_history import history_page
+    from run_agent import AIAgent
+    from tests.hermes_runtime.test_busy_telegram_replies import _Telegram
+    from tests.waiting import async_wait_until
+
+    home, db = main_home
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture")
+    monkeypatch.setenv("TELEGRAM_ALLOWED_USERS", "42")
+    monkeypatch.setattr(delivery_ledger, "_db_path", lambda: home / "state.db")
+    (home / "config.yaml").write_text(json.dumps({
+        "gateway": {"multiplex_profiles": False},
+        "model": {"provider": "custom", "default": "gpt-4.1", "base_url": "http://127.0.0.1:9/v1"},
+        "terminal": {"backend": "local", "cwd": str(home)}, "compression": {"enabled": False},
+        "streaming": {"enabled": streaming}, "auxiliary": {"title_generation": {"enabled": False}},
+        "display": {"interim_assistant_messages": interim},
+    }))
+    runner = GatewayRunner()
+    authority = await initialize_session_authority(runner, profile_id=str(home), instance_id="assignment", db=db)
+    adapter = _Telegram()
+    adapter.gateway_runner = runner
+    runner.adapters[Platform.TELEGRAM] = adapter
+    runner._wire_adapter_handlers(adapter)
+    source = adapter.build_source(chat_id="42", chat_type="dm", user_id="42")
+    first = MessageEvent(text="Review the build", source=source, message_id="101")
+    with AssignmentStore(_actor(db)) as store:
+        aid = store.open(title="Check build", goal="Compare build inputs")["assignment_id"]
+
+    report = "Build inputs match. The remaining check needs access to the builder."
+    update = {"action": "assignment", "op": "update", "assignment_id": aid, "status": "blocked",
+              "stage": "Compared inputs", "blocker": "Missing access", "unblock": "Grant access"}
+    responses = iter([
+        {"content": "Started."},
+        {"content": report},
+        {"content": None, "tool_calls": [{"id": "update", "type": "function",
+            "function": {"name": "delegate_task", "arguments": json.dumps(update)}}]},
+        {"content": "NO_REPLY"},
+        {"content": "NO_REPLY"},
+    ])
+
+    def model(*args, **kwargs):
+        message = {"role": "assistant", **next(responses)}
+        reason = "tool_calls" if message.get("tool_calls") else "stop"
+        return ChatCompletion(id="fixture", object="chat.completion", created=1, model="gpt-4.1",
+            choices=[{"index": 0, "message": message, "finish_reason": reason}],
+            usage={"prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110})
+
+    monkeypatch.setattr(AIAgent, "_interruptible_api_call", model)
+    monkeypatch.setattr(AIAgent, "_interruptible_streaming_api_call", model)
+    await adapter.handle_message(first)
+    live = authority.sessions[HOME_SESSION_ID]
+    await async_wait_until(lambda: adapter.replies and live.task.done(), timeout=15, what="initial reply")
+    adapter.replies.clear()
+    wake = "[AgentReady event]\n" + json.dumps({"metadata": {"assignment_id": aid}}) + "\nWorker finished"
+    event = MessageEvent(text=wake, source=source, internal=True, metadata={
+        "gateway_session_key": adapter._event_session_key(first), "gateway_session_id": HOME_SESSION_ID})
+    await authority.admit_automation(adapter, event, json.dumps(["async_delegation", "fixture", ""]))
+    await asyncio.wait_for(live.task, timeout=15)
+    with AssignmentStore(_actor(db)) as store:
+        assert store.get(aid)["status"] == "blocked"
+    assert [reply[1] for reply in adapter.replies] == [report]
+    # A later quiet wake on the same cached agent must not resend the report.
+    await authority.admit_automation(adapter, event, json.dumps(["async_delegation", "recheck", ""]))
+    await asyncio.wait_for(live.task, timeout=15)
+    assert [reply[1] for reply in adapter.replies] == [report]
+    texts = [row.get("text") for row in history_page(db, HOME_SESSION_ID, home)["messages"]]
+    assert texts.count(report) == 1
+    assert "NO_REPLY" not in texts
+
+
+@pytest.mark.parametrize(("candidate", "muted", "final"), [
+    ("NO_REPLY", False, "NO_REPLY"),
+    ("Private diagnostic", True, "NO_REPLY"),
+    ("Preliminary result", False, "Revised result"),
+])
+def test_assignment_check_respects_silence_and_revisions(main_home, candidate, muted, final):
+    _, db = main_home
+    actor = _actor(db, _mute_notification_reply=muted)
+    with AssignmentStore(actor) as store:
+        aid = store.open(title="Check build", goal="Verify build")["assignment_id"]
+
+    def proceed(prompt, **kwargs):
+        assert review_open_assignments(actor, candidate)
+        return {"completed": True, "final_response": final}
+
+    result = run_turn_segment(actor, proceed, "Check", persist_user_display_metadata={"assignment_id": aid})
+    assert result["final_response"] == final

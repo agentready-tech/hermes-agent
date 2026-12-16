@@ -244,7 +244,13 @@ def restore_native_source(payload, runner=None):
         from gateway.session_ingress_context import callback_runner, restore_provenance
         runner = runner or callback_runner()
         if runner is not None:
-            restore_provenance(runner, source, envelope['provenance'])
+            from gateway.session_identity import restore_identity
+            provenance = envelope['provenance']
+            restore_provenance(runner, source, provenance)
+            # The routing index persists the receiving bot from the pinned identity.
+            if 'transport_profile' in provenance:
+                transport = provenance['transport_profile'] or runner._primary_profile_name
+                restore_identity(source, runner=runner, transport_profile=transport)
     return source
 
 

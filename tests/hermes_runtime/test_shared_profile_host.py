@@ -551,3 +551,49 @@ async def test_panel_turn_restores_admitted_telegram_owner_before_dispatch(share
         assert touched == ['fixture']
     finally:
         runner.session_store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_startup_recovers_each_pending_home_in_its_own_profile(shared_homes, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    import hermes_state
+    from gateway.config import GatewayConfig
+    from gateway.run import GatewayRunner
+    from gateway.run_runtime import _build_profile_authority, recover_gateway_native_sessions
+    from gateway.session_authorities import SessionAuthorities, owner_scope
+    from gateway.session_controls import AuthorityConnection
+    from hermes_runtime.sessions import HOME_SESSION_ID
+
+    root, homes = shared_homes
+    monkeypatch.setattr(hermes_state, 'DEFAULT_DB_PATH', hermes_state._IMPORT_DEFAULT_DB_PATH)
+    runner = GatewayRunner(GatewayConfig(multiplex_profiles=True, sessions_dir=root / 'sessions'))
+    runner._primary_profile_name = 'default'
+    runner.session_authorities = SessionAuthorities(root, multiplexed=True)
+    runner.session_runtime_descriptor = {'instance_id': 'shared-recovery'}
+    monkeypatch.setattr('gateway.session_hosted_service.ensure_hosted_service', AsyncMock())
+    scheduled = []
+    try:
+        for name, home in homes.items():
+            authority = await _build_profile_authority(runner, name, home, register=False)
+            monkeypatch.setattr(authority, '_schedule', scheduled.append)
+            with owner_scope(authority):
+                connection = AuthorityConnection(authority, SimpleNamespace(write=lambda frame: True), {
+                    'user_id': 'fixture-panel', 'provider': 'local', 'profile_id': str(home),
+                    'instance_id': authority.instance_id, 'native_bootstrap': True})
+                resumed = await connection.dispatch({'id': 0, 'method': 'session.resume',
+                                                     'params': {'session_id': HOME_SESSION_ID}})
+                assert 'error' not in resumed, resumed
+                result = await connection.dispatch({'id': 1, 'method': 'prompt.submit', 'params': {
+                    'session_id': HOME_SESSION_ID, 'submission_id': 'pending', 'text': name}})
+                assert 'error' not in result, result
+        scheduled.clear()
+        assert await recover_gateway_native_sessions(runner) == {HOME_SESSION_ID: 'ready'}
+        assert sorted(ref.profile_id for ref in scheduled) == sorted(map(str, homes.values()))
+        for ref in scheduled:
+            authority = runner.session_authorities.require(Path(ref.profile_id))
+            with owner_scope(authority):
+                row, _ = await authority._claim_next(ref, authority.sessions[ref.session_id])
+                assert row['payload']['text'] == Path(ref.profile_id).name
+    finally:
+        runner.session_store.close_all_db_handles()
