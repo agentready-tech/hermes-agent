@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "defaultRuntimeVersion": "2026.12.5.1",
+  "defaultRuntimeVersion": "2026.12.16.1",
   "versions": {
     "af0266796d58-mail-replies": {
       "image": "ghcr.io/agentready-tech/agentsee-hermes-kubernetes@sha256:e2abde50c28c20919210f766546a0857f4620f077a476433ee14d558718da7ef",
@@ -5733,6 +5733,44 @@
       },
       "description": "Auto-activate blocked assignments when a worker is dispatched and report pending_reason, so a reply after user input resumes without a manual status flip.",
       "sandboxImage": "ghcr.io/agentready-tech/agentsee-sandbox@sha256:d2fcb117ec8673d601a01804941ce3b34974d91a12f4434129e45a48145bc6a2",
+      "publisherRecipe": "agentready-tech/AgentReady:.github/workflows/agentsee-hermes-release.yml"
+    },
+    "2026.12.16.1": {
+      "image": "ghcr.io/agentready-tech/agentsee-worker-hermes@sha256:603ab657316a2587e05c66097bfd15d6ebb175725cf531e672cbe283011a901f",
+      "tag": "ghcr.io/agentready-tech/agentsee-worker-hermes:2026.12.16.1",
+      "configDigest": "sha256:e67401e2b3e1f1cbfd362589e47de2e40234e2b76deb61346c353280406e88d5",
+      "platform": "linux/amd64",
+      "sourceRevision": "f2c0045ea94116b62c0d29de4d9c47f64111e3eb",
+      "runtimePolicy": "shared-per-worker",
+      "distribution": {
+        "registryImage": "ghcr.io/agentready-tech/agentsee-worker-hermes@sha256:603ab657316a2587e05c66097bfd15d6ebb175725cf531e672cbe283011a901f",
+        "registryTag": "ghcr.io/agentready-tech/agentsee-worker-hermes:2026.12.16.1",
+        "digest": "sha256:603ab657316a2587e05c66097bfd15d6ebb175725cf531e672cbe283011a901f",
+        "configDigest": "sha256:e67401e2b3e1f1cbfd362589e47de2e40234e2b76deb61346c353280406e88d5",
+        "sourceRevision": "f2c0045ea94116b62c0d29de4d9c47f64111e3eb",
+        "sourceRepository": "agentready-tech/hermes-agent",
+        "packagePublisherRepository": "agentready-tech/AgentReady",
+        "private": false,
+        "packageVisibility": "public",
+        "pullVerified": true,
+        "runtimePolicy": "shared-per-worker",
+        "fullSourceBuild": true,
+        "workflowRunId": 49801627149,
+        "workflowAttempt": 1,
+        "delivery": "kubernetes-native-ghcr-pull",
+        "ordinaryRolloutReadiness": true,
+        "productionTestsPerformed": false,
+        "previousRuntimeImage": "ghcr.io/agentready-tech/agentsee-worker-hermes@sha256:b6bf4f9232ea289025ef8a406a8ac5cfcbf2c8cf07e9f0c8ec07b8aa56cbe281",
+        "deployRunId": 49805429356
+      },
+      "validation": {
+        "runtimeReady": true,
+        "futureDefaultConfigured": true,
+        "releaseRegressionTestsPassed": 514,
+        "productionTestsPerformed": false
+      },
+      "description": "Recover queued messages per profile and preserve replies across assignment updates.",
+      "sandboxImage": "ghcr.io/agentready-tech/agentsee-worker-sandbox@sha256:d2fcb117ec8673d601a01804941ce3b34974d91a12f4434129e45a48145bc6a2",
       "publisherRecipe": "agentready-tech/AgentReady:.github/workflows/agentsee-hermes-release.yml"
     }
   },
