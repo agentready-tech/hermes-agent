@@ -18,6 +18,7 @@ _PROJECT_MSG_RE = re.compile(r"\bproject-msg-[a-f0-9]{32}\b")
 def reset_turn_state(agent: Any) -> None:
     agent._touched_assignment_ids = set()
     agent._assignment_nudges = 0
+    agent._assignment_reply = None
 
 
 def touch_assignment(agent: Any, assignment_id: str | None) -> None:
@@ -125,10 +126,19 @@ def run_turn_segment(agent: Any, proceed, *args, **kwargs):
                 args = (enriched, *args[1:])
             else:
                 kwargs["user_message"] = enriched
-    return proceed(*args, **kwargs)
+    result = proceed(*args, **kwargs)
+    # The gate already persisted the answer. Only change what the gateway delivers,
+    # so the transcript keeps one copy and the normal stream deduplication applies.
+    reply = agent._assignment_reply
+    if reply and result.get("completed") and not result.get("interrupted"):
+        from gateway.response_filters import is_intentional_silence_agent_result
+
+        if is_intentional_silence_agent_result(result, result.get("final_response")):
+            result["final_response"] = reply
+    return result
 
 
-def review_open_assignments(agent: Any, _final_response: Any = None) -> str | None:
+def review_open_assignments(agent: Any, final_response: Any = None) -> str | None:
     """Deterministic stop check: nudge once if an active assignment has no worker or timer."""
     from agent.tool_continuation import can_reassess_turn
 
@@ -157,6 +167,12 @@ def review_open_assignments(agent: Any, _final_response: Any = None) -> str | No
         return None
     if not stalled:
         return None
+    from gateway.response_filters import is_intentional_silence_response
+
+    if (isinstance(final_response, str) and final_response.strip()
+            and not getattr(agent, "_mute_notification_reply", False)
+            and not is_intentional_silence_response(final_response)):
+        agent._assignment_reply = final_response
     agent._assignment_nudges = getattr(agent, "_assignment_nudges", 0) + 1
     items = ", ".join(f"{item['assignment_id']} ({item['title']})" for item in stalled)
     return (
