@@ -127,7 +127,7 @@ def record_wake_assignments(agent: Any, prompt: str, kwargs: dict[str, Any]) -> 
 
 def run_turn_segment(agent: Any, proceed, *args, inbox_records=None, **kwargs):
     """Run one main turn segment with assignment state attached and zero hidden muting."""
-    from hermes_runtime.adapters.turns import _human_followup, _input_text, _internal_inbox_event
+    from hermes_runtime.adapters.turns import _human_followup, _input_text, allows_human_input, internal_prompt
 
     reset_turn_state(agent)
     prompt = args[0] if args else kwargs.get("user_message")
@@ -135,12 +135,8 @@ def run_turn_segment(agent: Any, proceed, *args, inbox_records=None, **kwargs):
     # Inspect continuation records before concatenation. An internal wake can precede a user input.
     human_input = (any(_human_followup(content) for _, content in inbox_records)
                    if inbox_records is not None else
-                   isinstance(text, str) and text and not _internal_inbox_event(text)
-                   and not text.startswith("[ASYNC DELEGATION"))
-    agent._assignment_human = bool(
-        human_input and kwargs.get("persist_user_platform_id")
-        and not kwargs.get("persist_user_display_kind") and not (kwargs.get("turn_author") or {}).get("is_bot")
-    )
+                   isinstance(text, str) and text and not internal_prompt(text))
+    agent._assignment_human = bool(human_input and allows_human_input(kwargs))
     if isinstance(prompt, str):
         enriched = record_wake_assignments(agent, prompt, kwargs)
         if enriched != prompt:

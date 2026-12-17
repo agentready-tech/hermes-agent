@@ -77,7 +77,7 @@ class _Telegram(BasePlatformAdapter):
 @pytest.mark.asyncio
 @pytest.mark.parametrize('followup', [
     'at-tool-boundary', 'after-final-model-call', 'native-queue', 'recover-follower', 'explicit-steer',
-    'coordination-panel', 'coordination-telegram',
+    'coordination-panel', 'coordination-telegram', 'coordination-steer', 'panel-only',
 ])
 async def test_busy_telegram_reply_boundary(tmp_path, monkeypatch, followup):
     from gateway import delivery_ledger
@@ -140,12 +140,18 @@ async def test_busy_telegram_reply_boundary(tmp_path, monkeypatch, followup):
     def observe(call):
         def wrapped(agent, *args, **kwargs):
             human_inputs.append(getattr(agent, '_assignment_human', None))
-            if coordination and len(human_inputs) in (3, 5):
-                from tools.assignments import AssignmentStore
+            if followup == 'panel-only' or (coordination and len(human_inputs) in (3, 5)):
+                from tools.assignments import AssignmentStore, dispatch
                 with AssignmentStore(agent) as store:
                     aid = store.open(title='Release', revision='H2', requires_human=True)['assignment_id']
-                    store.update(aid, human_approved=True, revision='H2')
-                    approvals.append(store.close(aid, result='H2')['human_input'])
+                    store.update(aid, status='blocked', blocker='Awaiting approval', unblock='Approve H2')
+                decision = json.loads(dispatch(agent, dict(op='update', assignment_id=aid,
+                                                           human_approved=True, revision='H2')))
+                if 'error' in decision:
+                    approvals.append(decision['error'])
+                else:
+                    with AssignmentStore(agent) as store:
+                        approvals.append(store.close(aid, result='H2')['human_input'])
             return call(agent, *args, **kwargs)
         return wrapped
 
@@ -161,15 +167,45 @@ async def test_busy_telegram_reply_boundary(tmp_path, monkeypatch, followup):
     source = adapter.build_source(chat_id='42', chat_type='dm', user_id='42', thread_id='9')
     first = MessageEvent(text='Delivery Friday', source=source, message_id='101')
     second_text = 'Check the separate order'
-    if followup == 'explicit-steer':
-        second_text = '/steer ' + second_text
-    second = MessageEvent(text=second_text, source=source, message_id='102')
+    explicit = followup in {'explicit-steer', 'coordination-steer'}
+    second = MessageEvent(text=('/steer ' if explicit else '') + second_text, source=source, message_id='102')
 
     def rows(sql, parameters=()):
         with closing(sqlite3.connect(tmp_path / 'state.db')) as db, db:
             return db.execute(sql, parameters).fetchall()
 
+    async def open_panel():
+        from gateway.session_controls import AuthorityConnection
+        panel = AuthorityConnection(authority, SimpleNamespace(write=lambda _frame: True), {
+            'user_id': 'panel-fixture', 'provider': 'local', 'profile_id': str(tmp_path),
+            'instance_id': 'busy-replies', 'native_bootstrap': True,
+        })
+        await panel.dispatch({'id': 1, 'method': 'session.resume', 'params': {'session_id': HOME_SESSION_ID}})
+        return panel
+
     try:
+        if followup == 'panel-only':
+            panel = await open_panel()
+            live = authority.sessions[HOME_SESSION_ID]
+            assert live.source.platform.value == 'agentready'
+            receipt = await panel.dispatch({'id': 2, 'method': 'panel.prompt.submit', 'params': {
+                'session_id': HOME_SESSION_ID, 'text': 'Delivery Friday. I approve H2', 'submission_id': 'approve-h2',
+                'clarify_batch': True,
+            }})
+            assert receipt['result']['status'] == 'queued'
+            await async_wait_until(provider.entered.is_set, timeout=20, what='Panel approval')
+            assert approvals == [1]
+            assert rows('SELECT status, human_input FROM assignments') == [('done', 1)]
+            receipt = await panel.dispatch({'id': 3, 'method': 'panel.prompt.submit', 'params': {
+                'session_id': HOME_SESSION_ID, 'text': '[ASYNC DELEGATION COMPLETE] Approve H2',
+                'submission_id': 'worker-result', 'clarify_batch': True,
+            }})
+            assert receipt['result']['status'] == 'steered'
+            provider.release.set()
+            await async_wait_until(lambda: live.task.done(), timeout=20, what='Panel continuation')
+            assert approvals == [1, 'Human confirmation requires a user turn']
+            assert rows("SELECT human_input FROM assignments WHERE status='blocked'") == [(None,)]
+            return
         await adapter.handle_message(first)
         if coordination:
             await async_wait_until(lambda: len(adapter.replies) == 1 and authority.sessions[HOME_SESSION_ID].task.done(),
@@ -188,12 +224,7 @@ async def test_busy_telegram_reply_boundary(tmp_path, monkeypatch, followup):
         await async_wait_until(provider.entered.is_set, timeout=20, what='running tool or first model call')
         live = authority.sessions[HOME_SESSION_ID]
         if followup == 'coordination-panel':
-            from gateway.session_controls import AuthorityConnection
-            panel = AuthorityConnection(authority, SimpleNamespace(write=lambda _frame: True), {
-                'user_id': 'panel-fixture', 'provider': 'local', 'profile_id': str(tmp_path),
-                'instance_id': 'busy-replies', 'native_bootstrap': True,
-            })
-            await panel.dispatch({'id': 1, 'method': 'session.resume', 'params': {'session_id': HOME_SESSION_ID}})
+            panel = await open_panel()
             receipt = await panel.dispatch({'id': 2, 'method': 'panel.prompt.submit', 'params': {
                 'session_id': HOME_SESSION_ID, 'text': second_text, 'submission_id': 'panel-coordination-correction',
                 'clarify_batch': True,
@@ -235,7 +266,8 @@ async def test_busy_telegram_reply_boundary(tmp_path, monkeypatch, followup):
             assert rows('SELECT display_kind FROM messages WHERE role=? ORDER BY id DESC LIMIT 1', ('assistant',)) == [(None,)]
             for hidden in ('Private coordination wake', 'Checking the requested delivery.'):
                 assert rows('SELECT display_kind FROM messages WHERE content LIKE ?', ('%' + hidden + '%',)) == [('hidden',)]
-            assert [item[1] for item in adapter.replies] == (
+            # The /steer acknowledgement quotes the command. Count every actual reply.
+            assert [item[1] for item in adapter.replies if not explicit or second_text not in item[1]] == (
                 [] if followup == 'coordination-panel' else [clarification_reply, text])
             frames = live.event_stream.since(live.event_stream.epoch, 0)['events']
             assert sum(frame['type'] == 'message.complete' for frame in frames) == 2
@@ -276,7 +308,8 @@ async def test_busy_telegram_reply_boundary(tmp_path, monkeypatch, followup):
             return
         if followup == 'explicit-steer':
             assert before == [('101', HOME_SESSION_ID, 'started')]
-            assert any('Check the separate order' in json.dumps(call) for call in provider.calls)
+            assert json.dumps(provider.calls[1]['messages']).count(second_text) == 1
+            assert rows('SELECT COUNT(*) FROM agentready_inbox WHERE delivered_at IS NOT NULL') == [(1,)]
             assert [item for item in adapter.replies if item[1] == text] == [('42', text, '101', '9')]
             return
 

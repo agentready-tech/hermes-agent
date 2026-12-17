@@ -57,16 +57,21 @@ def _input_text(content):
     return content
 
 
-def _human_followup(content):
-    """Only user chat envelopes can be shown as live user input or supersede a completed reply."""
-    content = _input_text(content)
+def _event_header(content):
     if not isinstance(content, str) or not content.startswith("[AgentReady event]\n"):
         return None
     try:
         header = json.loads(content.split("\n", 2)[1])
     except (IndexError, ValueError):
         return None
-    if not isinstance(header, dict):
+    return header if isinstance(header, dict) else None
+
+
+def _human_followup(content):
+    """Only user chat envelopes can be shown as live user input or supersede a completed reply."""
+    content = _input_text(content)
+    header = _event_header(content)
+    if not header:
         return None
     source, event_id, sender = header.get("source"), header.get("event_id", ""), header.get("metadata")
     if not isinstance(sender, dict) or not isinstance(event_id, str) or not event_id:
@@ -83,13 +88,42 @@ def _internal_inbox_event(content):
     return isinstance(text, str) and text.startswith("[AgentReady event]\n") and _human_followup(content) is None
 
 
+def internal_prompt(text):
+    return text.startswith("[ASYNC DELEGATION") or _internal_inbox_event(text)
+
+
+def allows_human_input(kwargs):
+    return bool(kwargs.get("persist_user_platform_id") and not kwargs.get("persist_user_display_kind")
+                and not (kwargs.get("turn_author") or {}).get("is_bot"))
+
+
+def mark_internal(content):
+    """Keep the original event identity when only the content crosses the inbox socket."""
+    event = _human_followup(content)
+    if not event:
+        return content
+    header, text = event
+    header["metadata"]["internal"] = True
+    lines = text.split("\n", 2)
+    lines[1] = json.dumps(header, ensure_ascii=False, sort_keys=True)
+    marked = "\n".join(lines)
+    if isinstance(content, list):
+        return [{**part, "text": marked} if isinstance(part, dict) and part.get("text") == text else part
+                for part in content]
+    return marked
+
+
 def _preserve_completed_reply(agent, result, pending):
     from gateway.response_filters import is_intentional_silence_agent_result
 
     def needs_separate_reply(content):
         # /steer corrects the current response, even when it arrives after the last tool.
-        event = _human_followup(content)
-        return not event[0]["metadata"].get("explicit_steer") if event else _internal_inbox_event(content)
+        header = _event_header(_input_text(content))
+        if not header:
+            return _internal_inbox_event(content)
+        metadata = header.get("metadata")
+        return not (header.get("source") == "telegram" and isinstance(metadata, dict)
+                    and metadata.get("explicit_steer") is True)
 
     text = result.get("final_response")
     if (not getattr(agent, "_mute_notification_reply", False)
@@ -290,6 +324,8 @@ def run_conversation(self, proceed, *args, **kwargs):
                 break
             except BlockingIOError:
                 content = args[0] if args else kwargs.get("user_message", "")
+                if not allows_human_input(kwargs):
+                    content = mark_internal(content)
                 joined = forward_to_active_turn(content, wait=True)
                 if joined is not None:
                     self.session_id = joined.get("session_id", self.session_id)

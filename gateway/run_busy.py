@@ -1094,7 +1094,7 @@ class GatewayBusySessionMixin:
                 self._enqueue_fifo(quick_key, MessageEvent(
                     text=steer_text, message_type=MessageType.TEXT, source=event.source,
                     message_id=event.message_id, channel_prompt=event.channel_prompt,
-                    channel_context=event.channel_context,
+                    channel_context=event.channel_context, internal=event.internal, metadata=event.metadata,
                 ), adapter)
             return reply
 
@@ -1106,11 +1106,11 @@ class GatewayBusySessionMixin:
             content = self._steer_text_with_origin(steer_text, event)
             from hermes_runtime.adapters.hermes import enabled
             from hermes_runtime.sessions import home_session_key
-            if enabled() and quick_key == home_session_key() and source.platform.value == "telegram" and event.message_id:
-                from hermes_runtime.adapters.gateway import internal_input
+            if enabled() and quick_key == home_session_key() and source.platform == Platform.TELEGRAM and event.message_id:
+                from hermes_runtime.adapters.gateway import input_metadata
                 from hermes_runtime.events import event_prompt
                 content = event_prompt(content, "telegram", f"telegram:{event.message_id}",
-                                       {"internal": internal_input(event), "explicit_steer": True})
+                                       {**input_metadata(event, source, steer_text), "explicit_steer": True})
             accepted = self._steer_running_agent(running_agent, content)
         except Exception as exc:
             logger.warning("Steer failed for session %s: %s", quick_key, exc)

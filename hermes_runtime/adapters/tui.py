@@ -3,7 +3,7 @@
 import time
 import uuid
 from hermes_runtime.adapters.state import belongs_to_home_lineage
-from hermes_runtime.adapters.turns import forward_to_active_turn
+from hermes_runtime.adapters.turns import forward_to_active_turn, mark_internal
 
 
 def stamp_event(frame):
@@ -26,11 +26,11 @@ def busy_submit(
         if not session.get("running"):
             return None
         images = list(session.get("attached_images", []))
-    content = text
+    content = mark_internal(text) if display_kind or (turn_author or {}).get("is_bot") else text
     if images:
         from agent.image_routing import build_native_content_parts
 
-        content, skipped = build_native_content_parts(text, images)
+        content, skipped = build_native_content_parts(content, images)
         if skipped:
             return server._err(
                 rid, 4004, "Cannot read attached images: " + ", ".join(skipped)
