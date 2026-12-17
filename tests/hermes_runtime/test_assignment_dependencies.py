@@ -422,6 +422,7 @@ def test_parallel_dispatch_gateway_and_native_inputs(actor, monkeypatch):
     from tools.async_delegation import (
         claim_completion_delivery,
         defer_completion_delivery,
+        has_live_for_session,
     )
 
     db = actor._session_db
@@ -442,9 +443,13 @@ def test_parallel_dispatch_gateway_and_native_inputs(actor, monkeypatch):
     monkeypatch.setattr(AIAgent, "_interruptible_streaming_api_call", model)
     with ProjectStore(actor) as projects:
         receipts = [spawn(actor, aid, key) for key, aid in ids.items()]
+        # settle marks the project input completed before runner's final recover_projects.
+        # Let all three recoveries finish before acceptance makes D claimable.
+        wait_until(lambda: not has_live_for_session(parent_session_id=HOME_SESSION_ID), timeout=40)
         for response in receipts:
             mid = response["projects"][0]["message_id"]
-            wait_until(lambda: projects.message(mid)["state"] == "completed", timeout=40, what=str(response))
+            receipt = projects.message(mid)
+            assert receipt["state"] == "completed" and receipt["published"] == 1, response
             with _transaction() as conn:
                 conn.execute(
                     "UPDATE delegated_project_messages SET result_json=json_set(result_json,'$.tool_trace','TRACE_MARKER') "
@@ -460,8 +465,9 @@ def test_parallel_dispatch_gateway_and_native_inputs(actor, monkeypatch):
             assert not claim_completion_delivery(event["delegation_id"], "other")
             assert asyncio.run(deliver(actor, event)) is False
             assert defer_completion_delivery(event["delegation_id"], "consumer")
-            wait_until(lambda: projects.message(mid)["state"] == "completed", timeout=20)
-            wait_until(lambda: projects.message(mid)["published"] == 1, timeout=20)
+            wait_until(lambda: not has_live_for_session(parent_session_id=HOME_SESSION_ID), timeout=20)
+            receipt = projects.message(mid)
+            assert receipt["state"] == "completed" and receipt["published"] == 1
             assert asyncio.run(deliver(actor, event)) is True
             assert (
                 db._read_one("SELECT COUNT(*) FROM messages WHERE role='user' AND platform_message_id=?", (mid,))[
@@ -479,6 +485,81 @@ def test_parallel_dispatch_gateway_and_native_inputs(actor, monkeypatch):
             else:
                 assert "approved-" + d in text
         assert len(seen) == 5
+
+
+def test_recovery_and_gateway_share_one_dependency_claim(actor, monkeypatch):
+    import asyncio
+    from threading import Event
+
+    from tests.tools.test_delegate_mail_live import _response
+    from tests.waiting import wait_until
+    from tools.async_delegation import (
+        claim_completion_delivery,
+        complete_completion_delivery,
+        defer_completion_delivery,
+        get_durable_delegation,
+        has_live_for_session,
+    )
+    from tools.delegate_projects import recover_projects
+
+    db = actor._session_db
+    source = plan(actor, "source")
+    d = plan(actor, "D", depends_on=[source])
+    entry = queue(actor, d, "D")
+    mid = entry["message_id"]
+    entered, release = Event(), Event()
+    calls = []
+
+    def model(self, payload, *args, **kwargs):
+        calls.append(self._delegation_id)
+        entered.set()
+        assert release.wait(30)
+        return _response("one report")
+
+    monkeypatch.setattr(AIAgent, "_interruptible_api_call", model)
+    monkeypatch.setattr(AIAgent, "_interruptible_streaming_api_call", model)
+    change(actor, "close", assignment_id=source, result="approved")
+    (event,) = wakes(db, mid)
+    wake = event["delegation_id"]
+    assert claim_completion_delivery(wake, "gateway")
+    with ProjectStore(actor) as projects:
+        try:
+            # Race direct recovery against the gateway, keeping D live for a stale delivery.
+            _, handled = parallel(lambda: recover_projects(actor), lambda: asyncio.run(deliver(actor, event)))
+            if handled is False:
+                assert defer_completion_delivery(wake, "gateway")
+                assert claim_completion_delivery(wake, "gateway")
+            else:
+                assert handled is True
+            assert entered.wait(20)
+            running = projects.message(mid)
+            assert running["state"] == "running" and running["claim_token"]
+            assert json.loads(running["dependency_start_json"])["inputs"] == [
+                {"assignment_id": source, "revision": "", "result": "approved"}
+            ]
+            assert asyncio.run(deliver(actor, event)) is True
+            assert complete_completion_delivery(wake, "gateway")
+            assert projects.message(mid)["claim_token"] == running["claim_token"]
+        finally:
+            release.set()
+        wait_until(lambda: not has_live_for_session(parent_session_id=HOME_SESSION_ID), timeout=20)
+        recover_projects(actor)
+        assert asyncio.run(deliver(actor, event)) is True
+        final = projects.message(mid)
+        assert final["state"] == "completed" and final["published"] == 1
+        assert final["dependency_start_json"] == running["dependency_start_json"]
+        assert get_durable_delegation(mid)["result"]["summary"] == "one report"
+        assert calls == [mid]
+        assert [
+            row[0]
+            for row in db._read_all(
+                "SELECT message_id FROM delegated_project_messages WHERE assignment_id=?", (d,)
+            )
+        ] == [mid]
+        assert (
+            db._read_one("SELECT COUNT(*) FROM messages WHERE role='user' AND platform_message_id=?", (mid,))[0]
+            == 1
+        )
 
 
 @pytest.mark.parametrize("initializer", ["session", "raw"])
