@@ -58,18 +58,27 @@ def same_session(conn, first, second):
 
 def logical_recipient(conn, row):
     origin = json.loads(row["origin_json"])
+    if origin.get("dependency_target"):
+        from tools.assignment_dependencies import recipient
+        return recipient(conn, row, origin)
     if not origin.get("subject"):
         return row
-    recipient = conn.execute("""SELECT p.session_id,a.report_id,a.accepted_id,a.episode,a.status
-        FROM assignments a JOIN assignments issuer ON issuer.assignment_id=a.parent_assignment_id
-        JOIN delegated_projects p ON p.subagent_id=issuer.executor_id
-        WHERE a.assignment_id=? AND a.generation=?""", (origin["subject"], origin["subject_generation"])).fetchone()
-    if origin.get("escalation") and (not recipient or recipient[3] != origin["episode"] or recipient[4] not in ("waiting","blocked")):
+    from tools.assignment_dependencies import assigned_issuer
+    address = assigned_issuer(conn, origin["subject"])
+    if not address:
         return None
-    if not recipient or (not origin.get("escalation") and
-                         (recipient[1] != origin["report_id"] or recipient[1] == recipient[2])):
+    subject = conn.execute("""SELECT report_id,accepted_id,episode,status FROM assignments
+        WHERE assignment_id=? AND generation=?""", (origin["subject"], origin["subject_generation"])).fetchone()
+    if not subject:
         return None
-    return {**dict(row), "target_session_id": recipient[0]}
+    report, accepted, episode, status = subject
+    if origin.get("escalation"):
+        if episode != origin["episode"] or status not in ("waiting", "blocked"):
+            return None
+    elif report != origin["report_id"] or report == accepted:
+        return None
+    origin["assignment_id"] = address[0]
+    return {**dict(row), "target_session_id": address[1], "origin_json": json.dumps(origin)}
 
 
 def pending_mail_rows(conn, *, message_ids=None):
@@ -81,7 +90,8 @@ def pending_mail_rows(conn, *, message_ids=None):
     rows = conn.execute(
         f"SELECT m.*,p.assignment_id AS recipient_assignment FROM delegation_mail m "
         f"LEFT JOIN delegated_projects p ON p.session_id=m.target_session_id "
-        f"WHERE m.delivered_at IS NULL AND (COALESCE(p.archived,0)=0 OR json_extract(m.origin_json,'$.subject') IS NOT NULL) "
+        f"WHERE m.delivered_at IS NULL AND (COALESCE(p.archived,0)=0 OR json_extract(m.origin_json,'$.subject') IS NOT NULL "
+        "OR json_extract(m.origin_json,'$.dependency_target') IS NOT NULL) "
         f"AND COALESCE(m.kind, 'message') != 'child_goal'{exact} ORDER BY m.rowid",
         message_ids or (),
     ).fetchall()

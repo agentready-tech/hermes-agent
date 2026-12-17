@@ -758,6 +758,13 @@ CREATE TABLE IF NOT EXISTS assignments (
     updated_at REAL NOT NULL,
     closed_at REAL
 );
+CREATE TABLE IF NOT EXISTS assignment_dependencies (
+    assignment_id TEXT NOT NULL REFERENCES assignments(assignment_id),
+    requires_id TEXT NOT NULL REFERENCES assignments(assignment_id),
+    PRIMARY KEY (assignment_id, requires_id),
+    CHECK (assignment_id <> requires_id)
+);
+CREATE INDEX IF NOT EXISTS idx_assignment_consumers ON assignment_dependencies(requires_id, assignment_id);
 CREATE INDEX IF NOT EXISTS idx_assignments_parent ON assignments(parent_session_id, status, updated_at);
 CREATE TABLE IF NOT EXISTS delegated_projects (
     subagent_id TEXT PRIMARY KEY,
@@ -796,6 +803,7 @@ CREATE TABLE IF NOT EXISTS delegated_project_messages (
     decision TEXT,
     evidence TEXT,
     reason TEXT,
+    dependency_start_json TEXT,
     accounted INTEGER NOT NULL DEFAULT 0,
     UNIQUE(subagent_id, event_key)
 );
@@ -1594,6 +1602,9 @@ def _json_or(raw: Any, fallback: Any, warning: str) -> Any:
 ASSIGNMENT_INDEX_SQL = """
 CREATE INDEX IF NOT EXISTS idx_assignment_holds ON assignment_resource_holds(ticket);
 CREATE INDEX IF NOT EXISTS idx_tool_ticket ON tool_operations(resource_ticket,state);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_assignment_start
+    ON delegated_project_messages(assignment_id, generation)
+    WHERE dependency_start_json IS NOT NULL AND state <> 'cancelled';
 DROP INDEX IF EXISTS idx_assignments_tracker;
 CREATE INDEX IF NOT EXISTS idx_assignment_children ON assignments(parent_assignment_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_assignments_step_tracker

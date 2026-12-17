@@ -75,6 +75,7 @@ def _drop(conn, r):
 
 
 def _eligible(conn: sqlite3.Connection) -> dict[str, Row]:
+    from tools.assignment_dependencies import admissible
     from tools.delegate_project_store import _assignment_state, mail_input_available, project_owner
 
     rows = _rows(conn, """SELECT m.*,p.session_id,p.parent_session_id,p.assignment_id AS bound,a.resources_json
@@ -88,7 +89,7 @@ def _eligible(conn: sqlite3.Connection) -> dict[str, Row]:
         aid = m["assignment_id"]
         origin = json.loads(m["origin_json"])
         if (aid in pending or aid != m["bound"] or _assignment_state(conn, aid) != "open"
-                or not (origin.get("wake") or origin.get("project_mail_root"))):
+                or not (origin.get("wake") or origin.get("project_mail_root")) or not admissible(conn, m)):
             continue
         mail_id = json.loads(m["options_json"]).get("agent_mail_id")
         if mail_id and not mail_input_available(conn, m, mail_id, m["session_id"]):
@@ -109,6 +110,10 @@ def _route_matches(conn, message, origin):
         return False
     if not any(node["executor_id"] for node in chain[1:]):
         return same_session(conn, parent, root)
+    if message["dependency_start_json"] and message.get("issuer") and origin.get("wake"):
+        # Preview the new issuer's route for the wake. AGE-66 persists it only at claim.
+        origin.update(wake=False, mail_results=True, project_mail_root=root)
+        message["origin_json"] = json.dumps(origin)
     return bool(message.get("issuer") and origin.get("project_mail_root") and _issuers_available(conn, chain[1:]))
 
 

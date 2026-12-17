@@ -1052,3 +1052,55 @@ def test_lost_continuation_returns_work_to_issuer_once(actor):
         recover()
         assert store.claim(second)
         assert len(query("SELECT * FROM agentready_inbox WHERE message_id LIKE 'reservation-%'")) == 1
+
+
+def test_dependencies_gate_resource_queue_and_freeze_only_at_claim(actor):
+    from tests.hermes_runtime.test_assignment_dependencies import ROUTE, accept, plan, wakes
+    from tests.hermes_runtime.test_assignments import _claim_child, _settle_report
+    from tools.delegate_projects import _enqueue_spawn
+
+    source = plan(actor, "source")
+    aid = plan(actor, "dependent", depends_on=[source], resources=["X"])
+    with ProjectStore(actor) as projects, AssignmentStore(actor) as assignments:
+        entry, = _enqueue_spawn(actor, projects, [{"project": "D", "goal": "deploy"}], ROUTE, aid)
+        mid = entry["message_id"]
+        project = projects.get(entry["subagent_id"])
+        _, executor, message = _claim_child(actor, source, "source")
+        report = _settle_report(actor, executor, message, "ready")
+        recover()
+        assert not projects.claim(project)
+        assert not requests() and not holds() and not wakes(actor._session_db, mid)
+        other, _ = submit(actor, "other")
+        first = projects.claim(other)
+        accept(actor, source, report)
+        assert not projects.claim(project)
+        assert assignments.get(aid)["pending_reason"] == "resource_busy"
+        assert json.loads(projects.message(mid)["dependency_start_json"])["inputs"] is None
+        assert not wakes(actor._session_db, mid)
+        finish(projects, other, first)
+        event, = wakes(actor._session_db, mid)
+        claimed = projects.claim(project)
+        assert holds() == {"X": event["resource_ticket"]} == {"X": claimed["resource_ticket"]}
+        assert json.loads(claimed["dependency_start_json"])["inputs"]
+        assert not projects.claim(project)
+
+
+def test_resource_wake_follows_new_issuer_of_prepared_dependency(actor, monkeypatch):
+    from tests.hermes_runtime.test_assignment_dependencies import ROUTE, change, plan
+    from tests.hermes_runtime.test_assignments import _claim_child
+    from tools.delegate_projects import _enqueue_spawn
+
+    monkeypatch.setattr("tools.delegate_tool._get_max_spawn_depth", lambda: 3)
+    root = plan(actor, "group")
+    source = plan(actor, "source", parent_assignment_id=root)
+    aid = plan(actor, "deploy", parent_assignment_id=root, depends_on=[source], resources=["X"])
+    with ProjectStore(actor) as projects:
+        entry, = _enqueue_spawn(actor, projects, [{"project": "D", "goal": "deploy"}], ROUTE, aid)
+    owner, _, _ = _claim_child(actor, root, "new-owner")
+    change(owner, "close", assignment_id=source, result="OK")
+    event = wake(entry["message_id"])
+    assert event["project_mail_root"] == actor.session_id
+    with ProjectStore(owner) as projects:
+        claimed = projects.claim(projects.get(entry["subagent_id"]))
+        assert claimed["resource_ticket"] == event["resource_ticket"]
+        assert json.loads(claimed["origin_json"])["mail_results"]

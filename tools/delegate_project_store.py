@@ -9,6 +9,7 @@ import time
 import uuid
 
 from tools import assignment_resources as resources
+from tools import assignment_dependencies as deps
 from tools.async_delegation import _connect, _owner_liveness
 
 logger = logging.getLogger(__name__)
@@ -103,7 +104,7 @@ def retire_mail_wakes(conn, *, subagent_id=None, assignment_id=None):
         result = {"status": "cancelled", "reason": reason, "summary": f"Mailbox wake cancelled: {reason}"}
         conn.execute(
             "UPDATE delegated_project_messages SET state='cancelled',completed_at=?,published=1,"
-            "claim_token=NULL,result_json=? WHERE message_id=?", (time.time(), json.dumps(result), mid),
+            "claim_token=NULL,decision='technical',result_json=? WHERE message_id=?", (time.time(), json.dumps(result), mid),
         )
 
 
@@ -127,16 +128,14 @@ def _assignment_state(conn, assignment_id):
 def project_owner(conn, row):
     """The project's physical session stays put when its issuer changes."""
     project = dict(row)
-    if project["assignment_id"]:
-        parent = conn.execute("""SELECT p.session_id,a.parent_assignment_id
-            FROM assignments a JOIN assignments issuer ON issuer.assignment_id=a.parent_assignment_id
-            JOIN delegated_projects p ON p.subagent_id=issuer.executor_id
-            WHERE a.assignment_id=? AND (p.session_id=? OR a.executor_id=? OR EXISTS (
+    if project["assignment_id"] and (parent := deps.assigned_issuer(conn, project["assignment_id"])):
+        issuer, session = parent
+        if session == project["parent_session_id"] or conn.execute("""SELECT 1 FROM assignments a
+            WHERE a.assignment_id=? AND (a.executor_id=? OR EXISTS (
                 SELECT 1 FROM delegated_project_messages m WHERE m.assignment_id=a.assignment_id
                 AND m.subagent_id=? AND m.generation IS NOT NULL))""",
-            (project["assignment_id"], project["parent_session_id"], project["subagent_id"], project["subagent_id"])).fetchone()
-        if parent:
-            project.update(parent_session_id=parent[0], issuer=parent[1])
+            (project["assignment_id"], project["subagent_id"], project["subagent_id"])).fetchone():
+            project.update(parent_session_id=session, issuer=issuer)
     return project
 
 
@@ -160,6 +159,7 @@ class ProjectStore:
             raise ValueError("Project scope must match the owning profile's state.db")
         self.actor = parent
         self.assign = False
+        self.explicit_assignment = True
         self.blocked_return = None
         self.report_id = self.replace_generation = None
         self.parent_id = str(parent.session_id)
@@ -316,30 +316,45 @@ class ProjectStore:
                     (project["subagent_id"],)).fetchone():
                 raise ValueError("Use a separate executor session for this assignment")
             resources.validate(conn, aid, self.assign or generation, origin)
+            marker = None
+            if aid and not self.assign and not generation:
+                deps.prepare(conn, aid, origin, explicit=False, replacing=False)
             if self.assign:
                 if saved[2] and saved[2] != aid:
                     raise ValueError("Use a separate executor session for this assignment")
                 from tools.assignments import AssignmentStore
                 if event_key:
-                    existing = conn.execute("SELECT message_id FROM delegated_project_messages WHERE subagent_id=? AND event_key=?",
+                    existing = conn.execute("SELECT message_id,assignment_id,content FROM delegated_project_messages WHERE subagent_id=? AND event_key=?",
                                             (project["subagent_id"], event_key)).fetchone()
                     if existing:
+                        if existing[1] != aid or existing[2] and existing[2] != content:
+                            raise ValueError("Conflicting assignment input")
                         return existing[0]
+                marker = deps.prepare(conn, aid, origin, explicit=self.explicit_assignment and bool(assignment_id),
+                                      replacing=self.replace_generation is not None)
+                if marker:
+                    self._check_control(conn, project["subagent_id"])
+                if marker and saved[1]:
+                    raise ValueError("Project is paused")
                 generation, revision = AssignmentStore.bind(conn, self, aid, project["subagent_id"], content)
                 if self.blocked_return:
                     return self.report_id
             if aid and not project.get("assignment_id"):
                 conn.execute("UPDATE delegated_projects SET assignment_id=? WHERE subagent_id=? AND assignment_id IS NULL",
                              (aid, project["subagent_id"]))
-            conn.execute(
+            inserted = conn.execute(
                 "INSERT OR IGNORE INTO delegated_project_messages("
-                "message_id,subagent_id,event_key,content,origin_json,accepted_at,options_json,assignment_id,generation,revision"
-                ") VALUES (?,?,?,?,?,?,?,?,?,?)",
+                "message_id,subagent_id,event_key,content,origin_json,accepted_at,options_json,assignment_id,generation,revision,"
+                "dependency_start_json) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                 (message_id, project["subagent_id"], event_key, content, json.dumps(origin),
-                 time.time(), json.dumps(options or {}), aid, generation, revision),
+                 time.time(), json.dumps(options or {}), aid, generation, revision, marker),
             )
+            if self.assign and not inserted.rowcount:
+                raise ValueError("Conflicting assignment input")
+            wake = deps.affected_inputs(conn, aid) if self.assign else []
             if event_key is not None:
                 message_id = conn.execute("SELECT message_id FROM delegated_project_messages WHERE subagent_id=? AND event_key=?", (project["subagent_id"], event_key)).fetchone()[0]
+        deps.publish([mid for mid in wake if mid != message_id], bool(self.replace_generation))
         return message_id
 
     def claim(self, project):
@@ -374,6 +389,10 @@ class ProjectStore:
                 target = getattr(self.actor, "_resource_wake", None)
                 if target and target[2] != row["message_id"]:
                     return None
+                if not deps.admissible(conn, row):
+                    continue
+                if row["dependency_start_json"]:
+                    self._check_control(conn, project["subagent_id"])
                 if row["generation"] is not None:
                     from tools.assignments import assignment, progress
                     data = assignment(conn, row["assignment_id"])
@@ -381,7 +400,9 @@ class ProjectStore:
                         continue
                     if not resources.acquire(conn, row, data, self.actor, token, birth):
                         return None
-                    if data["generation"] == 1:
+                    if row["dependency_start_json"] and not deps.admissible(conn, row, claim=True):
+                        raise ValueError("Assignment dependencies changed during claim")
+                    if data["generation"] == 1 or entry["dependency_start_json"] == deps.PENDING:
                         progress(conn, data, "started")
                 conn.execute("UPDATE delegated_project_messages SET state='running',owner_pid=?,owner_started_at=?,claim_token=? WHERE message_id=?",
                              (os.getpid(), birth, token, row["message_id"]))
@@ -497,7 +518,11 @@ class ProjectStore:
             if reserved and archive:
                 conn.execute("""UPDATE delegated_project_messages SET state='cancelled',completed_at=?,
                     claim_token=NULL,published=1 WHERE subagent_id=? AND state='running'""", (time.time(), subagent_id))
-            return bool(reserved)
+            wake = [] if paused else [mid for (aid,) in conn.execute(
+                "SELECT assignment_id FROM assignments WHERE executor_id=?", (subagent_id,)
+            ) for mid in deps.affected_inputs(conn, aid)]
+        deps.publish(wake)
+        return bool(reserved)
 
     def save_workspace(self, subagent_id, info):
         self.mutate_workspace(subagent_id, lambda workspace, _conn: workspace.update(worktree=info), active_only=False)
@@ -556,6 +581,8 @@ class ProjectStore:
                 return "subagent_paused"
             if _assignment_state(conn, message_assignment_id(message)) == "paused":
                 return "assignment_paused"
+            if not deps.admissible(conn, message):
+                return "assignment_dependencies"
         return "not_claimed"
 
     def message(self, message_id):

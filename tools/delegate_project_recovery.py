@@ -51,13 +51,16 @@ def repair_legacy_completion_route(conn, event, payload):
     return repaired
 
 
-def publish_recovery_wakeups():
+def publish_recovery_wakeups(message_ids=None):
+    from tools.assignment_dependencies import admissible
     from tools.delegate_mail import publish_pending_mail
     # Quiet assignments never get a recovery event, so repair old rows before filtering.
-    with _transaction() as conn:
-        retire_mail_wakes(conn)
-    from tools.assignment_resources import recover
-    mail_count = recover() + publish_pending_mail()
+    mail_count = 0
+    if message_ids is None:
+        with _transaction() as conn:
+            retire_mail_wakes(conn)
+        from tools.assignment_resources import recover
+        mail_count = recover() + publish_pending_mail()
     alive = _owner_liveness()
     if alive is None:
         return mail_count
@@ -67,7 +70,7 @@ def publish_recovery_wakeups():
         asgn_join = "LEFT JOIN assignments a2 ON a2.assignment_id=COALESCE(m.assignment_id, p.assignment_id) " if has_assignments else ""
         asgn_quiet = "COALESCE(a2.status IN ('done','cancelled','blocked','paused'), 0) AS asgn_quiet " if has_assignments else "0 AS asgn_quiet "
         rows = conn.execute(
-            "SELECT p.parent_session_id,p.project_key,p.subagent_id,m.message_id,m.origin_json,m.options_json,m.generation,m.assignment_id,"
+            "SELECT m.state,m.revision,m.dependency_start_json,p.parent_session_id,p.project_key,p.subagent_id,m.message_id,m.origin_json,m.options_json,m.generation,m.assignment_id,"
             "json_extract(m.result_json,'$.status')='blocked' AND m.published=0 AS escalation,"
             "COALESCE(m.owner_pid,a.owner_pid) AS pid,"
             "CASE WHEN m.owner_pid IS NOT NULL THEN m.owner_started_at ELSE a.owner_started_at END AS started,"
@@ -78,10 +81,12 @@ def publish_recovery_wakeups():
             "WHERE (m.state IN ('pending','running') OR m.published=0) "
             "AND json_type(p.workspace_json, '$.goal_state') IS NULL "
             "AND NOT (m.state IN ('pending','running') AND m.generation IS NOT NULL AND a2.resources_json!='[]') "
-            "AND p.archived=0 AND p.paused=0"
+            "AND p.archived=0 AND p.paused=0 "
+            "AND (? IS NULL OR m.message_id IN (SELECT value FROM json_each(?)))",
+            (None if message_ids is None else 1, json.dumps(message_ids)),
         ).fetchall()
         live_projects = {row['subagent_id'] for row in rows if row['pid'] and alive(row['pid'], row['started'])}
-        rows = [row for row in rows if not mail_wake_satisfied(conn, row) and (
+        rows = [row for row in rows if admissible(conn, row) and not mail_wake_satisfied(conn, row) and (
                 row["escalation"] or (not row['asgn_quiet'] and _assignment_state(conn, row["assignment_id"]) == "open"))]
     count = mail_count
     for row in rows:
@@ -97,7 +102,16 @@ def publish_recovery_wakeups():
         summary = (f"Project {row['project_key']}, persistent subagent {sid}, has accepted work or a saved result awaiting delivery ({mid}). "
                    "Its old execution process is gone. Resume the saved project queue and inspect the existing "
                    "history/results before repeating external actions. Do not create another project child.")
-        if publish_wakeup(identity, mail_root or row['parent_session_id'], origin, summary):
+        if publish_wakeup(identity, mail_root or row['parent_session_id'], origin, summary,
+                          republish=bool(row["dependency_start_json"])):
+            if message_ids is not None:
+                from tools.async_delegation import _replay_pending
+                from tools.process_registry import process_registry
+                with _transaction() as conn:
+                    events = conn.execute("SELECT delegation_id,event_json,completed_at,dispatched_at "
+                                          "FROM async_delegations WHERE delegation_id=? AND delivery_state='pending'",
+                                          (identity,)).fetchall()
+                    _replay_pending(conn, events, process_registry.completion_queue, time.time())
             count += 1
     return count
 
@@ -146,6 +160,9 @@ def publish_wakeup(identity, parent, origin, summary, *, agent_message=False,
                 (event.get("session_key", ""), event.get("origin_ui_session_id", ""), parent, now, now,
                  json.dumps(event), json.dumps({"summary": summary}), parent, identity, _MAX_DELIVERY_ATTEMPTS),
             ).rowcount
+            if changed:
+                from tools.async_delegation import return_completion_offer
+                return_completion_offer(event)
             return changed == 1
         conn.execute("INSERT INTO async_delegations(delegation_id,origin_session,origin_ui_session_id,parent_session_id,state,dispatched_at,completed_at,updated_at,event_json,result_json,delivery_state,origin_session_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
             (identity, event.get("session_key", ""), event.get("origin_ui_session_id", ""), parent, "completed", now,
