@@ -148,6 +148,10 @@ def _retire(conn, r, pending):
         if r["input_state"] == "pending" and r["claim_token"] is None and pending:
             return
         if waiting and (pending or r["timer"]):
+            # Keep the ticket, but retire this input's right to release it.
+            if r["worker_done"] and not r["in_flight"] and r["claim_token"]:
+                conn.execute("UPDATE assignment_resource_requests SET claim_token=NULL "
+                             "WHERE ticket=? AND claim_token=?", (r["ticket"], r["claim_token"]))
             return
     if not r["worker_done"] or _effects(conn, r):
         conn.execute("UPDATE assignment_resource_requests SET state='draining' WHERE ticket=?", (r["ticket"],))
@@ -296,6 +300,10 @@ def released(conn, m):
     if not m.get("resource_ticket"):
         return
     ticket = m["resource_ticket"]
+    if not conn.execute("SELECT 1 FROM delegated_project_messages WHERE message_id=? AND state='running' "
+                        "AND claim_token=?", (m["message_id"], m["claim_token"])).fetchone():
+        settled(conn, m)
+        return
     for r in _requests(conn):
         if r["ticket"] == ticket and r["claim_token"] == m["claim_token"] and r["started"]:
             _failed(conn, r, "Execution ended without a receipt. Verify effects before retrying.")
@@ -316,7 +324,9 @@ def settled(conn, m, timer=False):
     if m.get("resource_ticket"):
         conn.execute("""UPDATE assignment_resource_requests SET timer=?,
             worker_done=CASE WHEN child_task_id IS NULL THEN 1 ELSE worker_done END
-            WHERE ticket=? AND claim_token=?""", (timer, m["resource_ticket"], m["claim_token"]))
+            WHERE ticket=? AND claim_token=? AND (NOT worker_done OR EXISTS (
+                SELECT 1 FROM delegated_project_messages WHERE message_id=? AND state='running' AND claim_token=?))""",
+            (timer, m["resource_ticket"], m["claim_token"], m["message_id"], m["claim_token"]))
 
 
 def waiting(conn: sqlite3.Connection, data: Row, current: str | None) -> bool:
@@ -391,11 +401,17 @@ def record_process(identity):
                 WHERE ticket=? AND claim_token=?""", (identity, owner._resource_ticket, owner._assignment_claim))
 
 
-def _exit(ticket, claim):
+def _exit(ticket, claim, task_id):
     from tools.delegate_project_store import _transaction
+    from tools.process_registry import process_registry
+    running = {p.id for p in process_registry.running_owned_by(task_id)}
     with changes(_transaction(), enroll=True) as conn:
-        conn.execute("UPDATE assignment_resource_requests SET worker_done=1 WHERE ticket=? AND claim_token=?",
-                     (ticket, claim))
+        row = conn.execute("SELECT process_ids_json FROM assignment_resource_requests "
+                           "WHERE ticket=? AND claim_token=?", (ticket, claim)).fetchone()
+        if row:
+            running.update(json.loads(row[0]))
+            conn.execute("UPDATE assignment_resource_requests SET worker_done=1,process_ids_json=? "
+                         "WHERE ticket=? AND claim_token=?", (json.dumps(sorted(running)), ticket, claim))
 
 
 @contextmanager
@@ -405,6 +421,7 @@ def worker(child):
         return
     from tools.delegate_project_store import _transaction
     ticket, claim = child._resource_ticket, child._assignment_claim
+    task_id = child._persistent_project_id
     try:
         with _transaction() as conn:
             verify(conn, child)
@@ -414,10 +431,10 @@ def worker(child):
     finally:
         future = getattr(child, "_resource_future", None)
         if future is None:
-            _exit(ticket, claim)
+            _exit(ticket, claim, task_id)
         else:
             context = copy_context()
-            future.add_done_callback(lambda _: context.run(_exit, ticket, claim))
+            future.add_done_callback(lambda _: context.run(_exit, ticket, claim, task_id))
 
 
 def pause_claim(m):

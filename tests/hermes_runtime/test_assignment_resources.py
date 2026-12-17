@@ -6,6 +6,7 @@ from threading import Barrier
 import pytest
 
 from tests.hermes_runtime.test_assignments import _actor
+from tools.assignment_resources import effect, record_process, recover, valid_wake, worker
 from tools.assignments import AssignmentStore, dispatch
 from tools.delegate_project_store import ProjectStore, _transaction
 
@@ -28,7 +29,6 @@ def test_persistent_spawn_keeps_declared_wake_unless_explicitly_overridden(actor
     with _transaction() as conn:
         row = conn.execute("SELECT json_extract(origin_json,'$.wake') FROM delegated_project_messages").fetchone()
         assert bool(row[0]) is expected
-
 
 
 def submit(actor, name, keys=("X",), **kwargs):
@@ -134,7 +134,6 @@ def wake(mid):
 
 def test_tool_operation_and_internal_step_fences(actor, main_home):
     from hermes_runtime.adapters.tool_operations import ToolOperationStore
-    from tools.assignment_resources import effect
     from tools.code_execution_runs import CodeRun
 
     store = ToolOperationStore(main_home[0])
@@ -176,7 +175,6 @@ def test_tool_operation_and_internal_step_fences(actor, main_home):
 
 def test_repeated_wait_is_not_an_attempt_or_a_reason_to_ignore_a_sibling(actor):
     from hermes_runtime.adapters.assignments_turn import review_open_assignments
-    from tools.assignment_resources import recover
     from tools.assignments import assignment, finish_state
 
     first, _ = submit(actor, "A")
@@ -215,7 +213,6 @@ def test_repeated_wait_is_not_an_attempt_or_a_reason_to_ignore_a_sibling(actor):
 
 @pytest.mark.parametrize("stage", ["queued", "ready", "delivered"])
 def test_cancel_before_claim(actor, stage):
-    from tools.assignment_resources import recover, valid_wake
     p, _ = submit(actor, "A")
     b, mid = submit(actor, "B")
     c, cm = submit(actor, "C")
@@ -243,7 +240,6 @@ def test_cancel_before_claim(actor, stage):
 
 
 def test_continuation_keeps_ticket_and_rejects_late_tool(actor):
-    from tools.assignment_resources import effect
     p, _ = submit(actor, "A")
     b, _ = submit(actor, "B")
     with ProjectStore(actor) as projects:
@@ -267,7 +263,6 @@ def test_continuation_keeps_ticket_and_rejects_late_tool(actor):
 
 def test_cancel_while_two_tools_and_timeout_future_are_still_running(actor):
     from concurrent.futures import Future
-    from tools.assignment_resources import effect, worker
     p, mid = submit(actor, "A")
     b, bm = submit(actor, "B")
     with ProjectStore(actor) as projects, AssignmentStore(actor) as store:
@@ -304,7 +299,6 @@ def test_cancel_while_two_tools_and_timeout_future_are_still_running(actor):
 
 
 def test_replacement_does_not_inherit_the_old_claim(actor):
-    from tools.assignment_resources import effect, worker
     from tools.delegate_projects import _enqueue_spawn
     p, _ = submit(actor, "A")
     aid = p["assignment_id"]
@@ -326,7 +320,6 @@ def test_replacement_does_not_inherit_the_old_claim(actor):
         assert holds() == {"X": new["resource_ticket"]}
         with effect(child(actor, new)):
             assert query("SELECT in_flight FROM assignment_resource_requests") == [(1,)]
-
 
 
 @pytest.mark.parametrize("raw_first", [False, True])
@@ -402,7 +395,6 @@ def test_declared_keys_only_for_explicit_resumable_executor(actor, monkeypatch):
 def test_profiles_and_claim_identity(actor, tmp_path):
     from hermes_constants import set_hermes_home_override, reset_hermes_home_override
     from hermes_state import SessionDB
-    from tools.assignment_resources import effect
 
     p, _ = submit(actor, "one")
     with ProjectStore(actor) as store:
@@ -429,7 +421,6 @@ def test_profiles_and_claim_identity(actor, tmp_path):
     assert holds() == {"X": msg["resource_ticket"]}
 
 
-
 def test_real_dispatch_replays_only_addressed_input(actor, main_home, monkeypatch):
     import asyncio
     from types import SimpleNamespace
@@ -437,7 +428,6 @@ def test_real_dispatch_replays_only_addressed_input(actor, main_home, monkeypatc
     from run_agent import AIAgent
     from tests.tools.test_delegate_mail_live import _response
     from tests.waiting import wait_until
-    from tools.assignment_resources import recover
 
     home, db = main_home
     (home / "config.yaml").write_text(
@@ -503,9 +493,7 @@ def test_real_dispatch_replays_only_addressed_input(actor, main_home, monkeypatc
         main.close()
 
 
-
 def test_dead_before_dispatch_keeps_priority_and_never_reexecutes_saved_answer(actor):
-    from tools.assignment_resources import recover, effect
     from tools.delegate_projects import recover_project_work
     p, mid = submit(actor, "A")
     second, sm = submit(actor, "B")
@@ -540,7 +528,6 @@ def test_dead_before_dispatch_keeps_priority_and_never_reexecutes_saved_answer(a
 
 
 def test_unknown_liveness_diagnosed_once_then_actual_death(actor, monkeypatch):
-    from tools.assignment_resources import recover, effect
     p, mid = submit(actor, "A")
     b, _ = submit(actor, "B")
     with ProjectStore(actor) as projects:
@@ -563,7 +550,6 @@ def test_unknown_liveness_diagnosed_once_then_actual_death(actor, monkeypatch):
 
 
 def test_delivery_budget_passes_priority_to_next_ready(actor):
-    from tools.assignment_resources import recover
     from tools.async_delegation import _MAX_DELIVERY_ATTEMPTS
     p, _ = submit(actor, "A")
     b, bm = submit(actor, "B")
@@ -585,7 +571,6 @@ def test_delivery_budget_passes_priority_to_next_ready(actor):
 
 
 def test_pending_and_held_across_ancestor_pause_resume(actor):
-    from tools.assignment_resources import effect, worker
     with AssignmentStore(actor) as store:
         parent = store.open(title="parent")["assignment_id"]
         p, _ = submit(actor, "A", parent_assignment_id=parent)
@@ -614,7 +599,6 @@ def test_pending_and_held_across_ancestor_pause_resume(actor):
 
 
 def test_timer_keeps_hold_until_expiry(actor, monkeypatch):
-    from tools.assignment_resources import recover
     timer = [{"id": "check"}]
     monkeypatch.setattr(AssignmentStore, "_active_cron_jobs", staticmethod(lambda _: timer))
     p, _ = submit(actor, "A")
@@ -630,9 +614,9 @@ def test_timer_keeps_hold_until_expiry(actor, monkeypatch):
         assert len(query("SELECT * FROM agentready_inbox")) == 1
 
 
-def test_background_handoff_and_missing_checkpoint(actor, monkeypatch):
+@pytest.mark.parametrize("handoff", [True, False])
+def test_background_handoff_and_missing_checkpoint(actor, monkeypatch, handoff):
     from types import SimpleNamespace
-    from tools.assignment_resources import effect, record_process, recover
     from tools.process_registry import process_registry
 
     p, _ = submit(actor, "A")
@@ -640,9 +624,14 @@ def test_background_handoff_and_missing_checkpoint(actor, monkeypatch):
     with ProjectStore(actor) as store:
         a = store.claim(p)
         proc = SimpleNamespace(id="proc_test", owner_task_id=p["subagent_id"], exited=False)
-        with effect(child(actor, a)):
-            record_process(proc.id)
-            proc.owner_task_id = "parent"
+        owner = child(actor, a)
+        with worker(owner), effect(owner):
+            if handoff:
+                record_process(proc.id)
+                proc.owner_task_id = "parent"
+            else:
+                monkeypatch.setattr(process_registry, "running_owned_by",
+                                    lambda task: [proc] if task == proc.owner_task_id and not proc.exited else [])
         finish(store, p, a)
         monkeypatch.setattr(process_registry, "get", lambda _: None)
         recover()
@@ -655,14 +644,11 @@ def test_background_handoff_and_missing_checkpoint(actor, monkeypatch):
         assert store.claim(b)
 
 
-
-
 def test_another_process_dies_after_claim_before_child(actor):
     import os
     from pathlib import Path
     import subprocess
     import sys
-    from tools.assignment_resources import recover
 
     p, pm = submit(actor, "A")
     b, _ = submit(actor, "B")
@@ -700,7 +686,6 @@ with SessionDB() as db, ProjectStore(SimpleNamespace(_session_db=db, session_id=
 
 
 def test_late_operation_completion_after_loss(actor, main_home):
-    from tools.assignment_resources import recover
     from hermes_runtime.adapters.tool_operations import ToolOperationStore
     p, mid = submit(actor, "A")
     b, _ = submit(actor, "B")
@@ -728,7 +713,6 @@ def test_late_operation_completion_after_loss(actor, main_home):
 
 
 def test_rejected_before_start_yields_without_inventing_new_wakes(actor):
-    from tools.assignment_resources import recover
     p, pm = submit(actor, "A")
     b, _ = submit(actor, "B")
     with ProjectStore(actor) as store:
@@ -768,12 +752,10 @@ def test_recheck_at_authorized_dispatch_blocks_cancelled_tool(actor, monkeypatch
         assert query("SELECT in_flight FROM assignment_resource_requests") == [(0,)]
 
 
-
 def test_detached_nested_result_goes_only_to_immediate_issuer(actor):
     from tests.hermes_runtime.test_assignments import _claim_child
     from tools.delegate_mail_work import prepare_result_mail
     from tools.delegate_projects import _SyncJoin, _enqueue_spawn, _dispatch_origin
-    from tools.assignment_resources import recover
 
     p, _ = submit(actor, "stand")
     with AssignmentStore(actor) as assignments, ProjectStore(actor) as projects:
@@ -804,7 +786,6 @@ def test_detached_nested_result_goes_only_to_immediate_issuer(actor):
 
 
 def test_same_generation_send_during_wait_and_compression(actor):
-    from tools.assignment_resources import effect
     from tools.delegate_projects import _enqueue_send
     p, _ = submit(actor, "A")
     second, sm = submit(actor, "B")
@@ -854,3 +835,45 @@ def test_pause_project_archive_and_failed_close(actor):
         assert not projects.claim(b)
         assert not requests()
 
+
+def test_late_release_after_technical_settle_cannot_discard_the_reserved_interval(actor, monkeypatch):
+    monkeypatch.setattr(AssignmentStore, "_active_cron_jobs", staticmethod(lambda _: [{"id": "still-due"}]))
+    p, _ = submit(actor, "A")
+    second, _ = submit(actor, "B")
+    with ProjectStore(actor) as store:
+        first = store.claim(p)
+        finish(store, p, first)
+        assert not store.claim(second)
+        store.release(first)
+        recover()
+        assert holds() == {"X": first["resource_ticket"]}
+        assert not store.claim(second)
+
+
+def test_crash_before_wake_recovers_once_with_two_consumers(actor, monkeypatch):
+    p, _ = submit(actor, "A")
+    second, mid = submit(actor, "B")
+
+    def unavailable(*args, **kwargs):
+        raise OSError("publication unavailable")
+
+    with ProjectStore(actor) as store:
+        first = store.claim(p)
+        assert not store.claim(second)
+        with monkeypatch.context() as patch:
+            patch.setattr("tools.delegate_project_recovery.publish_wakeup", unavailable)
+            finish(store, p, first)
+        assert requests() == [(mid, "ready", None)]
+        assert not query("SELECT * FROM async_delegations")
+    start = Barrier(2)
+
+    def consume(_):
+        with ProjectStore(actor) as projects:
+            recover()
+            start.wait(15)
+            return projects.claim(second)
+
+    with ThreadPoolExecutor(2) as pool:
+        only, = filter(None, pool.map(consume, range(2)))
+    assert only["message_id"] == mid
+    assert wake(mid)["resource_ticket"] == only["resource_ticket"]
