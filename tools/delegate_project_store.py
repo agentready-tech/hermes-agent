@@ -88,7 +88,7 @@ def retire_mail_wakes(conn, *, subagent_id=None, assignment_id=None):
         result = {"status": "cancelled", "reason": reason, "summary": f"Mailbox wake cancelled: {reason}"}
         conn.execute(
             "UPDATE delegated_project_messages SET state='cancelled',completed_at=?,published=1,"
-            "claim_token=NULL,result_json=? WHERE message_id=?", (time.time(), json.dumps(result), mid),
+            "claim_token=NULL,decision='technical',result_json=? WHERE message_id=?", (time.time(), json.dumps(result), mid),
         )
 
 
@@ -112,16 +112,14 @@ def _assignment_state(conn, assignment_id):
 def project_owner(conn, row):
     """The project's physical session stays put when its issuer changes."""
     project = dict(row)
-    if project["assignment_id"]:
-        parent = conn.execute("""SELECT p.session_id,a.parent_assignment_id
-            FROM assignments a JOIN assignments issuer ON issuer.assignment_id=a.parent_assignment_id
-            JOIN delegated_projects p ON p.subagent_id=issuer.executor_id
-            WHERE a.assignment_id=? AND (p.session_id=? OR a.executor_id=? OR EXISTS (
+    if project["assignment_id"] and (parent := deps.assigned_issuer(conn, project["assignment_id"])):
+        issuer, session = parent
+        if session == project["parent_session_id"] or conn.execute("""SELECT 1 FROM assignments a
+            WHERE a.assignment_id=? AND (a.executor_id=? OR EXISTS (
                 SELECT 1 FROM delegated_project_messages m WHERE m.assignment_id=a.assignment_id
                 AND m.subagent_id=? AND m.generation IS NOT NULL))""",
-            (project["assignment_id"], project["parent_session_id"], project["subagent_id"], project["subagent_id"])).fetchone()
-        if parent:
-            project.update(parent_session_id=parent[0], issuer=parent[1])
+            (project["assignment_id"], project["subagent_id"], project["subagent_id"])).fetchone():
+            project.update(parent_session_id=session, issuer=issuer)
     return project
 
 

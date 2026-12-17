@@ -165,11 +165,12 @@ def write_result_mail(conn, message, _result, prepared, *, detached=False):
     envelope = prepared["quiet"]
     logical = envelope["origin"].get("subject")
     if logical:
+        from tools.assignment_dependencies import issuer
         from tools.assignments import assignment
         data = assignment(conn, logical)
         if data["generation"] != message["generation"]:
             return False
-        envelope["origin"]["assignment_id"] = data["parent_assignment_id"]
+        envelope["origin"]["assignment_id"] = issuer(conn, data)[0]
         envelope["origin"]["wake"] = True
         if _result.get("status") == "blocked":
             import hashlib

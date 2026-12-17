@@ -519,6 +519,8 @@ def _enqueue_send(parent, store, subagent_id, message, origin, event_id, assignm
     # A retried event_id is the same input: report it without unblocking or unpausing anything.
     mid = store.existing_message_id(subagent_id, event_id)
     previous = store.message(mid) if mid else None
+    if previous and assignment_id and previous["assignment_id"] != aid:
+        raise ValueError("Conflicting assignment input")
     if previous and (store.report_id or previous["dependency_start_json"]):
         if previous["assignment_id"] != aid or previous["content"] and previous["content"] != message:
             raise ValueError("Conflicting return for this report")

@@ -25,9 +25,6 @@ async def dispatch_project_mail(runner, event, parent_session):
 
         task = asyncio.create_task(asyncio.to_thread(recover_project_work, parent, {project_id}))
         runner._retain_background_task(task)
-    if handled is False:
-        from tools.async_delegation import return_completion_offer
-        return_completion_offer(event)
     return handled
 
 

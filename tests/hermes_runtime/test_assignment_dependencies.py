@@ -939,3 +939,183 @@ def test_transport_capacity_releases_same_snapshot(actor, monkeypatch):
         wait_until(lambda: projects.message(mid)["published"] == 1, timeout=20)
         assert seen == [mid]
         assert projects.message(mid)["dependency_start_json"] == row["dependency_start_json"]
+
+
+def test_send_cannot_reuse_another_receipt(actor):
+    source = plan(actor, "source")
+    d = plan(actor, "D", depends_on=[source])
+    with ProjectStore(actor) as projects, AssignmentStore(actor) as assignments:
+        p = projects.create("existing", "original", None)
+        mid = projects.enqueue(p, "original", ROUTE, "same")
+        ordinary = projects.claim(p)
+        assert ordinary["message_id"] == mid
+        assert projects.settle(p, ordinary, {"status": "completed", "summary": "done"})
+        response = call(
+            actor,
+            action="send",
+            message="review",
+            subagent_id=p["subagent_id"],
+            assignment_id=d,
+            event_id="same",
+        )
+        assert "error" in response
+        assert not assignments.get(d)["dependency_message_id"]
+
+
+@pytest.mark.parametrize("intermediate", [False, True])
+def test_prepared_input_follows_newly_assigned_parent(actor, intermediate):
+    root = plan(actor, "Group")
+    parent = plan(actor, "Section", parent_assignment_id=root) if intermediate else root
+    a = plan(actor, "A", parent_assignment_id=parent)
+    d = plan(actor, "D", parent_assignment_id=parent, depends_on=[a])
+    entry = queue(actor, d, "D")
+    if intermediate:
+        change(actor, "close", assignment_id=a, result="OK")
+        with ProjectStore(actor) as projects:
+            original = projects.claim(projects.get(entry["subagent_id"]))
+            projects.release(original)
+    owner, _, _ = _claim_child(actor, root, "new-owner")
+    if not intermediate:
+        change(owner, "close", assignment_id=a, result="OK")
+    with ProjectStore(owner) as projects:
+        worker = projects.get(entry["subagent_id"])
+        claim = projects.claim(worker)
+        assert claim["message_id"] == entry["message_id"]
+        _settle_report(owner, worker, claim, "comparison")
+    with MailStore(owner) as inbox, MailStore(actor) as main:
+        (row,) = inbox.pending()
+        assert row["event_key"] == "result:" + entry["message_id"]
+        assert json.loads(row["origin_json"])["assignment_id"] == root
+        assert not main.pending()
+
+
+def test_hold_survives_replay(actor):
+    a = plan(actor, "source")
+    d = plan(actor, "D", depends_on=[a])
+    entry = queue(actor, d, "D")
+    change(
+        actor,
+        "update",
+        assignment_id=d,
+        status="blocked",
+        blocker="approval",
+        unblock="confirm",
+    )
+    (replay,) = spawn(actor, d, "D")["projects"]
+    assert replay["message_id"] == entry["message_id"]
+    with AssignmentStore(actor) as store, ProjectStore(actor) as projects:
+        store.close(a, result="OK")
+        assert store.get(d)["status"] == "blocked"
+        assert not projects.claim(projects.get(entry["subagent_id"]))
+
+
+def test_unavailable_notice_follows_paused_recipient(actor):
+    root = plan(actor, "Group")
+    owner, _, _ = _claim_child(actor, root, "owner")
+    a = plan(owner, "A")
+    d = plan(owner, "D", depends_on=[a])
+    change(owner, "close", assignment_id=a, outcome="cancelled")
+    with AssignmentStore(actor) as store, MailStore(owner) as inbox:
+        (notice,) = inbox.pending()
+        store.pause(root)
+        assert not inbox.pending()
+        store.resume(root)
+        (after,) = inbox.pending()
+        assert notice["message_id"] == after["message_id"] and d in after["content"]
+
+
+@pytest.mark.asyncio
+async def test_gateway_defer_has_only_one_retry_owner(actor, main_home, monkeypatch):
+    import asyncio
+    from queue import Queue
+
+    from hermes_runtime.adapters.state import main_gateway_origin
+    from tests.hermes_runtime.test_main_cron_wake import owner
+    from tests.waiting import async_wait_until
+    from tools.async_delegation import sweep_orphaned_completions
+    from tools.process_registry import process_registry
+
+    home, db = main_home
+    runner, _ = await owner(home, db, monkeypatch, "dependency-gateway")
+    inbox = Queue()
+    monkeypatch.setattr(process_registry, "completion_queue", inbox)
+    a = plan(actor, "source")
+    d = plan(actor, "D", depends_on=[a])
+    route = dict(main_gateway_origin(session_store=runner.session_store), wake=True)
+    with ProjectStore(actor) as projects, AssignmentStore(actor) as store:
+        (entry,) = _enqueue_spawn(actor, projects, [{"project": "D", "goal": "report"}], route, d)
+        store.close(a, result="OK")
+        store.pause(d)
+        (evt,) = wakes(db, entry["message_id"])
+        assert inbox.qsize() == 1
+
+        def delivery():
+            return tuple(
+                db._read_one(
+                    "SELECT delivery_state, delivery_claim, delivery_attempts, updated_at FROM async_delegations "
+                    "WHERE delegation_id=?",
+                    (evt["delegation_id"],),
+                )
+            )
+
+        before = delivery()
+        runner._running = True
+        watcher = asyncio.create_task(runner._async_delegation_watcher(interval=60))
+        try:
+            await async_wait_until(lambda: delivery() != before and delivery()[1] is None, timeout=45)
+        finally:
+            runner._running = False
+            watcher.cancel()
+            await asyncio.gather(watcher, return_exceptions=True)
+            runner.session_store.close_all_db_handles()
+        assert delivery()[:3] == ("pending", None, 0)
+        assert not projects.claim(projects.get(entry["subagent_id"]))
+        store.resume(d)
+        sweep_orphaned_completions(inbox)
+        assert inbox.qsize() == 1
+        assert inbox.get_nowait()["delegation_id"] == evt["delegation_id"]
+
+
+def test_timer_cannot_replace_prepared_start(actor, monkeypatch):
+    from cron.jobs import create_job
+    from hermes_runtime.standalone.events import admit_cron, main_schedule_origin
+    from tools.delegate_mail_work import ensure_mail_input
+
+    a = plan(actor, "source")
+    d = plan(actor, "D", depends_on=[a])
+    entry = queue(actor, d, "D")
+    monkeypatch.setattr("hermes_runtime.adapters.state.main_gateway_origin", lambda: ROUTE)
+    job = create_job("Check later", "every 5m", assignment_id=d, origin=main_schedule_origin())
+    ok, _, mail_id, _ = admit_cron(job, execution_id="one")
+    assert ok
+    with ProjectStore(actor) as projects, AssignmentStore(actor) as store:
+        p = projects.get(entry["subagent_id"])
+        assert not ensure_mail_input(actor, projects, p, mail_id=mail_id)
+        assert not projects.claim(p)
+        store.close(a, result="ok")
+        assert projects.claim(p)["message_id"] == entry["message_id"]
+
+
+def test_retired_unclaimed_mail_does_not_supersede_accepted_report(actor):
+    from tools.delegate_mail_work import ensure_mail_input
+
+    a = plan(actor, "source")
+    d = plan(actor, "D", depends_on=[a])
+    entry = queue(actor, d, "D")
+    _, worker, message = _claim_child(actor, a, "A")
+    report = _settle_report(actor, worker, message)
+    accept(actor, a, report)
+    with (
+        MailStore(actor) as mail,
+        ProjectStore(actor) as projects,
+        AssignmentStore(actor) as store,
+    ):
+        receipt = mail.send(worker["subagent_id"], "note", "note")
+        wake = ensure_mail_input(actor, projects, worker, mail_id=receipt["message_id"])
+        assert wake
+        store.pause(a)
+        assert projects.message(wake)["state"] == "cancelled"
+        assert not projects.claim(projects.get(entry["subagent_id"]))
+        store.resume(a)
+        assert store.get(d)["dependency_reports"] == [report]
+        assert projects.claim(projects.get(entry["subagent_id"]))["message_id"] == entry["message_id"]

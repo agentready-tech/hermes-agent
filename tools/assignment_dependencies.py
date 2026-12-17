@@ -352,16 +352,24 @@ def admissible(conn: Connection, message: Record, *, claim: bool = False) -> boo
     depth = sum(bool(a["executor_id"]) for a in ancestors(conn, aid))
     if depth > _get_max_spawn_depth() or (depth > 1 and not _get_orchestrator_enabled()):
         return False
-    if snapshot is not None:
-        return _visible(conn, data, snapshot)
-    results, waiting = inputs(conn, data, sources(conn, aid))
-    if waiting or data["revision"] != message["revision"]:
+    if snapshot is None:
+        results, waiting = inputs(conn, data, sources(conn, aid))
+        if waiting or data["revision"] != message["revision"]:
+            return False
+        if claim:
+            message["dependency_start_json"] = json.dumps({"inputs": results}, ensure_ascii=False)
+    elif not _visible(conn, data, snapshot):
         return False
     if claim:
-        message["dependency_start_json"] = json.dumps({"inputs": results}, ensure_ascii=False)
+        # A previously self-managed parent may have acquired an executor since preparation.
+        origin = json.loads(message["origin_json"])
+        if origin.get("wake") and issuer(conn, data)[0]:
+            root = list(ancestors(conn, aid))[-1]["parent_session_id"]
+            origin.update(wake=False, mail_results=True, project_mail_root=root)
+            message["origin_json"] = json.dumps(origin)
         conn.execute(
-            "UPDATE delegated_project_messages SET dependency_start_json=? WHERE message_id=?",
-            (message["dependency_start_json"], start[0]),
+            "UPDATE delegated_project_messages SET dependency_start_json=?,origin_json=? WHERE message_id=?",
+            (message["dependency_start_json"], message["origin_json"], start[0]),
         )
     return True
 
@@ -426,6 +434,18 @@ def _address(conn: Connection, data: Record) -> tuple[str | None, str] | None:
     row = conn.execute("SELECT session_id FROM delegated_projects WHERE subagent_id=?", (target,)).fetchone()
     if row:
         return owner, row[0]
+
+
+def assigned_issuer(conn: Connection, aid: str) -> tuple[str, str] | None:
+    """Resolve the same nearest delegated ancestor for project control and result mail."""
+    row = conn.execute(
+        "SELECT parent_session_id,parent_assignment_id FROM assignments WHERE assignment_id=?",
+        (aid,),
+    ).fetchone()
+    if row and row[1]:
+        target = _address(conn, dict(parent_session_id=row[0], parent_assignment_id=row[1]))
+        if target and target[0]:
+            return target[0], target[1]
 
 
 def notify(conn: Connection, closed: list[str], actor: Any) -> bool:
