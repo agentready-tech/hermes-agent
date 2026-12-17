@@ -7,6 +7,7 @@ import logging
 import time
 import uuid
 
+from tools import assignment_dependencies as deps
 from tools.delegate_project_store import ProjectStore, _transaction, message_assignment_id
 
 logger = logging.getLogger(__name__)
@@ -145,8 +146,11 @@ def _build_child(parent, store, project, message):
             keys = ("assignment_id", "goal", "criteria", "constraints", "revision", "required_steps",
                     "missing_steps", "open_children", "accepted_id", "stage", "blocker", "unblock")
             context = {k: current[k] for k in keys}
+            with _transaction() as conn:
+                context.update(deps.materials_for_child(conn, current))
             context["children"] = [{k: c[k] for k in ("assignment_id", "title", "step_key", "executor_id",
-                "generation", "revision", "status", "report_id", "accepted_id", "blocker", "unblock")}
+                "generation", "revision", "status", "report_id", "accepted_id", "blocker", "unblock",
+                "depends_on", "dependency_state", "dependency_held", "dependency_issue", "waiting_for", "dependency_message_id", "dependency_reports") if k in c}
                 for c in assignments.list() if c["assignment_id"] != child._assignment_id]
             accepted = store.db._read_one("SELECT evidence,reason,result_json FROM delegated_project_messages WHERE message_id=?",
                                           (current["accepted_id"],))
@@ -159,6 +163,7 @@ def _build_child(parent, store, project, message):
             if feedback:
                 context["feedback"] = feedback[0]
             context["instructions"] = ("Open each child assignment with its own step_key and revision. "
+                "For depends_on, prepare one named project now. It starts after acceptance without polling. "
                 "Pass its ID to spawn. Accept via close(accept_report_id,reason,evidence) or return feedback "
                 "via send(report_id). For a wait specify blocker and unblock. Report your own outcome in the final reply.")
         text += "\n[Assignment] " + json.dumps(context, ensure_ascii=False)
@@ -384,7 +389,7 @@ def _resolve_assignment_id(parent, assignment_id, *, fallback=None):
             asgn = astore.get(cid)
         if asgn["status"] in TERMINAL_STATUSES:
             raise ValueError(f"Assignment {cid} is {asgn['status']} and cannot accept new work")
-        if asgn["status"] == "paused":
+        if asgn["status"] == "paused" and not asgn.get("dependency_message_id"):
             raise ValueError(
                 f"Assignment {cid} is paused; resume it with action='assignment', op='update', "
                 "status='active' before spawning or messaging workers"
@@ -475,6 +480,10 @@ def _enqueue_spawn(parent, store, tasks, origin, assignment_id):
     aid = _resolve_assignment_id(parent, assignment_id)
     keys = _spawn_keys(store, tasks)
     store.assign = bool(assignment_id and len(tasks) == 1 and aid != getattr(parent, "_assignment_id", None))
+    store.explicit_assignment = store.assign and bool(tasks[0].get("project"))
+    if aid and not store.explicit_assignment:
+        with _transaction() as conn:
+            deps.prepare(conn, aid, origin, explicit=False, replacing=False)
     if store.replace_generation is not None and not store.assign:
         raise ValueError("Replacement requires one explicit assignment")
     if store.assign:
@@ -509,12 +518,15 @@ def _enqueue_send(parent, store, subagent_id, message, origin, event_id, assignm
         raise ValueError("Project is archived")
     # A retried event_id is the same input: report it without unblocking or unpausing anything.
     mid = store.existing_message_id(subagent_id, event_id)
-    if mid and store.report_id:
-        previous = store.message(mid)
+    previous = store.message(mid) if mid else None
+    if previous and assignment_id and previous["assignment_id"] != aid:
+        raise ValueError("Conflicting assignment input")
+    if previous and (store.report_id or previous["dependency_start_json"]):
         if previous["assignment_id"] != aid or previous["content"] and previous["content"] != message:
             raise ValueError("Conflicting return for this report")
     if mid is None:
         store.assign = bool(aid and aid != getattr(parent, "_assignment_id", None))
+        store.explicit_assignment = bool(assignment_id)
         if not store.assign:
             _activate_assignment(parent, aid)
             store.pause(subagent_id, False)
@@ -592,6 +604,13 @@ def _project_action(parent, store, action, tasks, subagent_id, message, query, e
         raise ValueError("Unknown project action")
     if store.blocked_return:
         return store.blocked_return
+    if len(entries) == 1:
+        receipt = store.message(entries[0]["message_id"])
+        if receipt["dependency_start_json"] and receipt["state"] == "pending":
+            reason = store.pending_reason(receipt)
+            if reason != "not_claimed":
+                entries[0].update(status="pending", generation=receipt["generation"], pending_reason=reason)
+                return {"projects": entries, "results": []}
     token = _collect_project_results.set(True)
     try:
         results = recover_projects(parent)

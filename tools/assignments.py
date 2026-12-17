@@ -12,6 +12,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from tools import assignment_dependencies as deps
 from tools.async_delegation import _connect
 from tools.registry import tool_error
 
@@ -364,6 +365,8 @@ def finish_state(conn, data, current=None, *, timer_result=False):
     if data["status"] == "blocked" and data["blocker"] and data["unblock"]:
         return "wait"
     aid = data["assignment_id"]
+    if mode := deps.finish(conn, data):
+        return mode
     workers = conn.execute(
         """SELECT m.state,m.owner_pid,m.owner_started_at FROM delegated_project_messages m
         JOIN delegated_projects p USING(subagent_id) WHERE m.assignment_id=? AND m.message_id IS NOT ?
@@ -532,7 +535,7 @@ class AssignmentStore:
             migrate_legacy_goals(conn)
             data = assignment(conn, canonical_assignment_id(assignment_id))
             check_owner(conn, self.actor, data, self_update=True)
-            return {**data, **requirements(conn, data)}
+            return deps.describe(conn, {**data, **requirements(conn, data)}, self.actor)
 
     def open(
         self,
@@ -547,6 +550,7 @@ class AssignmentStore:
         revision="",
         required_steps=None,
         requires_human=False,
+        depends_on=deps.UNSET,
     ):
         from tools.delegate_tool import _get_max_spawn_depth
 
@@ -576,7 +580,9 @@ class AssignmentStore:
                     (parent_assignment_id, *lineage, step_key, tracker),
                 ).fetchone()
                 if existing:
-                    return assignment(conn, existing[0])
+                    data = assignment(conn, existing[0])
+                    deps.replace(conn, self.actor, data, depends_on, existing=True)
+                    return deps.describe(conn, data, self.actor)
             aid = "asgn-" + uuid.uuid4().hex
             conn.execute(
                 "INSERT INTO assignments(assignment_id,parent_session_id,title,goal,criteria,constraints,"
@@ -599,7 +605,9 @@ class AssignmentStore:
                     requires_human,
                 ),
             )
-            return assignment(conn, aid)
+            data = assignment(conn, aid)
+            deps.replace(conn, self.actor, data, depends_on)
+            return deps.describe(conn, data, self.actor)
 
     def list(self, *, include_closed=False, limit=30):
         with _transaction() as conn:
@@ -616,7 +624,7 @@ class AssignmentStore:
                     check_owner(conn, self.actor, data, self_update=True)
                 except ValueError:
                     continue
-                result.append({**data, **requirements(conn, data)})
+                result.append(deps.describe(conn, {**data, **requirements(conn, data)}, self.actor))
                 if len(result) >= limit:
                     break
             return result
@@ -771,10 +779,13 @@ class AssignmentStore:
                 ),
             )
             if current["status"] in TERMINAL_STATUSES:
+                if "depends_on" in fields:
+                    raise ValueError("Assignment is already closed")
                 if status == current["status"] and fields.get("accept_report_id") == current["accepted_id"]:
                     self._decision(conn, current, fields)
                     return current
                 raise ValueError("Assignment is already closed")
+            deps.replace(conn, self.actor, current, fields.get("depends_on", deps.UNSET))
             changes = self._changes(conn, current, fields)
             if fields.get("accept_report_id") and assignment(conn, cid)["idle_count"] >= ASSIGNMENT_NO_PROGRESS_LIMIT:
                 status = None
@@ -791,6 +802,7 @@ class AssignmentStore:
             cols = ", ".join(f"{key}=?" for key in changes)
             conn.execute(f"UPDATE assignments SET {cols} WHERE assignment_id=?", (*changes.values(), cid))
             updated = assignment(conn, cid)
+            deps.sync_revision(conn, updated)
             if current.get("escalation"):
                 updated["escalation"] = current["escalation"]
             if status == "done":
@@ -820,6 +832,10 @@ class AssignmentStore:
             for aid in affected:
                 if status in TERMINAL_STATUSES:
                     self._cancel(conn, aid, now)
+            mail = status in TERMINAL_STATUSES and deps.notify(conn, affected, self.actor)
+            wake = deps.affected_inputs(conn, cid)
+            updated = deps.describe(conn, updated, self.actor)
+        deps.publish(wake, mail or (current["status"] in {"paused", "blocked"} and status in {"active", "waiting"}))
         if status in TERMINAL_STATUSES:
             for aid in affected:
                 self._remove_cron_jobs(aid)
@@ -871,11 +887,12 @@ class AssignmentStore:
     def activity(self, assignment_id: str) -> dict[str, Any]:
         cid = canonical_assignment_id(assignment_id)
         with _transaction() as conn:
-            running = bool(conn.execute(
-                "SELECT 1 FROM delegated_project_messages m JOIN delegated_projects p USING(subagent_id) "
-                "WHERE m.assignment_id=? AND m.state IN ('pending', 'running') AND p.paused=0 AND p.archived=0 LIMIT 1",
+            conn.row_factory = sqlite3.Row
+            running = any(deps.admissible(conn, row) for row in conn.execute(
+                "SELECT m.* FROM delegated_project_messages m JOIN delegated_projects p USING(subagent_id) "
+                "WHERE m.assignment_id=? AND m.state IN ('pending', 'running') AND p.paused=0 AND p.archived=0",
                 (cid,),
-            ).fetchone())
+            ))
         jobs = self._active_cron_jobs(cid)
         next_runs = sorted(j["next_run_at"] for j in jobs if isinstance(j.get("next_run_at"), str))
         return {"running_workers": running, "active_timers": bool(jobs), "next_check_at": next_runs[0] if next_runs else None}
@@ -992,10 +1009,12 @@ _OP_HANDLERS = {
     "list": _handle_list,
 }
 _DECIDE = {"accept_report_id", "reason", "evidence", "result"}
-_UPDATE = _DECIDE | {"required_steps", "revision", "requires_human", "human_approved"}
-_OPEN = {"parent_assignment_id", "step_key", "required_steps", "revision", "requires_human"}
+_UPDATE = _DECIDE | {"depends_on", "required_steps", "revision", "requires_human", "human_approved"}
+_OPEN = {"depends_on", "parent_assignment_id", "step_key", "required_steps", "revision", "requires_human"}
 _SCHEMA_FIELDS.update({key: {"type": "string"} for key in _UPDATE | _OPEN | {"report_id"}})
-_SCHEMA_FIELDS.update(required_steps={"type":"array", "items":{"type":"string"}},
+_SCHEMA_FIELDS.update(depends_on={"type":"array", "items":{"type":"string"}, "uniqueItems":True,
+                                 "description":"Open/update only. Replace required assignment IDs before first start."},
+                      required_steps={"type":"array", "items":{"type":"string"}},
                       requires_human={"type":"boolean"}, human_approved={"type":"boolean"},
                       replace_generation={"type":"integer"})
 _OP_FIELDS = {

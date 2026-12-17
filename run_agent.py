@@ -1357,6 +1357,9 @@ class AIAgent(
             from tools.assignments import dispatch
 
             return dispatch(self, function_args)
+        from tools.assignment_dependencies import invalid_placement
+        if error := invalid_placement(function_args):
+            return error
         from tools.delegate_tool import _strip_model_hidden_task_fields, delegate_task as _delegate_task
         # Top-level MODEL delegations always run in the background (handle returned, results re-enter as
         # messages). An ORCHESTRATOR SUBAGENT (depth > 0) stays synchronous — it needs results in-turn and

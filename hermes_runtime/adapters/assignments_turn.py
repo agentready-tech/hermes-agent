@@ -106,6 +106,10 @@ def record_wake_assignments(agent: Any, prompt: str, kwargs: dict[str, Any]) -> 
                 lines.append(f"Revision: {data['revision']}, generation: {data['generation']}, "
                              f"missing: {data['missing_steps']}, open: {data['open_children']}, "
                              f"report: {data['report_id']}, accepted: {data['accepted_id']}")
+                if "dependency_state" in data:
+                    lines.append(f"Dependencies: {data['dependency_state']}, held={data['dependency_held']}, inputs={data['depends_on']}, "
+                                 f"waiting={data['waiting_for']}, message={data['dependency_message_id']}, "
+                                 f"reports={data['dependency_reports']}, issue={data['dependency_issue']}")
                 if data["blocker"]:
                     lines.append(f"Blocked: {data['blocker']}. Next: {data['unblock']}")
                 if data["stage"]:
