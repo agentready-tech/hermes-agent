@@ -49,23 +49,37 @@ class ToolOperationStore:
         self.home = home
         self.inbox = HomeInbox(home)
 
-    def admit(self, session_id, uid, call_id, name, args, resource, group, *, internal=False):
+    @staticmethod
+    def conflict(conn, keys, group=None, ticket=None):
+        for key in keys:
+            if conn.execute("SELECT 1 FROM assignment_resource_holds WHERE resource_key=? AND ticket IS NOT ?",
+                            (key, ticket)).fetchone():
+                return key, None
+            row = conn.execute("SELECT operation_id FROM tool_operations WHERE resource_key=? "
+                               "AND group_id IS NOT ? AND state='running' LIMIT 1", (key, group)).fetchone()
+            if row:
+                return key, row[0]
+
+    def admit(self, session_id, uid, call_id, name, args, resource, group, *, internal=False, owner=None):
         """Reserve identity and resource before dispatch. A replay never executes twice."""
         with self.inbox.transaction() as conn:
             row = conn.execute("SELECT * FROM tool_operations WHERE tool_call_uid=?", (uid,)).fetchone()
             if row:
                 return dict(row), False
-            busy = conn.execute("SELECT operation_id FROM tool_operations WHERE resource_key=? "
-                "AND group_id<>? AND state='running' LIMIT 1", (resource, group)).fetchone()
+            from tools.assignment_resources import verify
+            ticket = verify(conn, owner) if owner is not None else None
+            busy = self.conflict(conn, [resource], group, ticket)
             if busy:
-                return {"status": "not_started", "waiting_for": busy[0],
+                return {"status": "not_started", **({"waiting_for": busy[1]} if busy[1] else {}),
                     "reason": "resource_busy",
                     "message": "This call did not start because the resource is in use. "
                     "Check the owning operation's outcome before retrying; this receipt does not register a wakeup."}, False
+            if ticket:
+                conn.execute("UPDATE assignment_resource_requests SET started=1 WHERE ticket=?", (ticket,))
             identity = "op-" + uuid.uuid4().hex
-            conn.execute("INSERT INTO tool_operations(operation_id,session_id,tool_call_uid,tool_call_id,tool_name,"
+            conn.execute("INSERT INTO tool_operations(resource_ticket,operation_id,session_id,tool_call_uid,tool_call_id,tool_name,"
                 "arguments_json,origin_json,resource_key,group_id,owner_pid,owner_birth,state,created_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", (identity, session_id, uid, call_id, name,
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (ticket, identity, session_id, uid, call_id, name,
                 json.dumps(args, ensure_ascii=False), json.dumps(_capture_origin()), resource, group, os.getpid(),
                 psutil.Process().create_time(), "running", time.time()))
             if internal:
@@ -80,9 +94,11 @@ class ToolOperationStore:
             return dict(row) if row else None
 
     def complete(self, identity, result, *, failed=False):
-        with self.inbox.transaction() as conn:
+        from tools.assignment_resources import operation_changes
+        with operation_changes(self.inbox) as conn:
             conn.execute("UPDATE tool_operations SET state=?,result_json=?,finished_at=? "
-                "WHERE operation_id=? AND state='running'", ("failed" if failed else "completed",
+                "WHERE operation_id=? AND (state='running' OR (state='outcome_unknown' AND resource_ticket IS NOT NULL))",
+                ("failed" if failed else "completed",
                 json.dumps(result, ensure_ascii=False), time.time(), identity))
         self.publish(identity)
 
@@ -129,8 +145,9 @@ class ToolOperationStore:
 
     def recover(self, *, finished_group=None):
         """Reconcile canonical results, dead workers and the completion/outbox crash window."""
+        from tools.assignment_resources import operation_changes
         self.inbox.acknowledge_recorded()
-        with self.inbox.transaction() as conn:
+        with operation_changes(self.inbox) as conn:
             rows = conn.execute("SELECT * FROM tool_operations WHERE delivered_at IS NULL OR state='running'").fetchall()
             for row in rows:
                 if row["state"] != "running" and not row["deferred"] and conn.execute(

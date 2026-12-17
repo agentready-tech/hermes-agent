@@ -113,6 +113,9 @@ MAIN_SCHEDULE_INSTRUCTIONS = (
 
 MAIN_ASSIGNMENT_INSTRUCTIONS = (
     "## Accepted assignments in the main conversation\n"
+    "For shared resources declare all exact case-sensitive skill keys in resources on assignment open. "
+    "Assign one persistent project explicitly for deployment through final verification. Never nest resource "
+    "requests or report before remote work stops. Resource waits resume automatically. Do not poll.\n"
     "Open an assignment with delegate_task(action='assignment', op='open', title=..., goal=..., criteria=...) "
     "when taking multi-step work or an ongoing responsibility beyond a direct one-off reply. "
     "Open it before delegating workers or scheduling follow-up timers, and include tracker_ref when tracking an external issue.\n"

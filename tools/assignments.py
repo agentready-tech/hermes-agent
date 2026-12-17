@@ -12,6 +12,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from tools import assignment_resources as resources_store
 from tools.async_delegation import _connect
 from tools.registry import tool_error
 
@@ -39,7 +40,7 @@ _COLUMNS = (
     "assignment_id", "parent_session_id", "title", "goal", "criteria", "constraints",
     "parent_assignment_id", "executor_id", "generation", "report_id", "accepted_id", "result",
     "required_steps", "step_key", "revision", "requires_human", "human_input", "idle_count", "episode",
-    "facts", "progressed", "last_input",
+    "facts", "progressed", "last_input", "resources_json",
     "tracker_ref", "status", "stage", "blocker", "unblock", "created_at", "updated_at", "closed_at",
 )
 _SCHEMA_FIELDS = {
@@ -208,6 +209,7 @@ def assignment(conn, aid):
         raise ValueError("Unknown assignment")
     data = _row_to_dict(row)
     data["required_steps"] = json.loads(data["required_steps"])
+    data["resources"] = json.loads(data.pop("resources_json"))
     return data
 
 
@@ -241,7 +243,11 @@ def active_input(conn, agent):
         JOIN assignments a ON a.assignment_id=m.assignment_id AND a.generation=m.generation
         JOIN delegated_projects p ON p.subagent_id=m.subagent_id AND p.subagent_id=a.executor_id
         WHERE m.message_id=? AND m.claim_token=? AND m.state='running' AND p.archived=0 AND p.paused=0
-        AND m.subagent_id=? AND a.assignment_id=?""",
+        AND m.subagent_id=? AND a.assignment_id=?
+        AND (a.resources_json='[]' OR EXISTS (
+            SELECT 1 FROM assignment_resource_requests r WHERE r.assignment_id=a.assignment_id
+            AND r.generation=a.generation AND r.message_id=m.message_id AND r.claim_token=m.claim_token
+            AND r.state='held' AND NOT r.worker_done))""",
         (
             mid,
             getattr(agent, "_assignment_claim", None),
@@ -351,6 +357,7 @@ def account_attempt(conn, aid, *, report=None, position=None):
             "WHERE assignment_id=?",
             (reason, aid),
         )
+        resources_store.reconcile(conn)
         if data["idle_count"] < count:
             return reason
 
@@ -371,21 +378,21 @@ def finish_state(conn, data, current=None, *, timer_result=False):
         (aid, current),
     )
     alive = _owner_liveness()
-    if any(state == "pending" or (alive and alive(pid, started)) for state, pid, started in workers):
-        return "wait"
+    busy = any((state == "pending" and not data["resources"]) or
+               (state == "running" and alive and alive(pid, started)) for state, pid, started in workers)
     remaining = requirements(conn, data)
     children = [assignment(conn, cid) for cid in remaining["open_children"]]
     if any(c["report_id"] and c["report_id"] != c["accepted_id"] or c["status"] == "blocked" for c in children):
         return "work"
     if data["report_id"] and data["report_id"] != data["accepted_id"]:
         return "work"
-    if data["status"] == "waiting" and data["blocker"] and data["unblock"]:
-        return "wait"
     if set(remaining["missing_steps"]) - {c["step_key"] for c in children}:
         return "work"
     if any(finish_state(conn, child) != "wait" for child in children):
         return "work"
-    if children:
+    if data["status"] == "waiting" and data["blocker"] and data["unblock"]:
+        return "wait"
+    if children or busy or resources_store.waiting(conn, data, current):
         return "wait"
     if not timer_result and AssignmentStore._active_cron_jobs(aid):
         return "wait"
@@ -532,7 +539,7 @@ class AssignmentStore:
             migrate_legacy_goals(conn)
             data = assignment(conn, canonical_assignment_id(assignment_id))
             check_owner(conn, self.actor, data, self_update=True)
-            return {**data, **requirements(conn, data)}
+            return {**data, **requirements(conn, data), **resources_store.description(conn, data)}
 
     def open(
         self,
@@ -547,6 +554,7 @@ class AssignmentStore:
         revision="",
         required_steps=None,
         requires_human=False,
+        resources=None,
     ):
         from tools.delegate_tool import _get_max_spawn_depth
 
@@ -566,6 +574,7 @@ class AssignmentStore:
                 parent_assignment_id = current
             draft = dict(parent_assignment_id=parent_assignment_id, parent_session_id=self.parent_id)
             check_owner(conn, self.actor, draft)
+            keys = resources_store.normalize(resources, ancestors(conn, parent_assignment_id))
             if len(list(ancestors(conn, parent_assignment_id))) >= _get_max_spawn_depth():
                 raise ValueError("Assignment depth limit reached")
             if tracker:
@@ -576,12 +585,15 @@ class AssignmentStore:
                     (parent_assignment_id, *lineage, step_key, tracker),
                 ).fetchone()
                 if existing:
-                    return assignment(conn, existing[0])
+                    saved = assignment(conn, existing[0])
+                    if resources is not None and keys != saved["resources"]:
+                        raise ValueError("Conflicting assignment resources")
+                    return saved
             aid = "asgn-" + uuid.uuid4().hex
             conn.execute(
                 "INSERT INTO assignments(assignment_id,parent_session_id,title,goal,criteria,constraints,"
-                "tracker_ref,created_at,updated_at,parent_assignment_id,step_key,revision,required_steps,requires_human) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "tracker_ref,created_at,updated_at,parent_assignment_id,step_key,revision,required_steps,requires_human,resources_json) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     aid,
                     self.parent_id,
@@ -596,7 +608,7 @@ class AssignmentStore:
                     step_key,
                     revision,
                     validate_steps(required_steps or []),
-                    requires_human,
+                    requires_human, json.dumps(keys),
                 ),
             )
             return assignment(conn, aid)
@@ -616,7 +628,7 @@ class AssignmentStore:
                     check_owner(conn, self.actor, data, self_update=True)
                 except ValueError:
                     continue
-                result.append({**data, **requirements(conn, data)})
+                result.append({**data, **requirements(conn, data), **resources_store.description(conn, data)})
                 if len(result) >= limit:
                     break
             return result
@@ -652,6 +664,7 @@ class AssignmentStore:
                             WHERE assignment_id=? AND generation=?)""",
                 (aid, generation),
             )
+            resources_store.reconcile(conn)
             generation += 1
         elif data["executor_id"] not in (None, project_id):
             raise ValueError("Specify replace_generation to change executor")
@@ -757,7 +770,7 @@ class AssignmentStore:
         status = fields.get("status")
         if status is not None and status not in ALL_STATUSES:
             raise ValueError("Invalid assignment status")
-        with _transaction() as conn:
+        with resources_store.changes(_transaction(), enroll=True) as conn:
             migrate_legacy_goals(conn)
             current = assignment(conn, cid)
             check_owner(
@@ -993,9 +1006,10 @@ _OP_HANDLERS = {
 }
 _DECIDE = {"accept_report_id", "reason", "evidence", "result"}
 _UPDATE = _DECIDE | {"required_steps", "revision", "requires_human", "human_approved"}
-_OPEN = {"parent_assignment_id", "step_key", "required_steps", "revision", "requires_human"}
+_OPEN = {"resources", "parent_assignment_id", "step_key", "required_steps", "revision", "requires_human"}
 _SCHEMA_FIELDS.update({key: {"type": "string"} for key in _UPDATE | _OPEN | {"report_id"}})
-_SCHEMA_FIELDS.update(required_steps={"type":"array", "items":{"type":"string"}},
+_SCHEMA_FIELDS.update(resources={"type": "array", "items": {"type": "string"}},
+                      required_steps={"type":"array", "items":{"type":"string"}},
                       requires_human={"type":"boolean"}, human_approved={"type":"boolean"},
                       replace_generation={"type":"integer"})
 _OP_FIELDS = {
@@ -1018,6 +1032,8 @@ def dispatch(agent: Any, args: dict[str, Any]) -> str:
     if extra:
         return tool_error(f"Unexpected fields for assignment {op}: {', '.join(sorted(extra))}")
     try:
+        if "resources" in args and not isinstance(args["resources"], list):
+            raise ValueError("resources must be an array")
         for key in ("parent_assignment_id", "step_key", "revision", "accept_report_id", "reason", "evidence", "result"):
             if key in args:
                 _text(args, key, required=True)

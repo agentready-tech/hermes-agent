@@ -666,6 +666,7 @@ CREATE TABLE IF NOT EXISTS agentready_inbox (
 );
 
 CREATE TABLE IF NOT EXISTS tool_operations (
+    resource_ticket INTEGER,
     operation_id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL,
     tool_call_uid TEXT NOT NULL UNIQUE,
@@ -699,7 +700,33 @@ CREATE TABLE IF NOT EXISTS code_execution_runs (
 );
 CREATE INDEX IF NOT EXISTS idx_code_execution_runs_call ON code_execution_runs(session_id,tool_call_uid);
 
+CREATE TABLE IF NOT EXISTS assignment_resource_requests (
+    ticket INTEGER PRIMARY KEY AUTOINCREMENT,
+    assignment_id TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    message_id TEXT NOT NULL UNIQUE,
+    state TEXT NOT NULL,
+    wait_key TEXT,
+    claim_token TEXT,
+    owner_pid INTEGER,
+    owner_started_at INTEGER,
+    retry_after INTEGER NOT NULL DEFAULT 0,
+    worker_done INTEGER NOT NULL DEFAULT 0,
+    timer INTEGER NOT NULL DEFAULT 0,
+    in_flight INTEGER NOT NULL DEFAULT 0,
+    started INTEGER NOT NULL DEFAULT 0,
+    child_task_id TEXT,
+    process_ids_json TEXT NOT NULL DEFAULT '[]',
+    reason TEXT,
+    UNIQUE(assignment_id,generation)
+);
+CREATE TABLE IF NOT EXISTS assignment_resource_holds (
+    resource_key TEXT PRIMARY KEY,
+    ticket INTEGER NOT NULL REFERENCES assignment_resource_requests(ticket)
+);
+
 CREATE TABLE IF NOT EXISTS assignments (
+    resources_json TEXT NOT NULL DEFAULT '[]',
     assignment_id TEXT PRIMARY KEY,
     parent_assignment_id TEXT,
     executor_id TEXT,
@@ -1565,6 +1592,8 @@ def _json_or(raw: Any, fallback: Any, warning: str) -> Any:
         return fallback
 
 ASSIGNMENT_INDEX_SQL = """
+CREATE INDEX IF NOT EXISTS idx_assignment_holds ON assignment_resource_holds(ticket);
+CREATE INDEX IF NOT EXISTS idx_tool_ticket ON tool_operations(resource_ticket,state);
 DROP INDEX IF EXISTS idx_assignments_tracker;
 CREATE INDEX IF NOT EXISTS idx_assignment_children ON assignments(parent_assignment_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_assignments_step_tracker
