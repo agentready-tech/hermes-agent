@@ -350,6 +350,10 @@ class MailStore(ProjectStore):
         delivery_id = pending[start]['delivery_id']
         batch = _delivery_batch(pending, start, delivery_id)
         with _transaction() as conn:
+            if getattr(self.actor, "_assignment_claim", None):
+                from tools.assignments import active_input
+                if not active_input(conn, self.actor):
+                    return None
             ids = [row['message_id'] for row in batch]
             ready = pending_mail_rows(conn, message_ids=ids)
             if len(ready) != len(batch) or any(row['delivery_id'] != delivery_id or

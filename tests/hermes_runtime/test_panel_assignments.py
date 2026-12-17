@@ -398,8 +398,9 @@ async def test_selected_root_pages_through_child_assignment_ids(main_home, monke
     goals = await _call_panel(connection, "assignments")
     assert [g["project_id"] for g in goals["goals"]] == [root]
     graph = await _call_panel(connection, "graph", project_id=root, parent_id=project["subagent_id"])
-    item, = graph["nodes"]
+    (item,) = graph["nodes"]
     assert item["id"] == leaf["subagent_id"]
-    events = await _call_panel(connection, "timeline", project_id=root,
-        node_ids=[{"id": item["id"], "parent_id": item["parent_id"]}])
+    events = await _call_panel(
+        connection, "timeline", project_id=root, node_ids=[{"id": item["id"], "parent_id": item["parent_id"]}]
+    )
     assert [event["id"] for event in events["events"]] == ["open:" + root, "dispatch:" + message["message_id"]]

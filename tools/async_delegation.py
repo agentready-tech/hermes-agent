@@ -210,7 +210,7 @@ def _prune_durable_records() -> None:
                    )""", (pending_count - _MAX_DURABLE_PENDING,))
 
 
-def _persist_completion(event: dict[str, Any], result: dict[str, Any]) -> None:
+def _persist_completion(event: dict[str, Any], result: dict[str, Any]) -> bool | None:
     if remote := worker_ledger():
         return remote.complete(event, result)
     now = time.time()

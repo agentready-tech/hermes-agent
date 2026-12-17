@@ -996,8 +996,9 @@ def test_replacement_fences_stale_claim(main_home, monkeypatch):
     aid = _assignment(actor, "open", title="Release")["assignment_id"]
 
     def spawn(name, **kwargs):
-        return project_action(actor, "spawn", tasks=[{"goal": "work", "project": name}],
-                              assignment_id=aid, **kwargs)["projects"][0]
+        return project_action(actor, "spawn", tasks=[{"goal": "work", "project": name}], assignment_id=aid, **kwargs)[
+            "projects"
+        ][0]
 
     first = spawn("A")
     with ProjectStore(actor) as projects, AssignmentStore(actor) as store:
@@ -1019,14 +1020,23 @@ def _claim_child(actor, aid, key, **options):
     with ProjectStore(actor) as projects:
         projects.report_id = None
         projects.replace_generation = options.get("replace_generation")
-        entry = _enqueue_spawn(actor, projects, [{"goal": key, "project": key}],
-                               {"wake": False, "mail_results": True}, aid)[0]
+        entry = _enqueue_spawn(
+            actor, projects, [{"goal": key, "project": key}], {"wake": False, "mail_results": True}, aid
+        )[0]
         project = projects.get(entry["subagent_id"])
         claim = projects.claim(project)
-        child = _actor(actor._session_db, project["session_id"], platform="subagent", side_agent=True,
-                       _delegate_depth=actor._delegate_depth + 1, _delegate_role="orchestrator",
-                       _assignment_id=aid, _persistent_project_id=project["subagent_id"],
-                       _assignment_claim=claim["claim_token"], _delegation_id=entry["message_id"])
+        child = _actor(
+            actor._session_db,
+            project["session_id"],
+            platform="subagent",
+            side_agent=True,
+            _delegate_depth=actor._delegate_depth + 1,
+            _delegate_role="orchestrator",
+            _assignment_id=aid,
+            _persistent_project_id=project["subagent_id"],
+            _assignment_claim=claim["claim_token"],
+            _delegation_id=entry["message_id"],
+        )
         return child, project, claim
 
 
@@ -1036,28 +1046,28 @@ def test_nested_active_owner_and_dynamic_transfer(main_home, monkeypatch):
 
     monkeypatch.setattr("tools.delegate_tool._get_max_spawn_depth", lambda: 3)
     actor = _actor(main_home[1])
-    root = _assignment(actor, "open", title="Release", required_steps=["dev","review","qa"])["assignment_id"]
+    root = _assignment(actor, "open", title="Release", required_steps=["dev", "review", "qa"])["assignment_id"]
     owner, _, _ = _claim_child(actor, root, "orchestrator")
     schema = native_schema(owner, [{"function": DELEGATE_TASK_SCHEMA}])
     assert "assignment" in schema[0]["function"]["parameters"]["properties"]["action"]["enum"]
-    children = [_assignment(owner, "open", title=key, step_key=key) for key in ("dev","review","qa")]
+    children = [_assignment(owner, "open", title=key, step_key=key) for key in ("dev", "review", "qa")]
     assert all(c["parent_assignment_id"] == root for c in children)
     dev = children[0]["assignment_id"]
     worker, project, _ = _claim_child(owner, dev, "worker")
-    for key in ("backend","frontend"):
+    for key in ("backend", "frontend"):
         assert _assignment(worker, "open", title=key)["parent_assignment_id"] == dev
     with AssignmentStore(worker) as store:
-        assert {a["title"] for a in store.list()} == {"dev","backend","frontend"}
+        assert {a["title"] for a in store.list()} == {"dev", "backend", "frontend"}
         with pytest.raises(ValueError):
             store.update(dev, criteria="rewrite")
         with pytest.raises(ValueError):
             store.get(children[1]["assignment_id"])
     with monkeypatch.context() as patch:
         patch.setattr("tools.delegate_tool._get_max_spawn_depth", lambda: 2)
-        assert "error" in json.loads(dispatch(worker, {"op":"open", "title":"too deep"}))
+        assert "error" in json.loads(dispatch(worker, {"op": "open", "title": "too deep"}))
     with monkeypatch.context() as patch:
         patch.setattr("tools.delegate_tool._get_orchestrator_enabled", lambda: False)
-        assert "error" in json.loads(dispatch(owner, {"op":"open", "title":"disabled"}))
+        assert "error" in json.loads(dispatch(owner, {"op": "open", "title": "disabled"}))
     new, _, _ = _claim_child(actor, root, "replacement", replace_generation=1)
     with AssignmentStore(new) as store, ProjectStore(new) as projects:
         assert store.get(dev)["title"] == "dev"
@@ -1070,7 +1080,8 @@ def test_nested_active_owner_and_dynamic_transfer(main_home, monkeypatch):
 
 def _settle_report(actor, project, message, text="H1"):
     from tools.delegate_mail_work import prepare_result_mail
-    result = {"status":"completed", "summary":text, "session_id":project["session_id"]}
+
+    result = {"status": "completed", "summary": text, "session_id": project["session_id"]}
     envelope = prepare_result_mail(actor, project, message, result)
     with ProjectStore(actor) as projects:
         assert projects.settle(project, message, result, result_envelope=envelope)
@@ -1079,11 +1090,19 @@ def _settle_report(actor, project, message, text="H1"):
 
 def _send_claim(actor, project, aid, text, report_id=None):
     from tools.delegate_projects import _enqueue_send
+
     with ProjectStore(actor) as projects:
         projects.report_id = report_id
         projects.replace_generation = None
-        _enqueue_send(actor, projects, project["subagent_id"], text, {"mail_results":True, "wake":False},
-                      "return:"+report_id if report_id else None, aid)
+        _enqueue_send(
+            actor,
+            projects,
+            project["subagent_id"],
+            text,
+            {"mail_results": True, "wake": False},
+            "return:" + report_id if report_id else None,
+            aid,
+        )
         return projects.claim(project)
 
 
@@ -1092,7 +1111,7 @@ def test_progress_replay_wait_sibling_and_new_evidence(main_home):
     aid = _assignment(actor, "open", title="Review", revision="H1")["assignment_id"]
     _, project, message = _claim_child(actor, aid, "review")
     sibling = _assignment(actor, "open", title="Other")["assignment_id"]
-    for index, count in enumerate([0,1,2,3,0,1,2,3]):
+    for index, count in enumerate([0, 1, 2, 3, 0, 1, 2, 3]):
         key = "H1" if index < 4 else "H2"
         if index:
             message = _send_claim(actor, project, aid, "Recheck")
@@ -1115,17 +1134,18 @@ def test_progress_replay_wait_sibling_and_new_evidence(main_home):
 
 def test_nested_finish_and_human_acceptance(main_home):
     actor = _actor(main_home[1])
-    aid = _assignment(actor, "open", title="Release", revision="H1", requires_human=True,
-                      required_steps=["dev","review","qa"])["assignment_id"]
+    aid = _assignment(
+        actor, "open", title="Release", revision="H1", requires_human=True, required_steps=["dev", "review", "qa"]
+    )["assignment_id"]
     owner, root_project, root_message = _claim_child(actor, aid, "orchestrator")
     assert "review" in review_open_assignments(owner)
     assert review_open_assignments(owner) is None
     workers = {}
-    for key in ("dev","review","qa"):
+    for key in ("dev", "review", "qa"):
         child = _assignment(owner, "open", title=key, step_key=key, revision="H1")
         cid = child["assignment_id"]
         _, project, message = _claim_child(owner, cid, key)
-        mid = _settle_report(owner, project, message, "defect" if key=="qa" else "H1")
+        mid = _settle_report(owner, project, message, "defect" if key == "qa" else "H1")
         workers[key] = cid, project, mid
         with AssignmentStore(owner) as store:
             with pytest.raises(ValueError):
@@ -1146,9 +1166,11 @@ def test_nested_finish_and_human_acceptance(main_home):
             mid = _settle_report(owner, project, claim, "H2")
             store.close(cid, accept_report_id=mid, reason="H2 passed")
     with AssignmentStore(actor) as store:
+
         def approve(prompt, **kwargs):
             store.update(aid, human_approved=True, revision="H2")
             return {"completed": True}
+
         run_turn_segment(actor, approve, "I approve H2", persist_user_platform_id="human-2")
         _settle_report(actor, root_project, root_message, "H1")
         with pytest.raises(ValueError, match="Stale"):
@@ -1179,9 +1201,15 @@ def test_pre_tree_database_reopens_through_both_initializers(tmp_path, raw_first
     db.close()
     _initialize_schema(conn)
     assert conn.execute("SELECT parent_assignment_id,executor_id,generation,goal FROM assignments").fetchone() == (
-        None, None, 0, "goal")
-    conn.execute("INSERT INTO assignments(assignment_id,parent_assignment_id,parent_session_id,title,goal,tracker_ref,status,updated_at,created_at) "
-                 "VALUES ('child','old','home','child','work','ticket','active',1,1)")
+        None,
+        None,
+        0,
+        "goal",
+    )
+    conn.execute(
+        "INSERT INTO assignments(assignment_id,parent_assignment_id,parent_session_id,title,goal,tracker_ref,status,updated_at,created_at) "
+        "VALUES ('child','old','home','child','work','ticket','active',1,1)"
+    )
     conn.commit()
     conn.close()
     db = SessionDB(db_path=path)
@@ -1196,8 +1224,10 @@ def test_timer_once_and_stale_generation(main_home, monkeypatch):
     actor = _actor(main_home[1])
     aid = _assignment(actor, "open", title="Timed")["assignment_id"]
     child, project, message = _claim_child(actor, aid, "timer")
-    monkeypatch.setattr("hermes_runtime.adapters.state.main_gateway_origin",
-                        lambda: {"session_key":"agent:home","origin_session_id":HOME_SESSION_ID})
+    monkeypatch.setattr(
+        "hermes_runtime.adapters.state.main_gateway_origin",
+        lambda: {"session_key": "agent:home", "origin_session_id": HOME_SESSION_ID},
+    )
     job = create_job("Check later", "every 5m", assignment_id=aid, origin=main_schedule_origin())
     _settle_report(actor, project, message, "waiting")
     with AssignmentStore(actor) as store:
@@ -1206,6 +1236,7 @@ def test_timer_once_and_stale_generation(main_home, monkeypatch):
     assert one[0] and admit_cron(job, execution_id="one") == one
     with MailStore(child) as mail:
         assert [row["message_id"] for row in mail.pending()] == [one[2]]
+        assert mail.delivery(set()) is None  # the previous claim has already settled
     _claim_child(actor, aid, "new", replace_generation=1)
     assert not admit_cron(job, execution_id="late")[0]
     assert not list_assignment_jobs(aid, active_only=True)
@@ -1223,7 +1254,7 @@ def test_readdress_unread_result_after_replacement(main_home):
     new, _, _ = _claim_child(actor, aid, "second", replace_generation=1)
     with MailStore(owner) as old_mail, MailStore(new) as mail:
         assert not old_mail.pending()
-        row, = mail.pending()
+        (row,) = mail.pending()
         assert row["event_key"] == "result:" + mid
         assert json.loads(row["origin_json"])["assignment_id"] == aid
         project_action(new, "read", subagent_id=project["subagent_id"])
@@ -1236,16 +1267,21 @@ def test_mixed_admission_drops_only_superseded_report(main_home):
     _, db = main_home
     ids = ["project-msg-" + c * 32 for c in "ab"]
     with _transaction() as conn:
-        for mid, summary, state in zip(ids, ("obsolete","fresh"), ("suppressed","delivered"), strict=True):
+        for mid, summary, state in zip(ids, ("obsolete", "fresh"), ("suppressed", "delivered"), strict=True):
             event = dict(type="async_delegation", delegation_id=mid, summary=summary, status="completed")
-            conn.execute("INSERT INTO async_delegations(delegation_id,origin_session,origin_ui_session_id,"
+            conn.execute(
+                "INSERT INTO async_delegations(delegation_id,origin_session,origin_ui_session_id,"
                 "parent_session_id,origin_session_id,state,dispatched_at,updated_at,delivery_state,event_json) "
                 "VALUES (?,?,?,?,?,'completed',1,1,?,?)",
-                (mid, "home", HOME_SESSION_ID, HOME_SESSION_ID, HOME_SESSION_ID, state, json.dumps(event)))
+                (mid, "home", HOME_SESSION_ID, HOME_SESSION_ID, HOME_SESSION_ID, state, json.dumps(event)),
+            )
     keys = [json.dumps(["async_delegation", mid, ""]) for mid in ids]
-    payload = {"local_automation_v1":{"owner":HOME_SESSION_ID, "identity":keys[0], "identities":keys}}
+    payload = {"local_automation_v1": {"owner": HOME_SESSION_ID, "identity": keys[0], "identities": keys}}
     event = SimpleNamespace(text="obsolete + fresh", metadata={})
-    assert mailbox_wake_disposition(SimpleNamespace(db=db), SimpleNamespace(session_id=HOME_SESSION_ID), payload, event) is None
+    assert (
+        mailbox_wake_disposition(SimpleNamespace(db=db), SimpleNamespace(session_id=HOME_SESSION_ID), payload, event)
+        is None
+    )
     assert "fresh" in event.text and "obsolete" not in event.text
 
 
@@ -1255,25 +1291,38 @@ def test_real_child_dispatch_schema_join_and_simple_close(main_home, monkeypatch
     from tests.tools.test_delegate_mail_live import _response
 
     home, db = main_home
-    (home / "config.yaml").write_text("terminal: {backend: local}\ndelegation: {worktree_isolation: false, max_spawn_depth: 3}\n"
-                                    "compression: {enabled: false}\nauxiliary: {title_generation: {enabled: false}}\n")
+    (home / "config.yaml").write_text(
+        "terminal: {backend: local}\ndelegation: {worktree_isolation: false, max_spawn_depth: 3}\n"
+        "compression: {enabled: false}\nauxiliary: {title_generation: {enabled: false}}\n"
+    )
     seen = []
+
     def model(self, payload, *args, **kwargs):
         seen.append((self._delegate_depth, payload["messages"], payload.get("tools")))
         return _response("Evidence: H1")
 
     monkeypatch.setattr(AIAgent, "_interruptible_api_call", model)
     monkeypatch.setattr(AIAgent, "_interruptible_streaming_api_call", model)
-    parent = AIAgent(model="gpt-4.1", provider="custom", base_url="http://127.0.0.1:9/v1",
-        api_key="test-only", api_mode="chat_completions", session_id=HOME_SESSION_ID, session_db=db,
-        enabled_toolsets=["delegation"], skip_context_files=True, load_soul_identity=False,
-        skip_memory=True, quiet_mode=True)
+    parent = AIAgent(
+        model="gpt-4.1",
+        provider="custom",
+        base_url="http://127.0.0.1:9/v1",
+        api_key="test-only",
+        api_mode="chat_completions",
+        session_id=HOME_SESSION_ID,
+        session_db=db,
+        enabled_toolsets=["delegation"],
+        skip_context_files=True,
+        load_soul_identity=False,
+        skip_memory=True,
+        quiet_mode=True,
+    )
     try:
         aid = _assignment(parent, "open", title="Review", criteria="Verify marker")["assignment_id"]
         with finite_turn_scope(True):
-            result = json.loads(parent._dispatch_delegate_task({"goal":"Run review", "assignment_id":aid}))
+            result = json.loads(parent._dispatch_delegate_task({"goal": "Run review", "assignment_id": aid}))
         assert "projects" in result, result
-        entry, = result["projects"]
+        (entry,) = result["projects"]
         assert entry["status"] == "completed", entry
         assert len(seen) == 1
         assert "Verify marker" in json.dumps(seen[0][1])
@@ -1289,6 +1338,7 @@ def test_real_child_dispatch_schema_join_and_simple_close(main_home, monkeypatch
 
 def test_main_no_progress_survives_replay(main_home):
     from hermes_runtime.adapters.inbox import HomeInbox
+
     _, db = main_home
     actor = _actor(db)
     aid = _assignment(actor, "open", title="Investigate")["assignment_id"]
@@ -1296,10 +1346,10 @@ def test_main_no_progress_survives_replay(main_home):
     def proceed(prompt, **kwargs):
         actor._touched_assignment_ids = {aid}
         assert review_open_assignments(actor)
-        return {"completed":True, "final_response":"still checking"}
+        return {"completed": True, "final_response": "still checking"}
 
     with AssignmentStore(actor) as store:
-        for i in range(1,4):
+        for i in range(1, 4):
             identity = f"work-{i}"
             db.append_message(actor.session_id, "user", identity, platform_message_id=identity)
             result = run_turn_segment(actor, proceed, identity, persist_user_platform_id=identity)
@@ -1307,7 +1357,7 @@ def test_main_no_progress_survives_replay(main_home):
                 run_turn_segment(actor, proceed, identity, persist_user_platform_id=identity)
             assert store.get(aid)["idle_count"] == i
             assert ("no confirmed progress" in result["final_response"]) == (i == 3)
-        assert len(HomeInbox().pending()) == 2
+            assert len(HomeInbox().pending()) == int(i < 3)
         assert store.get(aid)["status"] == "blocked"
 
 
@@ -1315,16 +1365,24 @@ def test_nested_sync_join_acknowledged_from_tool_history(main_home):
     actor = _actor(main_home[1])
     aid = _assignment(actor, "open", title="Root")["assignment_id"]
     owner, _, _ = _claim_child(actor, aid, "owner")
-    actor._session_db.create_session(owner.session_id, source="delegate", parent_session_id=actor.session_id,
-                                     model_config={"_delegate_from": actor.session_id})
+    actor._session_db.create_session(
+        owner.session_id,
+        source="delegate",
+        parent_session_id=actor.session_id,
+        model_config={"_delegate_from": actor.session_id},
+    )
     cid = _assignment(owner, "open", title="Review")["assignment_id"]
     _, project, message = _claim_child(owner, cid, "review")
     mid = _settle_report(owner, project, message)
     with MailStore(owner) as mail:
         assert len(mail.pending()) == 1
-        actor._session_db.append_message(owner.session_id, "tool",
-            json.dumps({"projects":[{"message_id":mid,"result":{"summary":"H1"}}]}),
-            tool_name="delegate_task", tool_call_id="join")
+        actor._session_db.append_message(
+            owner.session_id,
+            "tool",
+            json.dumps({"projects": [{"message_id": mid, "result": {"summary": "H1"}}]}),
+            tool_name="delegate_task",
+            tool_call_id="join",
+        )
         mail.acknowledge_recorded()
         assert mail.pending() == []
 
@@ -1335,10 +1393,13 @@ def test_real_nested_executor_reviews_direct_child(main_home, monkeypatch):
     from tests.tools.test_delegate_mail_live import _response
 
     home, db = main_home
-    (home / "config.yaml").write_text("terminal: {backend: local}\ndelegation: {worktree_isolation: false, max_spawn_depth: 3}\n"
-                                    "compression: {enabled: false}\nauxiliary: {title_generation: {enabled: false}}\n")
+    (home / "config.yaml").write_text(
+        "terminal: {backend: local}\ndelegation: {worktree_isolation: false, max_spawn_depth: 3}\n"
+        "compression: {enabled: false}\nauxiliary: {title_generation: {enabled: false}}\n"
+    )
     calls = []
     replies = []
+
     def model(self, payload, *args, **kwargs):
         calls.append(self._delegate_depth)
         if self._delegate_depth == 2:
@@ -1346,29 +1407,51 @@ def test_real_nested_executor_reviews_direct_child(main_home, monkeypatch):
         messages = payload["messages"]
         replies.extend(m["content"] for m in messages if m["role"] == "tool" and m["content"] not in replies)
         if len(replies) == 0:
-            return _response(args=dict(action="assignment",op="open",title="Backend",step_key="backend"))
+            return _response(args=dict(action="assignment", op="open", title="Backend", step_key="backend"))
         if len(replies) == 1:
-            return _response(args=dict(action="spawn",goal="Verify backend",
-                                       assignment_id=json.loads(replies[0])["assignment"]["assignment_id"]))
+            return _response(
+                args=dict(
+                    action="spawn",
+                    goal="Verify backend",
+                    assignment_id=json.loads(replies[0])["assignment"]["assignment_id"],
+                )
+            )
         if len(replies) == 2:
             entry = json.loads(replies[1])["projects"][0]
-            return _response(args=dict(action="assignment",op="close",assignment_id=entry["assignment_id"],
-                                       accept_report_id=entry["message_id"],reason="passed"))
+            return _response(
+                args=dict(
+                    action="assignment",
+                    op="close",
+                    assignment_id=entry["assignment_id"],
+                    accept_report_id=entry["message_id"],
+                    reason="passed",
+                )
+            )
         return _response("All verified")
 
     monkeypatch.setattr(AIAgent, "_interruptible_api_call", model)
     monkeypatch.setattr(AIAgent, "_interruptible_streaming_api_call", model)
-    parent = AIAgent(model="gpt-4.1", provider="custom", base_url="http://127.0.0.1:9/v1",
-        api_key="test-only", api_mode="chat_completions", session_id=HOME_SESSION_ID, session_db=db,
-        enabled_toolsets=["delegation"], skip_context_files=True, load_soul_identity=False,
-        skip_memory=True, quiet_mode=True)
+    parent = AIAgent(
+        model="gpt-4.1",
+        provider="custom",
+        base_url="http://127.0.0.1:9/v1",
+        api_key="test-only",
+        api_mode="chat_completions",
+        session_id=HOME_SESSION_ID,
+        session_db=db,
+        enabled_toolsets=["delegation"],
+        skip_context_files=True,
+        load_soul_identity=False,
+        skip_memory=True,
+        quiet_mode=True,
+    )
     try:
         aid = _assignment(parent, "open", title="Review", required_steps=["backend"])["assignment_id"]
         with finite_turn_scope(True):
-            result = json.loads(parent._dispatch_delegate_task({"goal":"Coordinate", "assignment_id":aid}))
-        assert calls == [1,1,2,1,1], (calls, replies, result)
+            result = json.loads(parent._dispatch_delegate_task({"goal": "Coordinate", "assignment_id": aid}))
+        assert calls == [1, 1, 2, 1, 1], (calls, replies, result)
         assert json.loads(replies[2])["assignment"]["status"] == "done"
-        entry, = result["projects"]
+        (entry,) = result["projects"]
         assert entry["result"]["summary"] == "All verified"
         with AssignmentStore(parent) as store:
             store.close(aid, accept_report_id=entry["message_id"], reason="verified")
@@ -1399,9 +1482,9 @@ def test_confirmed_result_boundary_and_single_return_escalation(main_home, monke
 
 def test_dependency_wait_and_isolated_counter(main_home):
     actor = _actor(main_home[1])
-    root = _assignment(actor, "open", title="Review", required_steps=["a","b"])["assignment_id"]
+    root = _assignment(actor, "open", title="Review", required_steps=["a", "b"])["assignment_id"]
     owner, _, _ = _claim_child(actor, root, "orchestrator")
-    a,b = [_assignment(owner, "open", title=k, step_key=k)["assignment_id"] for k in ("a","b")]
+    a, b = [_assignment(owner, "open", title=k, step_key=k)["assignment_id"] for k in ("a", "b")]
     _, pa, ma = _claim_child(owner, a, "same")
     _, pb, mb = _claim_child(owner, b, "other")
     with AssignmentStore(owner) as store:
@@ -1430,16 +1513,24 @@ def test_recover_committed_child_and_reject_duplicate_after_transfer(main_home, 
     owner, _, _ = _claim_child(actor, aid, "coordinator")
     cid = _assignment(owner, "open", title="Dev")["assignment_id"]
     child, project, message = _claim_child(owner, cid, "dev")
-    db.create_session(owner.session_id, source="delegate", parent_session_id=actor.session_id,
-                      model_config={"_delegate_from": actor.session_id})
-    db.create_session(child.session_id, source="delegate", parent_session_id=owner.session_id,
-                      model_config={"_delegate_from": owner.session_id})
+    db.create_session(
+        owner.session_id,
+        source="delegate",
+        parent_session_id=actor.session_id,
+        model_config={"_delegate_from": actor.session_id},
+    )
+    db.create_session(
+        child.session_id,
+        source="delegate",
+        parent_session_id=owner.session_id,
+        model_config={"_delegate_from": owner.session_id},
+    )
     mid = message["message_id"]
     db.append_message(child.session_id, "user", "Review", platform_message_id=mid)
     db.append_message(child.session_id, "assistant", "Committed H1", finish_reason="stop")
     monkeypatch.setattr("tools.delegate_project_store._owner_liveness", lambda: lambda *_: False)
     with ProjectStore(owner) as projects, MailStore(owner) as mail, AssignmentStore(owner) as assignments:
-        result, = _recover_project(owner, projects, project)
+        (result,) = _recover_project(owner, projects, project)
         assert result["recovered"] and result["summary"] == "Committed H1"
         assert not _recover_project(owner, projects, project)
         assert len(mail.pending()) == 1
@@ -1449,7 +1540,7 @@ def test_recover_committed_child_and_reject_duplicate_after_transfer(main_home, 
         new_mid = _settle_report(owner, replacement, current, "H2")
         assignments.update(cid, accept_report_id=new_mid, reason="verified", evidence="H2")
         before = assignments.get(cid)
-        assert not projects.settle(project, message, {"status":"completed","summary":"old","session_id":"stale"})
+        assert not projects.settle(project, message, {"status": "completed", "summary": "old", "session_id": "stale"})
         assert assignments.get(cid) == before
         assert not mail.pending()
 
@@ -1466,7 +1557,7 @@ def test_pause_cancel_subtree_and_foreign_profile(main_home, tmp_path):
         store.pause(root)
         claim = projects.claim(worker)
         assert claim["message_id"] == free
-        projects.settle(worker, claim, {"status":"completed","summary":"OK"})
+        projects.settle(worker, claim, {"status": "completed", "summary": "OK"})
         assert not projects.claim(worker)
         store.resume(root)
         store.pause(child)
@@ -1486,9 +1577,9 @@ def test_no_report_queues_one_retry_and_blocks_once(main_home):
     aid = _assignment(actor, "open", title="Release", required_steps=["missing"])["assignment_id"]
     _, project, message = _claim_child(actor, aid, "release")
     with ProjectStore(actor) as projects, AssignmentStore(actor) as store:
-        for count in (0,1,2,3):
+        for count in (0, 1, 2, 3):
             _settle_report(actor, project, message, "Nothing new")
-            assert not projects.settle(project, message, {"status":"completed", "summary":"replay"})
+            assert not projects.settle(project, message, {"status": "completed", "summary": "replay"})
             assert store.get(aid)["idle_count"] == count
             assert _pending_rows(aid) == int(count < 3)
             message = projects.claim(project)

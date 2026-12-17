@@ -147,11 +147,31 @@ def _timer_mail(route, prompt, metadata):
             (route["assignment_id"],route["executor"],route["generation"])).fetchone()
         if not row or _assignment_state(conn, metadata["assignment_id"]) != "open":
             return False, "Inactive timer target", "", "assignment_paused"
-        receipt = write_mail_row(conn, dict(identity="agent-mail-"+uuid.uuid4().hex,root_id=root,self_id=root,
-            target=row[0],event_id=key,content=prompt,digest=hashlib.sha256(prompt.encode()).hexdigest(),
-            kind="message",origin={**origin,**route,"wake":True,"timer":key}))
+        # Session compression can change both endpoints between retries.
+        digest = hashlib.sha256(prompt.encode()).hexdigest()
+        existing = conn.execute(
+            "SELECT message_id,content_hash FROM delegation_mail WHERE event_key=? "
+            "AND json_extract(origin_json,'$.timer')=?", (key, key)
+        ).fetchone()
+        if existing:
+            if existing[1] != digest:
+                raise ValueError("Timer execution already names a different message")
+            message_id = existing[0]
+        else:
+            receipt = write_mail_row(conn, {
+                "identity": "agent-mail-" + uuid.uuid4().hex,
+                "root_id": root,
+                "self_id": root,
+                "target": row[0],
+                "event_id": key,
+                "content": prompt,
+                "digest": digest,
+                "kind": "message",
+                "origin": {**origin, **route, "wake": True, "timer": key},
+            })
+            message_id = receipt["message_id"]
     publish_pending_mail()
-    return True, "Queued for assignment", receipt["message_id"], None
+    return True, "Queued for assignment", message_id, None
 
 
 def _check_job_assignment_gate(job, metadata):
