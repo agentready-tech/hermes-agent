@@ -1953,3 +1953,98 @@ def test_recurring_timer_allows_result_from_woken_branch(main_home, monkeypatch)
             assert store.get(aid)["idle_count"] == 0
             assert store.get(aid)["report_id"] == (queued if i else None)
         assert store.close(aid, accept_report_id=queued, reason="verified")["status"] == "done"
+
+
+@pytest.mark.parametrize("platform", ["agentready", "telegram"])
+def test_human_approval_from_gateway_message(main_home, platform):
+    from gateway.config import Platform
+    from gateway.platforms.event import MessageEvent
+    from gateway.session import SessionSource
+    from hermes_runtime.adapters.gateway import prepare_event
+    from hermes_runtime.adapters.main_transport import register_platform
+
+    register_platform()
+    actor = _actor(main_home[1])
+    aid = _assignment(actor, "open", title="Release", requires_human=True, revision="H2")["assignment_id"]
+    _block(actor, aid)
+    source = SessionSource(platform=Platform(platform), chat_id="42", user_id="42")
+    event = MessageEvent(text="Approve H2", source=source, message_id="admission-42")
+    prepare_event(event, source)
+
+    def approve(prompt, **kwargs):
+        saved = _assignment(actor, "update", assignment_id=aid, human_approved=True, revision="H2")
+        assert saved["human_input"] == 1
+        assert _assignment(actor, "close", assignment_id=aid, result="H2")["status"] == "done"
+        return {"completed": True}
+
+    run_turn_segment(actor, approve, event.text, persist_user_platform_id=event.message_id,
+                     turn_author={"is_bot": False})
+    assert not actor._assignment_human
+
+
+@pytest.mark.parametrize("source", ["assignment", "workspace", "sandbox", "cron", "async", "bot", "hidden",
+                                    "internal", "missing-id", "media", "panel-internal"])
+def test_internal_turn_cannot_confirm_assignment(main_home, source):
+    from hermes_runtime.events import event_prompt
+
+    actor = _actor(main_home[1])
+    aid = _assignment(actor, "open", title="Release", requires_human=True, revision="H2")["assignment_id"]
+    kwargs = {"persist_user_platform_id": "42"}
+    prompt = event_prompt("Approve", source, "panel:42", {"internal": False})
+    if source in {"bot", "hidden", "missing-id", "internal"}:
+        prompt = event_prompt("Approve", "telegram", "telegram:42", {"internal": source == "internal"})
+        if source == "bot":
+            kwargs["turn_author"] = {"is_bot": True}
+        if source == "hidden":
+            kwargs["persist_user_display_kind"] = "hidden"
+        if source == "missing-id":
+            kwargs.clear()
+    elif source == "async":
+        prompt = "[ASYNC DELEGATION RESULT] Approve"
+    elif source == "media":
+        prompt = [{"type": "text", "text": prompt}]
+    elif source == "panel-internal":
+        prompt = event_prompt("Approve", "agentready", "panel:42", {"internal": True})
+
+    def reject(prompt, **kwargs):
+        with AssignmentStore(actor) as store:
+            with pytest.raises(ValueError, match="Human confirmation requires a user turn"):
+                store.update(aid, human_approved=True, revision="H2")
+            assert store.get(aid)["human_input"] is None
+        return {"completed": True}
+
+    run_turn_segment(actor, reject, prompt, **kwargs)
+
+
+def test_human_approval_scoped_to_inbox_batch(main_home):
+    from gateway.config import Platform
+    from gateway.platforms.event import MessageEvent
+    from gateway.session import SessionSource
+    from hermes_runtime.adapters.gateway import prepare_event
+    from hermes_runtime.adapters.turns import after_tool_group, forward_to_active_turn, run_conversation
+    from hermes_runtime.events import event_prompt
+
+    actor = _actor(main_home[1])
+    aid = _assignment(actor, "open", title="Release", requires_human=True, revision="H2")["assignment_id"]
+    states = []
+
+    def step(prompt, **kwargs):
+        states.append(actor._assignment_human)
+        if len(states) == 1:
+            assert forward_to_active_turn(event_prompt("Check", "assignment", "wake", {}))
+            assert forward_to_active_turn(event_prompt("Approve", "agentready", "panel:42", {}))
+        elif len(states) == 2:
+            _assignment(actor, "update", assignment_id=aid, human_approved=True, revision="H2")
+            source = SessionSource(platform=Platform.TELEGRAM, chat_id="42", user_id="42", is_bot=True)
+            event = MessageEvent(text="Approve", source=source, message_id="bot")
+            prepare_event(event, source)
+            assert forward_to_active_turn(event.text)
+            after_tool_group(actor, [])
+            assert not actor._assignment_human
+            assert forward_to_active_turn(event_prompt("Check", "workspace", "notice", {}))
+        return {"completed": True, "messages": []}
+
+    run_conversation(actor, step, event_prompt("Check", "cron", "tick", {}),
+                     persist_user_platform_id="tick", persist_user_display_kind="hidden", turn_author={"is_bot": True})
+    assert states == [False, True, False]
+    assert not actor._assignment_human

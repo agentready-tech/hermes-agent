@@ -44,6 +44,16 @@ def recover_home(self, recovered, *, session_key, source, now):
         return None
 
 
+def internal_input(event):
+    """Keep author and presentation restrictions when joining an active inbox."""
+    from gateway.response_filters import display_kind_for_event
+
+    author = (getattr(event, "metadata", None) or {}).get("turn_author") or {}
+    return bool(getattr(event, "internal", False) or display_kind_for_event(event)
+                or getattr(getattr(event, "source", None), "is_bot", False) or author.get("is_bot")
+                or str(getattr(event, "text", "") or "").startswith("[ASYNC DELEGATION"))
+
+
 def prepare_event(event, source):
     try:
         text = str(getattr(event, "text", "") or "")
@@ -61,6 +71,7 @@ def prepare_event(event, source):
                     platform, message_id or int(__import__("time").time() * 1000)
                 ),
                 {
+                    "internal": internal_input(event),
                     "chat_id": str(getattr(source, "chat_id", "") or ""),
                     "thread_id": str(getattr(source, "thread_id", "") or ""),
                     "user_id": str(getattr(source, "user_id", "") or ""),
@@ -125,7 +136,7 @@ async def admit_busy_event(self, event, session_key):
             "chat_id": str(event.source.chat_id or ""),
             "thread_id": str(event.source.thread_id or ""),
             "user_id": str(event.source.user_id or ""),
-            "internal": bool(getattr(event, "internal", False)),
+            "internal": internal_input(event),
         },
     )
     images = self._consume_pending_native_image_paths(session_key)

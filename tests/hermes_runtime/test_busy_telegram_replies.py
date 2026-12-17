@@ -131,6 +131,26 @@ async def test_busy_telegram_reply_boundary(tmp_path, monkeypatch, followup):
         'display': {'interim_assistant_messages': followup != 'after-final-model-call'},
     }))
     activate_home(tmp_path)
+    # Observe the actual managed agent at each provider call, including after a
+    # diagnostic wake, an inbox tool boundary and a late continuation.
+    from run_agent import AIAgent
+    human_inputs = []
+    approvals = []
+
+    def observe(call):
+        def wrapped(agent, *args, **kwargs):
+            human_inputs.append(getattr(agent, '_assignment_human', None))
+            if coordination and len(human_inputs) in (3, 5):
+                from tools.assignments import AssignmentStore
+                with AssignmentStore(agent) as store:
+                    aid = store.open(title='Release', revision='H2', requires_human=True)['assignment_id']
+                    store.update(aid, human_approved=True, revision='H2')
+                    approvals.append(store.close(aid, result='H2')['human_input'])
+            return call(agent, *args, **kwargs)
+        return wrapped
+
+    for method in ('_interruptible_api_call', '_interruptible_streaming_api_call'):
+        monkeypatch.setattr(AIAgent, method, observe(getattr(AIAgent, method)))
     runner = GatewayRunner()
     authority = await initialize_session_authority(runner, profile_id=str(tmp_path), instance_id='busy-replies')
     adapter = _Telegram()
@@ -219,7 +239,19 @@ async def test_busy_telegram_reply_boundary(tmp_path, monkeypatch, followup):
                 [] if followup == 'coordination-panel' else [clarification_reply, text])
             frames = live.event_stream.since(live.event_stream.epoch, 0)['events']
             assert sum(frame['type'] == 'message.complete' for frame in frames) == 2
+            if followup == 'coordination-panel':
+                receipt = await panel.dispatch({'id': 3, 'method': 'panel.prompt.submit', 'params': {
+                    'session_id': HOME_SESSION_ID, 'text': 'I approve H2', 'submission_id': 'panel-approval',
+                    'clarify_batch': True,
+                }})
+                assert receipt['result']['status'] == 'queued'
+                await async_wait_until(lambda: rows("SELECT 1 FROM messages WHERE role='user' AND content LIKE '%I approve H2%'")
+                                       and authority.sessions[HOME_SESSION_ID].task.done(),
+                                       timeout=20, what='ordinary Panel submission')
+            assert approvals == ([1, 1] if followup == 'coordination-panel' else [1])
+            assert human_inputs == [True, False, True, True] + ([True] if followup == 'coordination-panel' else [])
             return
+        assert human_inputs == [True] * expected_calls
         if with_tool:
             assert before == [('101', HOME_SESSION_ID, 'started')]
             followup_messages = provider.calls[1]['messages']

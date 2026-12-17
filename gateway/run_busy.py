@@ -1103,7 +1103,15 @@ class GatewayBusySessionMixin:
         if not running_agent or not hasattr(running_agent, "steer"):
             return _queue_fallback(t("gateway.steer.queued_no_agent"))
         try:
-            accepted = self._steer_running_agent(running_agent, self._steer_text_with_origin(steer_text, event))
+            content = self._steer_text_with_origin(steer_text, event)
+            from hermes_runtime.adapters.hermes import enabled
+            from hermes_runtime.sessions import home_session_key
+            if enabled() and quick_key == home_session_key() and source.platform.value == "telegram" and event.message_id:
+                from hermes_runtime.adapters.gateway import internal_input
+                from hermes_runtime.events import event_prompt
+                content = event_prompt(content, "telegram", f"telegram:{event.message_id}",
+                                       {"internal": internal_input(event), "explicit_steer": True})
+            accepted = self._steer_running_agent(running_agent, content)
         except Exception as exc:
             logger.warning("Steer failed for session %s: %s", quick_key, exc)
             return t("gateway.steer.failed", error=exc)
