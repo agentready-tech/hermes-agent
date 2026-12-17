@@ -378,3 +378,28 @@ async def test_child_pagination_uses_equal_pages_without_overlap(main_home, monk
     third = await _call_panel(connection, 'graph', project_id=goal, parent_id=initial['id'], before=second['page']['before'])
     assert [len(children), len(second['nodes']), len(third['nodes'])] == [6, 6, 2]
     assert len({node['id'] for node in children + second['nodes'] + third['nodes']}) == 14
+
+
+@pytest.mark.asyncio
+async def test_selected_root_pages_through_child_assignment_ids(main_home, monkeypatch):
+    from tests.hermes_runtime.test_assignments import _actor as actor, _assignment, _claim_child
+
+    monkeypatch.setattr("tools.delegate_tool._get_max_spawn_depth", lambda: 3)
+    home, db = main_home
+    main = actor(db)
+    root = _assignment(main, "open", title="Root")["assignment_id"]
+    owner, _, _ = _claim_child(main, root, "orchestrator")
+    dev = _assignment(owner, "open", title="Dev")["assignment_id"]
+    worker, project, _ = _claim_child(owner, dev, "worker")
+    backend = _assignment(worker, "open", title="Backend")["assignment_id"]
+    _, leaf, message = _claim_child(worker, backend, "backend")
+    _, connection = runtime(home, db, monkeypatch)
+    await resume(connection)
+    goals = await _call_panel(connection, "assignments")
+    assert [g["project_id"] for g in goals["goals"]] == [root]
+    graph = await _call_panel(connection, "graph", project_id=root, parent_id=project["subagent_id"])
+    item, = graph["nodes"]
+    assert item["id"] == leaf["subagent_id"]
+    events = await _call_panel(connection, "timeline", project_id=root,
+        node_ids=[{"id": item["id"], "parent_id": item["parent_id"]}])
+    assert [event["id"] for event in events["events"]] == ["open:" + root, "dispatch:" + message["message_id"]]

@@ -2,7 +2,8 @@
 import hashlib
 import json
 
-from hermes_runtime.adapters.main_assignments import _SUBTREE, _cursor, _lineage, _nodes
+from hermes_runtime.adapters.main_assignments import _SUBTREE, _cursor, _lineage, _nodes, _owned_node
+from hermes_state_runtime import RuntimeStoreError
 from hermes_runtime.adapters.main_subagents import display_text
 from hermes_state_common import _sql_json_extract
 from hermes_state_messages import DISPLAY_VISIBLE_SQL
@@ -86,6 +87,14 @@ def _offpage_peer(store, sid, root, project_id):
     history = _lineage(store, sid)
     identity, parent = _session_link(store, history)
     if parent is None:
+        return None
+    if project_id and parent not in root:
+        try:
+            peer = _owned_node(store, identity, project_id)
+        except RuntimeStoreError:
+            return None
+        if peer["session_id"] in history:
+            return identity, display_text(peer["title"], 120), history
         return None
     if parent not in root:
         parent_history = _lineage(store, parent)

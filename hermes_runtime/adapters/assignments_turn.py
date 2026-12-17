@@ -103,6 +103,11 @@ def record_wake_assignments(agent: Any, prompt: str, kwargs: dict[str, Any]) -> 
                 ]
                 if data["criteria"]:
                     lines.append(f"Criteria: {data['criteria']}")
+                lines.append(f"Revision: {data['revision']}, generation: {data['generation']}, "
+                             f"missing: {data['missing_steps']}, open: {data['open_children']}, "
+                             f"report: {data['report_id']}, accepted: {data['accepted_id']}")
+                if data["blocker"]:
+                    lines.append(f"Blocked: {data['blocker']}. Next: {data['unblock']}")
                 if data["stage"]:
                     lines.append(f"Stage: {data['stage']}")
                 blocks.append("\n".join(lines))
@@ -120,7 +125,7 @@ def run_turn_segment(agent: Any, proceed, *args, **kwargs):
 
     reset_turn_state(agent)
     prompt = args[0] if args else kwargs.get("user_message")
-    agent._assignment_human = bool(prompt and not kwargs.get("persist_user_display_kind")
+    agent._assignment_human = bool(prompt and kwargs.get("persist_user_platform_id") and not kwargs.get("persist_user_display_kind")
         and not (kwargs.get("turn_author") or {}).get("is_bot") and not _internal_inbox_event(prompt)
         and not str(prompt).startswith("[ASYNC DELEGATION"))
     if isinstance(prompt, str):

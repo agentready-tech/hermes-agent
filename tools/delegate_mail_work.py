@@ -169,8 +169,11 @@ def write_result_mail(conn, message, _result, prepared, *, detached=False):
         envelope["origin"]["assignment_id"] = data["parent_assignment_id"]
         envelope["origin"]["wake"] = True
         if _result.get("status") == "blocked":
+            import hashlib
             envelope["content"] = _result["summary"]
+            envelope["digest"] = hashlib.sha256(envelope["content"].encode()).hexdigest()
             envelope["origin"]["escalation"] = True
+            envelope["origin"]["episode"] = data["episode"]
     write_mail_row(conn, envelope)
     return bool(logical and detached)
 

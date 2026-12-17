@@ -115,8 +115,10 @@ def project_owner(conn, row):
         parent = conn.execute("""SELECT p.session_id,a.parent_assignment_id
             FROM assignments a JOIN assignments issuer ON issuer.assignment_id=a.parent_assignment_id
             JOIN delegated_projects p ON p.subagent_id=issuer.executor_id
-            WHERE a.assignment_id=? AND (a.executor_id IS NULL OR a.executor_id=?)""",
-            (project["assignment_id"], project["subagent_id"])).fetchone()
+            WHERE a.assignment_id=? AND (p.session_id=? OR a.executor_id=? OR EXISTS (
+                SELECT 1 FROM delegated_project_messages m WHERE m.assignment_id=a.assignment_id
+                AND m.subagent_id=? AND m.generation IS NOT NULL))""",
+            (project["assignment_id"], project["parent_session_id"], project["subagent_id"], project["subagent_id"])).fetchone()
         if parent:
             project.update(parent_session_id=parent[0], issuer=parent[1])
     return project
@@ -134,7 +136,8 @@ class ProjectStore:
             raise ValueError("Project scope must match the owning profile's state.db")
         self.actor = parent
         self.assign = False
-        self.escalation = None
+        self.blocked_return = None
+        self.report_id = self.replace_generation = None
         self.parent_id = str(parent.session_id)
         self._display_progress = getattr(parent, 'tool_progress_callback', None)
         from hermes_state_registry import acquire
@@ -277,7 +280,13 @@ class ProjectStore:
                     generation, revision = bound[:2]
                     if not origin.get("wake"):
                         origin["mail_results"] = True
+            if getattr(self.actor, "_assignment_claim", None):
+                self._check_control(conn, project["subagent_id"])
             if self.assign:
+                if saved[2] and aid != saved[2] and conn.execute(
+                        "SELECT 1 FROM delegated_project_messages WHERE subagent_id=? AND generation IS NOT NULL",
+                        (project["subagent_id"],)).fetchone():
+                    raise ValueError("Use a separate executor session for this assignment")
                 from tools.assignments import AssignmentStore
                 if event_key:
                     existing = conn.execute("SELECT message_id FROM delegated_project_messages WHERE subagent_id=? AND event_key=?",
@@ -285,7 +294,7 @@ class ProjectStore:
                     if existing:
                         return existing[0]
                 generation, revision = AssignmentStore.bind(conn, self, aid, project["subagent_id"], content)
-                if self.escalation:
+                if self.blocked_return:
                     return self.report_id
             if aid and not project.get("assignment_id"):
                 conn.execute("UPDATE delegated_projects SET assignment_id=? WHERE subagent_id=? AND assignment_id IS NULL",
@@ -328,7 +337,8 @@ class ProjectStore:
                     data = assignment(conn, row["assignment_id"])
                     if data["generation"] != row["generation"] or data["executor_id"] != project["subagent_id"]:
                         continue
-                    progress(conn, data, "started")
+                    if data["generation"] == 1:
+                        progress(conn, data, "started")
                 token = uuid.uuid4().hex
                 conn.execute("UPDATE delegated_project_messages SET state='running',owner_pid=?,owner_started_at=?,claim_token=? WHERE message_id=?",
                              (os.getpid(), get_process_start_time(os.getpid()), token, row["message_id"]))
@@ -359,6 +369,10 @@ class ProjectStore:
                         from tools.assignments import settle_assignment
                         if not settle_assignment(conn, message, result):
                             result_envelope = None
+                    elif message.get("generation") is not None:
+                        # No native answer, result envelope or async completion was produced.
+                        conn.execute("UPDATE delegated_project_messages SET decision='technical' WHERE message_id=?",
+                                     (message["message_id"],))
                     conn.execute("UPDATE delegated_projects SET session_id=?,updated_at=? WHERE subagent_id=?",
                                  (result.get("session_id") or project["session_id"], time.time(), project["subagent_id"]))
                     if sync_join is None:
@@ -413,18 +427,33 @@ class ProjectStore:
             conn.row_factory = sqlite3.Row
             return [dict(row) for row in conn.execute("SELECT * FROM delegated_project_messages WHERE subagent_id=? AND state NOT IN ('pending','running') AND published=0", (subagent_id,))]
 
+    def _check_control(self, conn, subagent_id):
+        from tools.assignments import active_input, can_delegate
+        from tools.delegate_mail_store import same_session
+
+        conn.row_factory = sqlite3.Row
+        raw = conn.execute("SELECT * FROM delegated_projects WHERE subagent_id=?", (subagent_id,)).fetchone()
+        if raw is None:
+            raise ValueError("Unknown project subagent")
+        row = project_owner(conn, raw)
+        if not same_session(conn, row["parent_session_id"], self.parent_id):
+            raise ValueError("Project owner changed")
+        if getattr(self.actor, "_assignment_claim", None):
+            active = active_input(conn, self.actor)
+            if not active or not can_delegate(self.actor) or active != (row.get("issuer") or row["assignment_id"]):
+                raise ValueError("Project outside assignment scope")
+
     def pause(self, subagent_id, paused=True, archive=False):
         self.get(subagent_id)
         with _transaction() as conn:
+            self._check_control(conn, subagent_id)
             set_project_paused(conn, subagent_id, paused, archive)
 
     def save_workspace(self, subagent_id, info):
         self.mutate_workspace(subagent_id, lambda workspace, _conn: workspace.update(worktree=info), active_only=False)
 
     def read_workspace(self, subagent_id):
-        with self.db._read_ctx() as conn:
-            row = conn.execute("SELECT * FROM delegated_projects WHERE subagent_id=?", (subagent_id,)).fetchone()
-            project = self._owned(project_owner(conn, row) if row else None)
+        project = self.get(subagent_id)
         if project["archived"] or project["paused"]:
             raise ValueError("Project is paused or archived")
         return json.loads(project["workspace_json"])
@@ -432,6 +461,7 @@ class ProjectStore:
     def mutate_workspace(self, subagent_id, change, *, active_only=True):
         self.get(subagent_id)
         with _transaction() as conn:
+            self._check_control(conn, subagent_id)
             row = conn.execute("SELECT workspace_json, archived, paused FROM delegated_projects WHERE subagent_id=?",
                                (subagent_id,)).fetchone()
             if row is None or (active_only and (row[1] or row[2])):

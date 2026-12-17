@@ -6,7 +6,7 @@ import sqlite3
 import time
 
 from tools.async_delegation import _owner_liveness
-from tools.delegate_project_store import _transaction, mail_wake_satisfied, retire_mail_wakes
+from tools.delegate_project_store import _assignment_state, _transaction, mail_wake_satisfied, retire_mail_wakes
 
 
 def repair_legacy_completion_route(conn, event, payload):
@@ -78,7 +78,8 @@ def publish_recovery_wakeups():
             "AND p.archived=0 AND p.paused=0"
         ).fetchall()
         live_projects = {row['subagent_id'] for row in rows if row['pid'] and alive(row['pid'], row['started'])}
-        rows = [row for row in rows if not row['asgn_quiet'] and not mail_wake_satisfied(conn, row)]
+        rows = [row for row in rows if not row['asgn_quiet'] and not mail_wake_satisfied(conn, row)
+                and _assignment_state(conn, row["assignment_id"]) == "open"]
     count = mail_count
     for row in rows:
         sid, mid = row['subagent_id'], row['message_id']

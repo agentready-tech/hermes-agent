@@ -245,6 +245,27 @@ def _root_node(store, identity, project_id):
     return nodes[0]
 
 
+def _owned_node(store, identity, project_id, visited=()):
+    """Validate a nested parent by following the same owned edges as graph pagination."""
+    if identity in visited:
+        raise RuntimeStoreError("not_found")
+    row = store.db._read_one("""SELECT COALESCE(owner.session_id,d.parent_session_id)
+        FROM delegated_projects d LEFT JOIN assignments task ON task.assignment_id=d.assignment_id
+        AND task.executor_id=d.subagent_id LEFT JOIN assignments issuer ON issuer.assignment_id=task.parent_assignment_id
+        LEFT JOIN delegated_projects owner ON owner.subagent_id=issuer.executor_id WHERE d.subagent_id=?""", (identity,))
+    if not row or row[0] in _lineage(store, store.parent_id):
+        return _root_node(store, identity, project_id)
+    lineage = _lineage(store, row[0])
+    parent = store.db._read_one(f"SELECT subagent_id FROM delegated_projects WHERE session_id IN "
+                                f"({','.join('?' for _ in lineage)})", tuple(lineage))
+    if parent and project_id:
+        node = _owned_node(store, parent[0], project_id, (*visited, identity))
+        children, _ = _children(store, node, project_id, _cursor(None), 1, identity=identity)
+        if children:
+            return children[0]
+    raise RuntimeStoreError("not_found")
+
+
 def _graph(store, params):
     raw_id = params.get('project_id')
     project_id = _project_id(raw_id) if raw_id is not None else None
@@ -253,7 +274,7 @@ def _graph(store, params):
     default_limit = _CHILD_PAGE_SIZE if parent_id is not None else 12
     before, limit = _cursor(params.get('before')), min(_limit(params.get('limit'), default_limit), 12)
     if parent_id is not None:
-        parent = _root_node(store, parent_id, project_id)
+        parent = _owned_node(store, parent_id, project_id)
         children, more = _children(store, parent, project_id, before, limit)
         return {'goal': detail, 'nodes': [_node_card(store, node, parent_id, project_id) for node in children],
                 'page': _page(children, more)}

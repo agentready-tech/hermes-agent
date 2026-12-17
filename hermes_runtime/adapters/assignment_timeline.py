@@ -3,7 +3,7 @@
 import json
 
 from hermes_runtime.adapters.main_assignments import (
-    _SUBTREE, _children, _cursor, _goal_row, _lineage, _node_id, _page, _project_id, _root_node, one_shot_status,
+    _SUBTREE, _children, _cursor, _goal_row, _lineage, _node_id, _owned_node, _page, _project_id, _root_node, one_shot_status,
 )
 from hermes_runtime.adapters.main_subagents import _BUDGET, _VISIBLE_COLUMNS, _history_row, _limit, display_text
 from hermes_state_messages import DISPLAY_VISIBLE_SQL
@@ -157,7 +157,7 @@ def _timeline_nodes(store, keys, project_id):
             yield root, parent_id, project_id
             continue
         if parent_id not in roots:
-            roots[parent_id] = _root_node(store, parent_id, project_id)
+            roots[parent_id] = _owned_node(store, parent_id, project_id)
         children, _ = _children(store, roots[parent_id], project_id, _cursor(None), 1, identity=identity)
         if not children:
             raise RuntimeStoreError('not_found')

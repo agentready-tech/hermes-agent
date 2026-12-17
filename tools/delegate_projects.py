@@ -22,7 +22,6 @@ def _origin():
 
 
 def _dispatch_origin(parent, background):
-    from tools.delegate_tool_dispatch import _resolve_async_session_key
     origin = _origin()
     from tools.delegate_tool_dispatch import _resolve_async_session_key
     # Capture the owning route before child construction changes the task-local session id.
@@ -144,7 +143,16 @@ def _build_child(parent, store, project, message):
             keys = ("assignment_id", "goal", "criteria", "constraints", "revision", "required_steps",
                     "missing_steps", "open_children", "accepted_id", "stage", "blocker", "unblock")
             context = {k: current[k] for k in keys}
-            context["children"] = [c for c in assignments.list() if c["assignment_id"] != child._assignment_id]
+            context["children"] = [{k: c[k] for k in ("assignment_id", "title", "step_key", "executor_id",
+                "generation", "revision", "status", "report_id", "accepted_id", "blocker", "unblock")}
+                for c in assignments.list() if c["assignment_id"] != child._assignment_id]
+            accepted = store.db._read_one("SELECT evidence,reason,result_json FROM delegated_project_messages WHERE message_id=?",
+                                          (current["accepted_id"],))
+            if accepted:
+                context["accepted"] = dict(accepted)
+            context["instructions"] = ("Open each child assignment with its own step_key and revision. "
+                "Pass its ID to spawn. Accept via close(accept_report_id,reason,evidence) or return feedback "
+                "via send(report_id). For a wait specify blocker and unblock. Report your own outcome in the final reply.")
         text += "\n[Assignment] " + json.dumps(context, ensure_ascii=False)
     child._delegate_output_schema = options.get("output_schema")
     if options.get("output_schema"):
@@ -410,6 +418,10 @@ def project_action(parent, action, *, tasks=None, subagent_id=None, message=None
             f"'{subagent_id}' is an assignment ID, not a subagent worker ID. "
             "Use delegate_task(action='assignment', ...) for assignments, or pass a project-... subagent_id."
         )
+    if replace_generation is not None and (type(replace_generation) is not int or replace_generation < 1):
+        raise ValueError("replace_generation requires the current positive integer generation")
+    if report_id and (action != "send" or replace_generation is not None):
+        raise ValueError("Return feedback to the same executor via send")
     with ProjectStore(parent) as store:
         store.replace_generation = replace_generation
         store.report_id = report_id
@@ -457,6 +469,9 @@ def _enqueue_spawn(parent, store, tasks, origin, assignment_id):
     store.assign = bool(assignment_id and len(tasks) == 1 and aid != getattr(parent, "_assignment_id", None))
     if store.replace_generation is not None and not store.assign:
         raise ValueError("Replacement requires one explicit assignment")
+    if store.assign:
+        used = {p["project_key"]:p["assignment_id"] for p in store.projects()}
+        keys = [f"{key}:{aid}" if used.get(key) not in (None,aid) else key for key in keys]
     plans = [(task, key, *_spawn_seed(aid, task)) for task, key in zip(tasks, keys, strict=True)]
     if store.replace_generation is not None:
         plans = [(task, key, text, options, f"{seed}:replace:{store.replace_generation}")
@@ -486,6 +501,10 @@ def _enqueue_send(parent, store, subagent_id, message, origin, event_id, assignm
         raise ValueError("Project is archived")
     # A retried event_id is the same input: report it without unblocking or unpausing anything.
     mid = store.existing_message_id(subagent_id, event_id)
+    if mid and store.report_id:
+        previous = store.message(mid)
+        if previous["assignment_id"] != aid or previous["content"] and previous["content"] != message:
+            raise ValueError("Conflicting return for this report")
     if mid is None:
         store.assign = bool(aid and aid != getattr(parent, "_assignment_id", None))
         if not store.assign:
@@ -563,8 +582,8 @@ def _project_action(parent, store, action, tasks, subagent_id, message, query, e
         entries = _enqueue_send(parent, store, subagent_id, message, origin, event_id, assignment_id)
     else:
         raise ValueError("Unknown project action")
-    if store.escalation:
-        return {"status": "blocked", "escalation": store.escalation}
+    if store.blocked_return:
+        return store.blocked_return
     token = _collect_project_results.set(True)
     try:
         results = recover_projects(parent)
