@@ -1154,6 +1154,8 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             reader.start()
             self._running[session.id] = session
         if checkpoint:
+            from tools.assignment_resources import record_process
+            record_process(session.id)
             self._write_checkpoint()
 
     def _spawn_local_pty(self, session: ProcessSession, safe_command: str, env_vars: dict) -> ProcessSession:

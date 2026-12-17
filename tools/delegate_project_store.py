@@ -8,6 +8,7 @@ import sqlite3
 import time
 import uuid
 
+from tools import assignment_resources as resources
 from tools import assignment_dependencies as deps
 from tools.async_delegation import _connect, _owner_liveness
 
@@ -70,6 +71,21 @@ def mail_wake_satisfied(conn, message):
     ).fetchone())
 
 
+def mail_input_available(conn, message, mail_id, session_id):
+    from tools.delegate_mail_store import pending_mail_rows, same_session
+
+    pending = pending_mail_rows(conn, message_ids=[mail_id])
+    if pending:
+        return same_session(conn, pending[0]["target_session_id"], session_id)
+    # A recovered reservation returns to pending even if the native transcript
+    # already acknowledged this exact mail input before the worker died.
+    accepted = conn.execute("""SELECT mail.target_session_id FROM delegation_mail mail
+        JOIN assignments a ON a.assignment_id=? AND a.resources_json!='[]' AND a.generation=?
+        WHERE mail.message_id=? AND mail.delivered_at IS NOT NULL""",
+        (message["assignment_id"], message["generation"], mail_id)).fetchone()
+    return bool(accepted and same_session(conn, accepted[0], session_id) and not mail_wake_satisfied(conn, message))
+
+
 def retire_mail_wakes(conn, *, subagent_id=None, assignment_id=None):
     """Cancel only unclaimed mailbox dispatches. The receipt remains the source of truth."""
     rows = conn.execute(
@@ -121,6 +137,14 @@ def project_owner(conn, row):
             (project["assignment_id"], project["subagent_id"], project["subagent_id"])).fetchone():
             project.update(parent_session_id=session, issuer=issuer)
     return project
+
+
+def committed_answer(conn, sid, message_id):
+    tail = conn.execute("""SELECT role,content,tool_calls,finish_reason FROM messages WHERE session_id=? AND id>(
+        SELECT MAX(id) FROM messages WHERE session_id=? AND platform_message_id=? AND role='user')
+        ORDER BY id DESC LIMIT 1""", (sid, sid, message_id)).fetchone()
+    if tail and tail[0] == "assistant" and not tail[2] and tail[3] in ("stop", "end_turn"):
+        return tail
 
 
 class ProjectStore:
@@ -261,7 +285,7 @@ class ProjectStore:
             raise ValueError("A nonempty project message is required")
         message_id = "project-msg-" + uuid.uuid4().hex
         aid = assignment_id or project.get("assignment_id")
-        with _transaction() as conn:
+        with resources.changes(_transaction()) as conn:
             saved = conn.execute("SELECT archived,paused,assignment_id FROM delegated_projects WHERE subagent_id=?",
                                  (project["subagent_id"],)).fetchone()
             if not saved:
@@ -291,6 +315,7 @@ class ProjectStore:
                     "AND decision IS NOT 'technical'",
                     (project["subagent_id"],)).fetchone():
                 raise ValueError("Use a separate executor session for this assignment")
+            resources.validate(conn, aid, self.assign or generation, origin)
             marker = None
             if aid and not self.assign and not generation:
                 deps.prepare(conn, aid, origin, explicit=False, replacing=False)
@@ -335,6 +360,7 @@ class ProjectStore:
     def claim(self, project):
         from gateway.status import get_process_start_time
         alive = _owner_liveness()
+        birth = get_process_start_time(os.getpid())
         with _transaction() as conn:
             retire_mail_wakes(conn, subagent_id=project["subagent_id"])
             state = conn.execute("SELECT archived,paused FROM delegated_projects WHERE subagent_id=?", (project["subagent_id"],)).fetchone()
@@ -348,20 +374,22 @@ class ProjectStore:
                 return None
             for entry in rows:
                 row = dict(entry)
+                token = uuid.uuid4().hex
                 asgn_state = _assignment_state(conn, message_assignment_id(row))
                 if asgn_state == "paused":
                     continue
                 mail_id = json.loads(row["options_json"]).get("agent_mail_id")
                 obsolete = mail_wake_satisfied(conn, row)
                 if mail_id and row["generation"] is not None and row["state"] == "pending":
-                    from tools.delegate_mail_store import pending_mail_rows, same_session
-                    ready = pending_mail_rows(conn, message_ids=[mail_id])
-                    obsolete = not ready or not same_session(conn, ready[0]["target_session_id"], project["session_id"])
+                    obsolete = not mail_input_available(conn, row, mail_id, project["session_id"])
                 if asgn_state == "closed" or obsolete:
                     conn.execute("UPDATE delegated_project_messages SET state='cancelled',completed_at=?,published=1,decision='technical',"
                                  "owner_pid=NULL,claim_token=NULL WHERE message_id=?", (time.time(), row["message_id"]))
                     continue
-                if not deps.admissible(conn, row, claim=True):
+                target = getattr(self.actor, "_resource_wake", None)
+                if target and target[2] != row["message_id"]:
+                    return None
+                if not deps.admissible(conn, row):
                     continue
                 if row["dependency_start_json"]:
                     self._check_control(conn, project["subagent_id"])
@@ -370,21 +398,27 @@ class ProjectStore:
                     data = assignment(conn, row["assignment_id"])
                     if data["generation"] != row["generation"] or data["executor_id"] != project["subagent_id"]:
                         continue
+                    if not resources.acquire(conn, row, data, self.actor, token, birth):
+                        return None
+                    if row["dependency_start_json"] and not deps.admissible(conn, row, claim=True):
+                        raise ValueError("Assignment dependencies changed during claim")
                     if data["generation"] == 1 or entry["dependency_start_json"] == deps.PENDING:
                         progress(conn, data, "started")
-                token = uuid.uuid4().hex
                 conn.execute("UPDATE delegated_project_messages SET state='running',owner_pid=?,owner_started_at=?,claim_token=? WHERE message_id=?",
-                             (os.getpid(), get_process_start_time(os.getpid()), token, row["message_id"]))
+                             (os.getpid(), birth, token, row["message_id"]))
                 row.update(claim_token=token, recovering=row["state"] == "running")
                 return row
             return None
 
     def settle(self, project, message, result, *, sync_join=None, result_envelope=None):
         canonical = result.get("status") == "completed" and self.committed_result(project, message) is not None
+        from tools.assignments import AssignmentStore
+        timer = bool(message.get("resource_ticket") and AssignmentStore._active_cron_jobs(message["assignment_id"]))
         wake_mail = False
         claimed_join = False
         try:
-            with _transaction() as conn:
+            with resources.changes(_transaction(), enroll=True) as conn:
+                resources.settled(conn, message, timer)
                 if message.get("generation") is not None and not conn.execute(
                         "SELECT 1 FROM assignments WHERE assignment_id=? AND executor_id=? AND generation=? "
                         "AND status NOT IN ('cancelled','done')",
@@ -435,7 +469,8 @@ class ProjectStore:
         return bool(changed)
 
     def release(self, message):
-        with _transaction() as conn:
+        with resources.changes(_transaction()) as conn:
+            resources.released(conn, message)
             conn.execute("UPDATE delegated_project_messages SET state='pending',owner_pid=NULL,claim_token=NULL WHERE message_id=? AND claim_token=?", (message["message_id"], message["claim_token"]))
             if json.loads(message["options_json"]).get("agent_mail_wake"):
                 retire_mail_wakes(conn, subagent_id=message["subagent_id"])
@@ -447,11 +482,7 @@ class ProjectStore:
         with _transaction() as conn:
             if mail_wake_satisfied(conn, message):
                 return None
-            start = conn.execute("SELECT MAX(id) FROM messages WHERE session_id=? AND platform_message_id=? AND role='user'", (sid, message["message_id"])).fetchone()[0]
-            if start is None:
-                return None
-            tail = conn.execute("SELECT role,content,tool_calls,finish_reason FROM messages WHERE session_id=? AND id>? ORDER BY id DESC LIMIT 1", (sid, start)).fetchone()
-            if tail and tail[0] == "assistant" and not tail[2] and tail[3] in ("stop", "end_turn"):
+            if tail := committed_answer(conn, sid, message["message_id"]):
                 return {"status": "completed", "summary": tail[1], "session_id": sid,
                         "subagent_id": project["subagent_id"], "recovered": True}
         return None
@@ -479,13 +510,19 @@ class ProjectStore:
 
     def pause(self, subagent_id, paused=True, archive=False):
         self.get(subagent_id)
-        with _transaction() as conn:
+        with resources.changes(_transaction(), enroll=True) as conn:
             self._check_control(conn, subagent_id)
             set_project_paused(conn, subagent_id, paused, archive)
+            reserved = conn.execute("""SELECT 1 FROM delegated_projects p JOIN assignments a USING(assignment_id)
+                WHERE p.subagent_id=? AND a.resources_json!='[]'""", (subagent_id,)).fetchone()
+            if reserved and archive:
+                conn.execute("""UPDATE delegated_project_messages SET state='cancelled',completed_at=?,
+                    claim_token=NULL,published=1 WHERE subagent_id=? AND state='running'""", (time.time(), subagent_id))
             wake = [] if paused else [mid for (aid,) in conn.execute(
                 "SELECT assignment_id FROM assignments WHERE executor_id=?", (subagent_id,)
             ) for mid in deps.affected_inputs(conn, aid)]
         deps.publish(wake)
+        return bool(reserved)
 
     def save_workspace(self, subagent_id, info):
         self.mutate_workspace(subagent_id, lambda workspace, _conn: workspace.update(worktree=info), active_only=False)
@@ -513,6 +550,10 @@ class ProjectStore:
         with _transaction() as conn:
             conn.execute("UPDATE delegated_projects SET instruction=COALESCE(instruction,?) WHERE subagent_id=?", (proposed, subagent_id))
             return conn.execute("SELECT instruction FROM delegated_projects WHERE subagent_id=?", (subagent_id,)).fetchone()[0]
+
+    def existing_message_for_project(self, subagent_id, mid):
+        return self.db._read_one("SELECT 1 FROM delegated_project_messages WHERE message_id=? AND subagent_id=? "
+                                 "AND state='pending'", (mid, subagent_id)) is not None
 
     def existing_message_id(self, subagent_id, event_key):
         """The input already accepted under this idempotency key, if any."""

@@ -104,6 +104,7 @@ def _build_child(parent, store, project, message):
     if message.get("generation") is not None:
         from tools.assignments import native_schema
         child._assignment_claim = message["claim_token"]
+        child._resource_ticket = message.get("resource_ticket")
         child.tools = native_schema(child)
     elif child._assignment_id and getattr(parent, "_delegate_depth", 0):
         child._assignment_helper = True
@@ -144,7 +145,7 @@ def _build_child(parent, store, project, message):
         with AssignmentStore(child) as assignments:
             current = assignments.get(child._assignment_id)
             keys = ("assignment_id", "goal", "criteria", "constraints", "revision", "required_steps",
-                    "missing_steps", "open_children", "accepted_id", "stage", "blocker", "unblock")
+                    "missing_steps", "resources", "open_children", "accepted_id", "stage", "blocker", "unblock")
             context = {k: current[k] for k in keys}
             with _transaction() as conn:
                 context.update(deps.materials_for_child(conn, current))
@@ -222,8 +223,10 @@ def _run(parent, store, project, message, child, text, *, sync_join=None):
     from tools.delegate_mail_work import prepare_result_mail
     from tools.delegate_tool import _run_child_lifecycle
     try:
-        result = _run_child_lifecycle(task_index=0, goal=text, child=child, parent_agent=parent,
-                                   **child._delegate_owner_kwargs)
+        from tools.assignment_resources import worker
+        with worker(child):
+            result = _run_child_lifecycle(task_index=0, goal=text, child=child, parent_agent=parent,
+                                          **child._delegate_owner_kwargs)
         result.update(subagent_id=project["subagent_id"], session_id=child.session_id,
                       project=project["project_key"], message_id=message["message_id"])
         envelope = prepare_result_mail(parent, project, message, result)
@@ -305,6 +308,9 @@ def _recover_project(parent, store, project, *, sync_join=None):
     from tools.async_delegation import dispatch_async_delegation
     from tools.delegate_tool import _get_max_concurrent_children
     from tools.delegate_mail_work import MailboxDeferred, prepare_result_mail, recover_result_mail
+    target = getattr(parent, "_resource_wake", None)
+    if target and not store.existing_message_for_project(project["subagent_id"], target[2]):
+        return []
     recover_result_mail(parent, store, project)
     outcomes = []
     for receipt in store.receipts(project["subagent_id"]):
@@ -312,15 +318,20 @@ def _recover_project(parent, store, project, *, sync_join=None):
     if project["archived"]:
         return outcomes
     while not getattr(parent, "_interrupt_requested", False) and (message := _claim_project_input(parent, store, project)) is not None:
-        result = store.committed_result(project, message)
-        if result:
-            envelope = prepare_result_mail(parent, project, message, result)
-            if not store.settle(project, message, result, sync_join=sync_join, result_envelope=envelope):
-                continue
-            _publish_completed(store, project, message, result)
-            outcomes.append(result)
-            continue
         try:
+            result = store.committed_result(project, message)
+            if result:
+                envelope = prepare_result_mail(parent, project, message, result)
+                if not store.settle(project, message, result, sync_join=sync_join, result_envelope=envelope):
+                    continue
+                _publish_completed(store, project, message, result)
+                outcomes.append(result)
+                continue
+            if message.get("resource_ticket"):
+                from tools.assignment_resources import still_claimed
+                if not still_claimed(message):
+                    store.release(message)
+                    break
             child, text = _build_child(parent, store, project, message)
         except MailboxDeferred as deferred:
             store.release(message)
@@ -339,18 +350,22 @@ def _recover_project(parent, store, project, *, sync_join=None):
                         return _run(parent, worker_store, p, m, c, t)
                 finally:
                     recover_projects(parent)
-            handle = dispatch_async_delegation(goal=f"Project {project['project_key']}: {project['goal']}",
-                context=project["context"], toolsets=None, role="leaf", model=child.model,
-                session_key=origin.get("session_key") or store.parent_id, parent_session_id=store.parent_id,
-                origin_ui_session_id=origin.get("origin_ui_session_id", ""),
-                origin_session_id=origin.get("origin_session_id", ""),
-                delegation_id=message["message_id"], routing_origin=origin, runner=runner,
-                interrupt_fn=lambda sid=project["subagent_id"]: _pause_child(parent, sid),
-                max_async_children=_get_max_concurrent_children())
-            if handle["status"] != "dispatched":
-                child.close()
-                store.release(message)
-                handle = {**handle, "message_id": message["message_id"]}
+            from contextlib import ExitStack
+            with ExitStack() as cleanup:
+                cleanup.callback(store.release, message)
+                cleanup.callback(child.close)
+                handle = dispatch_async_delegation(goal=f"Project {project['project_key']}: {project['goal']}",
+                    context=project["context"], toolsets=None, role="leaf", model=child.model,
+                    session_key=origin.get("session_key") or store.parent_id, parent_session_id=store.parent_id,
+                    origin_ui_session_id=origin.get("origin_ui_session_id", ""),
+                    origin_session_id=origin.get("origin_session_id", ""),
+                    delegation_id=message["message_id"], routing_origin=origin, runner=runner,
+                    interrupt_fn=lambda sid=project["subagent_id"], m=message: _pause_child(parent, sid, m),
+                    max_async_children=_get_max_concurrent_children())
+                if handle["status"] == "dispatched":
+                    cleanup.pop_all()
+                else:
+                    handle = {**handle, "message_id": message["message_id"]}
             outcomes.append(handle)
             break
         result = _run(parent, store, project, message, child, text, sync_join=sync_join)
@@ -360,7 +375,8 @@ def _recover_project(parent, store, project, *, sync_join=None):
 
 def _claim_project_input(parent, store, project):
     from tools.delegate_mail_work import ensure_mail_input
-    ensure_mail_input(parent, store, project)
+    if not getattr(parent, "_resource_wake", None):
+        ensure_mail_input(parent, store, project)
     return store.claim(project)
 
 
@@ -481,9 +497,12 @@ def _enqueue_spawn(parent, store, tasks, origin, assignment_id):
     keys = _spawn_keys(store, tasks)
     store.assign = bool(assignment_id and len(tasks) == 1 and aid != getattr(parent, "_assignment_id", None))
     store.explicit_assignment = store.assign and bool(tasks[0].get("project"))
-    if aid and not store.explicit_assignment:
+    if aid:
+        from tools.assignment_resources import validate
         with _transaction() as conn:
-            deps.prepare(conn, aid, origin, explicit=False, replacing=False)
+            validate(conn, aid, store.assign, origin)
+            if not store.explicit_assignment:
+                deps.prepare(conn, aid, origin, explicit=False, replacing=False)
     if store.replace_generation is not None and not store.assign:
         raise ValueError("Replacement requires one explicit assignment")
     if store.assign:
@@ -528,6 +547,9 @@ def _enqueue_send(parent, store, subagent_id, message, origin, event_id, assignm
         store.assign = bool(aid and aid != getattr(parent, "_assignment_id", None))
         store.explicit_assignment = bool(assignment_id)
         if not store.assign:
+            from tools.assignment_resources import validate
+            with _transaction() as conn:
+                validate(conn, aid, False, origin)
             _activate_assignment(parent, aid)
             store.pause(subagent_id, False)
         mid = store.enqueue(project, message, origin, event_id, assignment_id=aid)
@@ -541,6 +563,12 @@ def _explain_pending(store, action, entry, receipt, results):
     from tools.delegate_tool import is_spawn_paused
 
     mid = entry["message_id"]
+    if receipt.get("generation"):
+        from tools.assignment_resources import description
+        with _transaction() as conn:
+            if details := description(conn, receipt):
+                entry.update(details)
+                return
     rejected = next((r for r in results if r.get("message_id") == mid and r.get("status") != "dispatched"), None)
     if is_spawn_paused():
         reason = "spawn_paused"
@@ -571,9 +599,9 @@ def _project_action(parent, store, action, tasks, subagent_id, message, query, e
         return {"projects": [{k: p[k] for k in fields if k in p} for p in returned], "project_count": len(projects)}
     if action in ("stop", "archive"):
         store.get(subagent_id)
-        store.pause(subagent_id, archive=action == "archive")
-        from tools.delegate_tool_registry import interrupt_subagent
-        interrupt_subagent(subagent_id)
+        if not store.pause(subagent_id, archive=action == "archive"):
+            from tools.delegate_tool_registry import interrupt_subagent
+            interrupt_subagent(subagent_id)
         return {"subagent_id": subagent_id, "status": "archived" if action == "archive" else "paused"}
     if action == "read":
         from tools.async_delegation import suppress_read_completions
@@ -629,8 +657,11 @@ def _project_action(parent, store, action, tasks, subagent_id, message, query, e
     return {"projects": entries, "results": results}
 
 
-def _pause_child(parent, subagent_id):
+def _pause_child(parent, subagent_id, message=None):
     from tools.delegate_tool_registry import interrupt_subagent
+    if message and message.get("resource_ticket"):
+        from tools.assignment_resources import pause_claim
+        return pause_claim(message)
     with ProjectStore(parent) as store:
         store.pause(subagent_id)
     return interrupt_subagent(subagent_id)

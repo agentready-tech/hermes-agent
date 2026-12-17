@@ -59,7 +59,8 @@ def publish_recovery_wakeups(message_ids=None):
     if message_ids is None:
         with _transaction() as conn:
             retire_mail_wakes(conn)
-        mail_count = publish_pending_mail()
+        from tools.assignment_resources import recover
+        mail_count = recover() + publish_pending_mail()
     alive = _owner_liveness()
     if alive is None:
         return mail_count
@@ -79,6 +80,7 @@ def publish_recovery_wakeups(message_ids=None):
             f"{asgn_join}"
             "WHERE (m.state IN ('pending','running') OR m.published=0) "
             "AND json_type(p.workspace_json, '$.goal_state') IS NULL "
+            "AND NOT (m.state IN ('pending','running') AND m.generation IS NOT NULL AND a2.resources_json!='[]') "
             "AND p.archived=0 AND p.paused=0 "
             "AND (? IS NULL OR m.message_id IN (SELECT value FROM json_each(?)))",
             (None if message_ids is None else 1, json.dumps(message_ids)),
@@ -121,6 +123,10 @@ def publish_wakeup(identity, parent, origin, summary, *, agent_message=False,
     from tools.async_delegation import _MAX_DELIVERY_ATTEMPTS
 
     with _transaction() as conn:
+        if "resource_ticket" in origin:
+            from tools.assignment_resources import valid_wake
+            if not valid_wake(conn, {**origin, "delegation_id": identity}):
+                return False
         existing = conn.execute(
             "SELECT delivery_state, COALESCE(delivery_attempts, 0) FROM async_delegations WHERE delegation_id=?",
             (identity,),

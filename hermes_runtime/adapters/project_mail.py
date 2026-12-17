@@ -21,6 +21,9 @@ async def dispatch_project_mail(runner, event, parent_session):
     """Return None for mail addressed to main, False for retry, True for a saved dispatch."""
     handled, parent, project_id = await asyncio.to_thread(_prepare, runner, event, parent_session)
     if parent is not None:
+        if "resource_ticket" in event:
+            parent._resource_wake = (event["resource_ticket"], event.get("resource_generation"),
+                                     event.get("mail_project_message_id"))
         from tools.delegate_projects import recover_project_work
 
         task = asyncio.create_task(asyncio.to_thread(recover_project_work, parent, {project_id}))
@@ -96,6 +99,10 @@ def _prepare(runner, event, parent_session):
                 if saved["dependency_start_json"] and saved["state"] == "running":
                     alive = _owner_liveness()
                     if alive and alive(saved["owner_pid"], saved["owner_started_at"]):
+                        return True, None, None
+                if "resource_ticket" in event:
+                    from tools.assignment_resources import valid_wake
+                    if not valid_wake(conn, event):
                         return True, None, None
                 if not admissible(conn, saved):
                     return False, None, None
