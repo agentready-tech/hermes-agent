@@ -582,7 +582,7 @@ def delegate_task(
                              for i, task in enumerate(task_list)]
             from tools.delegate_projects import project_action
             return json.dumps(project_action(parent_agent, "spawn", tasks=project_tasks, event_id=event_id,
-                                             background=background, assignment_id=assignment_id,
+                                             background=requested_background, assignment_id=assignment_id,
                                              replace_generation=replace_generation), ensure_ascii=False)
         except (ValueError, TypeError) as exc:
             return tool_error(str(exc))
