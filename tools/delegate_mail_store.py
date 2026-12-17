@@ -58,6 +58,9 @@ def same_session(conn, first, second):
 
 def logical_recipient(conn, row):
     origin = json.loads(row["origin_json"])
+    if origin.get("dependency_target"):
+        from tools.assignment_dependencies import recipient
+        return recipient(conn, row, origin)
     if not origin.get("subject"):
         return row
     recipient = conn.execute("""SELECT p.session_id,a.report_id,a.accepted_id,a.episode,a.status
@@ -81,7 +84,8 @@ def pending_mail_rows(conn, *, message_ids=None):
     rows = conn.execute(
         f"SELECT m.*,p.assignment_id AS recipient_assignment FROM delegation_mail m "
         f"LEFT JOIN delegated_projects p ON p.session_id=m.target_session_id "
-        f"WHERE m.delivered_at IS NULL AND (COALESCE(p.archived,0)=0 OR json_extract(m.origin_json,'$.subject') IS NOT NULL) "
+        f"WHERE m.delivered_at IS NULL AND (COALESCE(p.archived,0)=0 OR json_extract(m.origin_json,'$.subject') IS NOT NULL "
+        "OR json_extract(m.origin_json,'$.dependency_target') IS NOT NULL) "
         f"AND COALESCE(m.kind, 'message') != 'child_goal'{exact} ORDER BY m.rowid",
         message_ids or (),
     ).fetchall()

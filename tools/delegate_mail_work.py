@@ -104,7 +104,7 @@ def ensure_mail_input(parent, projects, project, *, mail_id=None):
         if aid:
             origin["assignment_id"] = aid
         options = {'agent_mail_wake': True, 'agent_mail_id': first['message_id']}
-        if receipt_origin.get("subject") or receipt_origin.get("timer"):
+        if receipt_origin.get("subject") or receipt_origin.get("timer") or receipt_origin.get("dependency_target"):
             with _transaction() as conn:
                 route = conn.execute("SELECT origin_json FROM delegated_project_messages WHERE assignment_id=? "
                                      "AND subagent_id=? AND generation IS NOT NULL ORDER BY rowid DESC LIMIT 1",

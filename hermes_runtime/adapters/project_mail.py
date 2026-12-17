@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import sqlite3
 import time
 from types import SimpleNamespace
 
@@ -24,6 +25,9 @@ async def dispatch_project_mail(runner, event, parent_session):
 
         task = asyncio.create_task(asyncio.to_thread(recover_project_work, parent, {project_id}))
         runner._retain_background_task(task)
+    if handled is False:
+        from tools.async_delegation import return_completion_offer
+        return_completion_offer(event)
     return handled
 
 
@@ -80,13 +84,25 @@ def _prepare(runner, event, parent_session):
     root_actor = SimpleNamespace(session_id=root, _session_db=db, _project_mail_origin=origin)
     with MailStore(root_actor) as mail:
         if recovery_id:
-            saved = mail.db._read_one("""SELECT m.subagent_id,m.options_json,p.session_id FROM delegated_project_messages m
-                JOIN delegated_projects p USING(subagent_id) LEFT JOIN assignments a ON a.assignment_id=m.assignment_id
-                WHERE m.message_id=? AND (m.state IN ('pending','running') OR m.published=0) AND
-                (m.generation IS NULL OR (a.generation=m.generation AND a.executor_id=m.subagent_id))""", (recovery_id,))
-            if not saved:
-                return True, None, None
-            mail_id = json.loads(saved[1]).get("agent_mail_id")
+            from tools.assignment_dependencies import admissible
+            from tools.async_delegation import _owner_liveness
+
+            with _transaction() as conn:
+                conn.row_factory = sqlite3.Row
+                saved = conn.execute("""SELECT m.*,p.session_id FROM delegated_project_messages m
+                    JOIN delegated_projects p USING(subagent_id) LEFT JOIN assignments a ON a.assignment_id=m.assignment_id
+                    WHERE m.message_id=? AND (m.state IN ('pending','running') OR m.published=0) AND
+                    (m.generation IS NULL OR (a.generation=m.generation AND a.executor_id=m.subagent_id))""",
+                    (recovery_id,)).fetchone()
+                if not saved or saved["state"] == "cancelled":
+                    return True, None, None
+                if saved["dependency_start_json"] and saved["state"] == "running":
+                    alive = _owner_liveness()
+                    if alive and alive(saved["owner_pid"], saved["owner_started_at"]):
+                        return True, None, None
+                if not admissible(conn, saved):
+                    return False, None, None
+            mail_id = json.loads(saved["options_json"]).get("agent_mail_id")
         else:
             mail_id = event["delegation_id"]
         if mail_id:
@@ -99,12 +115,12 @@ def _prepare(runner, event, parent_session):
             if not row:
                 return True, None, None
             target = mail.tip(row["target_session_id"])
-            if target == root:
-                return None, None, None
             if row["delivered_at"] is not None and not recovery_id:
                 return True, None, None
+            if target == root:
+                return None, None, None
         else:
-            target = mail.tip(saved[2])
+            target = mail.tip(saved["session_id"])
         path = []
         while target != root:
             project = mail.nodes.get(target)
@@ -117,7 +133,7 @@ def _prepare(runner, event, parent_session):
         path.reverse()
 
     if recovery_id:
-        depth = next((i for i, project in enumerate(path) if project["subagent_id"] == saved[0]), None)
+        depth = next((i for i, project in enumerate(path) if project["subagent_id"] == saved["subagent_id"]), None)
         if depth is None:
             return True, None, None
     else:
@@ -137,7 +153,9 @@ def _prepare(runner, event, parent_session):
             # A running recipient will pick it up at its next safe boundary;
             # leave the transport retryable until its history or queue owns it.
             return False, None, None
-    return True, parent, project["subagent_id"]
+    # Scheduling a background task is not durable admission. Defer until claim or settle.
+    deferred = recovery_id and saved["dependency_start_json"] and saved["state"] in ("pending", "running")
+    return not deferred, parent, project["subagent_id"]
 
 
 def _project_owner(runner, event, root_actor, ancestors):

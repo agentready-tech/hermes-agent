@@ -120,6 +120,8 @@ MAIN_ASSIGNMENT_INSTRUCTIONS = (
     "rather than opening a duplicate. Pass assignment_id when spawning or messaging persistent workers "
     "(delegate_task(action='spawn'|'send', assignment_id=...)) and when scheduling timers (cronjob_manage(assignment_id=...)). "
     "Assignment IDs (asgn-...) and worker IDs (project-...) are separate: never pass an assignment_id as subagent_id.\n"
+    "Use depends_on on open/update for required assignment IDs. Prepare one named persistent project "
+    "with explicit assignment_id now. It starts automatically after all results are accepted. Do not poll. "
     "Record required_steps and revision. Open child assignments with step_key and parent_assignment_id. "
     "Accept a completed report with accept_report_id, reason and stable verified evidence, or return findings "
     "via send(report_id=...) to the same worker. Replace explicitly with replace_generation. "
