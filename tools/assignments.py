@@ -664,7 +664,6 @@ class AssignmentStore:
                             WHERE assignment_id=? AND generation=?)""",
                 (aid, generation),
             )
-            resources_store.reconcile(conn)
             generation += 1
         elif data["executor_id"] not in (None, project_id):
             raise ValueError("Specify replace_generation to change executor")

@@ -313,15 +313,15 @@ def _recover_project(parent, store, project, *, sync_join=None):
     if project["archived"]:
         return outcomes
     while not getattr(parent, "_interrupt_requested", False) and (message := _claim_project_input(parent, store, project)) is not None:
-        result = store.committed_result(project, message)
-        if result:
-            envelope = prepare_result_mail(parent, project, message, result)
-            if not store.settle(project, message, result, sync_join=sync_join, result_envelope=envelope):
-                continue
-            _publish_completed(store, project, message, result)
-            outcomes.append(result)
-            continue
         try:
+            result = store.committed_result(project, message)
+            if result:
+                envelope = prepare_result_mail(parent, project, message, result)
+                if not store.settle(project, message, result, sync_join=sync_join, result_envelope=envelope):
+                    continue
+                _publish_completed(store, project, message, result)
+                outcomes.append(result)
+                continue
             if message.get("resource_ticket"):
                 from tools.assignment_resources import still_claimed
                 if not still_claimed(message):
@@ -345,18 +345,22 @@ def _recover_project(parent, store, project, *, sync_join=None):
                         return _run(parent, worker_store, p, m, c, t)
                 finally:
                     recover_projects(parent)
-            handle = dispatch_async_delegation(goal=f"Project {project['project_key']}: {project['goal']}",
-                context=project["context"], toolsets=None, role="leaf", model=child.model,
-                session_key=origin.get("session_key") or store.parent_id, parent_session_id=store.parent_id,
-                origin_ui_session_id=origin.get("origin_ui_session_id", ""),
-                origin_session_id=origin.get("origin_session_id", ""),
-                delegation_id=message["message_id"], routing_origin=origin, runner=runner,
-                interrupt_fn=lambda sid=project["subagent_id"], m=message: _pause_child(parent, sid, m),
-                max_async_children=_get_max_concurrent_children())
-            if handle["status"] != "dispatched":
-                child.close()
-                store.release(message)
-                handle = {**handle, "message_id": message["message_id"]}
+            from contextlib import ExitStack
+            with ExitStack() as cleanup:
+                cleanup.callback(store.release, message)
+                cleanup.callback(child.close)
+                handle = dispatch_async_delegation(goal=f"Project {project['project_key']}: {project['goal']}",
+                    context=project["context"], toolsets=None, role="leaf", model=child.model,
+                    session_key=origin.get("session_key") or store.parent_id, parent_session_id=store.parent_id,
+                    origin_ui_session_id=origin.get("origin_ui_session_id", ""),
+                    origin_session_id=origin.get("origin_session_id", ""),
+                    delegation_id=message["message_id"], routing_origin=origin, runner=runner,
+                    interrupt_fn=lambda sid=project["subagent_id"], m=message: _pause_child(parent, sid, m),
+                    max_async_children=_get_max_concurrent_children())
+                if handle["status"] == "dispatched":
+                    cleanup.pop_all()
+                else:
+                    handle = {**handle, "message_id": message["message_id"]}
             outcomes.append(handle)
             break
         result = _run(parent, store, project, message, child, text, sync_join=sync_join)

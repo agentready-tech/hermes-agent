@@ -70,6 +70,21 @@ def mail_wake_satisfied(conn, message):
     ).fetchone())
 
 
+def mail_input_available(conn, message, mail_id, session_id):
+    from tools.delegate_mail_store import pending_mail_rows, same_session
+
+    pending = pending_mail_rows(conn, message_ids=[mail_id])
+    if pending:
+        return same_session(conn, pending[0]["target_session_id"], session_id)
+    # A recovered reservation returns to pending even if the native transcript
+    # already acknowledged this exact mail input before the worker died.
+    accepted = conn.execute("""SELECT mail.target_session_id FROM delegation_mail mail
+        JOIN assignments a ON a.assignment_id=? AND a.resources_json!='[]' AND a.generation=?
+        WHERE mail.message_id=? AND mail.delivered_at IS NOT NULL""",
+        (message["assignment_id"], message["generation"], mail_id)).fetchone()
+    return bool(accepted and same_session(conn, accepted[0], session_id) and not mail_wake_satisfied(conn, message))
+
+
 def retire_mail_wakes(conn, *, subagent_id=None, assignment_id=None):
     """Cancel only unclaimed mailbox dispatches. The receipt remains the source of truth."""
     rows = conn.execute(
@@ -345,22 +360,20 @@ class ProjectStore:
             for entry in rows:
                 row = dict(entry)
                 token = uuid.uuid4().hex
-                target = getattr(self.actor, "_resource_wake", None)
-                if target and target[2] != row["message_id"]:
-                    return None
                 asgn_state = _assignment_state(conn, message_assignment_id(row))
                 if asgn_state == "paused":
                     continue
                 mail_id = json.loads(row["options_json"]).get("agent_mail_id")
                 obsolete = mail_wake_satisfied(conn, row)
                 if mail_id and row["generation"] is not None and row["state"] == "pending":
-                    from tools.delegate_mail_store import pending_mail_rows, same_session
-                    ready = pending_mail_rows(conn, message_ids=[mail_id])
-                    obsolete = not ready or not same_session(conn, ready[0]["target_session_id"], project["session_id"])
+                    obsolete = not mail_input_available(conn, row, mail_id, project["session_id"])
                 if asgn_state == "closed" or obsolete:
                     conn.execute("UPDATE delegated_project_messages SET state='cancelled',completed_at=?,published=1,decision='technical',"
                                  "owner_pid=NULL,claim_token=NULL WHERE message_id=?", (time.time(), row["message_id"]))
                     continue
+                target = getattr(self.actor, "_resource_wake", None)
+                if target and target[2] != row["message_id"]:
+                    return None
                 if row["generation"] is not None:
                     from tools.assignments import assignment, progress
                     data = assignment(conn, row["assignment_id"])

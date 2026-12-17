@@ -75,8 +75,7 @@ def _drop(conn, r):
 
 
 def _eligible(conn: sqlite3.Connection) -> dict[str, Row]:
-    from tools.delegate_project_store import _assignment_state, mail_wake_satisfied, project_owner
-    from tools.delegate_mail_store import pending_mail_rows, same_session
+    from tools.delegate_project_store import _assignment_state, mail_input_available, project_owner
 
     rows = _rows(conn, """SELECT m.*,p.session_id,p.parent_session_id,p.assignment_id AS bound,a.resources_json
         FROM delegated_project_messages m JOIN delegated_projects p USING(subagent_id)
@@ -92,10 +91,8 @@ def _eligible(conn: sqlite3.Connection) -> dict[str, Row]:
                 or not (origin.get("wake") or origin.get("project_mail_root"))):
             continue
         mail_id = json.loads(m["options_json"]).get("agent_mail_id")
-        if mail_id:
-            mail = pending_mail_rows(conn, message_ids=[mail_id])
-            if not mail or mail_wake_satisfied(conn, m) or not same_session(conn, mail[0]["target_session_id"], m["session_id"]):
-                continue
+        if mail_id and not mail_input_available(conn, m, mail_id, m["session_id"]):
+            continue
         owner = project_owner(conn, m)
         if _route_matches(conn, owner, origin):
             pending[aid] = owner
@@ -112,7 +109,12 @@ def _route_matches(conn, message, origin):
         return False
     if not any(node["executor_id"] for node in chain[1:]):
         return same_session(conn, parent, root)
-    return bool(message.get("issuer") and origin.get("project_mail_root"))
+    return bool(message.get("issuer") and origin.get("project_mail_root") and _issuers_available(conn, chain[1:]))
+
+
+def _issuers_available(conn, issuers):
+    return all(conn.execute("SELECT 1 FROM delegated_projects WHERE subagent_id=? AND paused=0 AND archived=0",
+                            (node["executor_id"],)).fetchone() for node in issuers if node["executor_id"])
 
 
 def _requests(conn: sqlite3.Connection) -> list[Row]:
@@ -125,9 +127,11 @@ def _requests(conn: sqlite3.Connection) -> list[Row]:
 
 
 def _active(conn, r):
+    from tools.assignments import ancestors
     from tools.delegate_project_store import _assignment_state
     return (not r["paused"] and not r["archived"] and r["generation"] == r["current_generation"]
-            and r["subagent_id"] == r["executor_id"] and _assignment_state(conn, r["assignment_id"]) == "open")
+            and r["subagent_id"] == r["executor_id"] and _assignment_state(conn, r["assignment_id"]) == "open"
+            and _issuers_available(conn, list(ancestors(conn, r["assignment_id"]))[1:]))
 
 
 def _running(conn, r):
@@ -153,6 +157,8 @@ def _retire(conn, r, pending):
                 conn.execute("UPDATE assignment_resource_requests SET claim_token=NULL "
                              "WHERE ticket=? AND claim_token=?", (r["ticket"], r["claim_token"]))
             return
+        if waiting and r["claim_token"] is None:
+            _notify(conn, r, "Verification continuation unavailable. Review the unfinished assignment.")
     if not r["worker_done"] or _effects(conn, r):
         conn.execute("UPDATE assignment_resource_requests SET state='draining' WHERE ticket=?", (r["ticket"],))
         return
@@ -222,7 +228,7 @@ def reconcile(conn: sqlite3.Connection, *, enroll: bool = False) -> list[Row]:
             if key:
                 continue
             priority.update(keys)
-        ready.append({**m, "ticket": r["ticket"]})
+        ready.append({**m, "ticket": r["ticket"], "retained": r["state"] == "held"})
     return ready
 
 
@@ -250,6 +256,7 @@ def acquire(conn, row, data, actor, token, birth):
             conn.executemany("INSERT INTO assignment_resource_holds VALUES (?,?)",
                              [(key, ticket) for key in data["resources"]])
         row["resource_ticket"] = ticket
+        row["resource_continuation"] = m["retained"]
         return True
     return False
 
@@ -278,16 +285,22 @@ def operation_changes(inbox):
 
 
 @contextmanager
-def changes(transaction, *, enroll=False):
+def _interrupt_after_commit(transaction):
     with transaction as conn:
         yield conn
-        ready = reconcile(conn, enroll=enroll)
         stopping = conn.execute("""SELECT m.subagent_id,r.claim_token FROM assignment_resource_requests r
             JOIN delegated_project_messages m USING(message_id) WHERE r.state='draining' AND NOT r.worker_done
-            AND r.owner_pid=?""", (os.getpid(),)).fetchall()
+            AND r.claim_token IS NOT NULL AND r.owner_pid=?""", (os.getpid(),)).fetchall()
     for sid, token in stopping:
         from tools.delegate_tool_registry import interrupt_subagent
         interrupt_subagent(sid, claim=token)
+
+
+@contextmanager
+def changes(transaction, *, enroll=False):
+    with _interrupt_after_commit(transaction) as conn:
+        yield conn
+        ready = reconcile(conn, enroll=enroll)
     if ready:
         try:
             _publish(ready)
@@ -309,13 +322,17 @@ def released(conn, m):
             _failed(conn, r, "Execution ended without a receipt. Verify effects before retrying.")
             settled(conn, m)
             return
-    if conn.execute("""UPDATE assignment_resource_requests SET state='queued',claim_token=NULL,
+    # A rejected continuation has not used this claim, but the preceding turn
+    # already used the stand. Keep its protection across another dispatch.
+    retained = m["resource_continuation"]
+    if conn.execute("""UPDATE assignment_resource_requests SET state=?,worker_done=?,claim_token=NULL,
         owner_pid=NULL,owner_started_at=NULL,retry_after=(SELECT MAX(ticket) FROM assignment_resource_requests),wait_key=NULL
         WHERE ticket=? AND claim_token=? AND child_task_id IS NULL AND NOT started
         AND state='held' AND NOT in_flight AND process_ids_json='[]'
         AND NOT EXISTS (SELECT 1 FROM tool_operations WHERE resource_ticket=? AND state IN ('running','outcome_unknown'))
-        """, (ticket, m["claim_token"], ticket)).rowcount:
-        conn.execute("DELETE FROM assignment_resource_holds WHERE ticket=?", (ticket,))
+        """, ("held" if retained else "queued", retained, ticket, m["claim_token"], ticket)).rowcount:
+        if not retained:
+            conn.execute("DELETE FROM assignment_resource_holds WHERE ticket=?", (ticket,))
     else:
         settled(conn, m)
 
@@ -341,7 +358,7 @@ def waiting(conn: sqlite3.Connection, data: Row, current: str | None) -> bool:
     if current:
         return True
     return bool(conn.execute("""SELECT 1 FROM assignment_resource_requests WHERE assignment_id=? AND generation=?
-        AND (state='draining' OR (message_id=? AND state IN ('queued','ready','held')))""",
+        AND (state IN ('draining','held') OR (message_id=? AND state IN ('queued','ready')))""",
         (aid, data["generation"], m["message_id"])).fetchone())
 
 
@@ -505,10 +522,12 @@ def _probe(r):
         pid = r["owner_pid"]
         check = _owner_liveness()
         birth = get_process_start_time(pid)
-        if not check or not r["owner_started_at"] or (birth is None and psutil.pid_exists(pid)):
+        if not check:
             alive = None
+        elif not r["owner_started_at"] or birth is None:
+            alive = None if psutil.pid_exists(pid) else False
         else:
-            alive = birth is not None and start_time_fingerprints_match(r["owner_started_at"], birth)
+            alive = start_time_fingerprints_match(r["owner_started_at"], birth)
     ids = set(json.loads(r["process_ids_json"]))
     if r["child_task_id"]:
         ids.update(p.id for p in process_registry.running_owned_by(r["child_task_id"]))
@@ -560,7 +579,10 @@ def _observe(conn, r, facts):
                     owner_pid=NULL WHERE message_id=? AND claim_token=?""", (r["message_id"], r["claim_token"]))
                 conn.execute("""UPDATE assignment_resource_requests SET state='held',claim_token=NULL,child_task_id=NULL
                     WHERE ticket=?""", (ticket,))
-    if alive is None or unknown or (uncertain and (not alive or r["worker_done"])):
+    # A second gateway does not share the live owner's in-memory process registry.
+    # Its missing checkpoint only prevents handoff once the owner is stopping.
+    stopping = r["worker_done"] or not alive or r["state"] == "draining"
+    if alive is None or (stopping and (unknown or uncertain)):
         reason = "Stop unconfirmed. Verify worker, background processes and external operation status."
         if not r["reason"] and not (alive is False and r["input_state"] == "running" and not saved):
             _notify(conn, r, reason)
@@ -573,7 +595,7 @@ def recover() -> int:
     with _transaction() as conn:
         snapshot = [r for r in _requests(conn) if r["state"] in ("held", "draining")]
     observed = {r["ticket"]: (r, _probe(r)) for r in snapshot}
-    with _transaction() as conn:
+    with _interrupt_after_commit(_transaction()) as conn:
         for r in _requests(conn):
             previous, facts = observed.get(r["ticket"], (None, None))
             if previous == r:

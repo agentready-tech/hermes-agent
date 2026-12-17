@@ -434,17 +434,25 @@ def test_real_dispatch_replays_only_addressed_input(actor, main_home, monkeypatc
         "terminal: {backend: local}\ndelegation: {worktree_isolation: false}\n"
         "compression: {enabled: false}\nauxiliary: {title_generation: {enabled: false}}\n")
     stand = home / "stand.txt"
-    stand.write_text("deployed H1")
     log = []
 
     def model(self, payload, *args, **kwargs):
         replies = [m["content"] for m in payload["messages"] if m["role"] == "tool"]
         log.append((self._assignment_id, self._delegation_id, self._resource_ticket, len(replies)))
         if not replies:
+            response = _response(args={"path": str(stand), "content": "deployed H1"})
+            response.choices[0].message.tool_calls[0].function.name = "write_file"
+            return response
+        if len(replies) == 1:
+            from tools.delegate_tool_registry import steer_subagent
+            assert stand.read_text() == "deployed H1"
+            assert steer_subagent(self._persistent_project_id, "verify deployed H1")
+            assert not projects.claim(competitor)
             response = _response(args={"path": str(stand)})
             response.choices[0].message.tool_calls[0].function.name = "read_file"
             return response
         assert "deployed H1" in replies[-1]
+        assert "verify deployed H1" in json.dumps(payload["messages"])
         return _response("checked H1")
 
     monkeypatch.setattr(AIAgent, "_interruptible_api_call", model)
@@ -475,6 +483,7 @@ def test_real_dispatch_replays_only_addressed_input(actor, main_home, monkeypatc
             assert entry["pending_reason"] == "resource_busy"
             assert not log and p["subagent_id"] not in json.dumps(entry)
             assert json.loads(main._dispatch_delegate_task(args))["projects"][0]["message_id"] == mid
+            competitor, _ = submit(actor, "C")
             finish(projects, p, a)
             event = wake(mid)
             query("UPDATE async_delegations SET delivery_state='delivered' WHERE delegation_id=?", event["delegation_id"])
@@ -485,8 +494,9 @@ def test_real_dispatch_replays_only_addressed_input(actor, main_home, monkeypatc
             tasks.clear()
             asyncio.run(deliver())
             assert not tasks
-            assert log == [(aid, mid, event["resource_ticket"], i) for i in range(2)]
+            assert log == [(aid, mid, event["resource_ticket"], i) for i in range(3)]
             assert not holds()
+            assert projects.claim(competitor)
             assert query("SELECT COUNT(*) FROM messages WHERE platform_message_id=?", mid) == [(1,)]
             assert query("SELECT report_id FROM assignments WHERE assignment_id=?", aid) == [(mid,)]
     finally:
@@ -877,3 +887,168 @@ def test_crash_before_wake_recovers_once_with_two_consumers(actor, monkeypatch):
         only, = filter(None, pool.map(consume, range(2)))
     assert only["message_id"] == mid
     assert wake(mid)["resource_ticket"] == only["resource_ticket"]
+
+
+def test_rejected_continuation_does_not_yield_stand_mid_verification(actor):
+    p, _ = submit(actor, "deploy")
+    other, _ = submit(actor, "competitor")
+    with ProjectStore(actor) as store:
+        first = store.claim(p)
+        with effect(child(actor, first)):
+            assert not store.claim(other)
+        finish(store, p, first, summary="")
+        for _ in range(2):
+            continuation = store.claim(p)
+            store.release(continuation)  # pool full before verification could run
+            recover()
+            assert holds() == {"X": first["resource_ticket"]}
+            assert not store.claim(other)
+        verify = store.claim(p)
+        assert verify["message_id"] == continuation["message_id"]
+        finish(store, p, verify)
+        assert store.claim(other)
+
+
+def test_dispatch_exception_returns_unstarted_input_to_queue(actor, monkeypatch):
+    from types import SimpleNamespace
+    from tools.delegate_projects import _recover_project
+
+    p, mid = submit(actor, "A")
+    second, _ = submit(actor, "B")
+    closed = []
+
+    def fail(**_):
+        raise RuntimeError("pool unavailable")
+
+    monkeypatch.setattr("tools.async_delegation.dispatch_async_delegation", fail)
+    fake = SimpleNamespace(model="test", close=lambda: closed.append(mid))
+    monkeypatch.setattr("tools.delegate_projects._build_child", lambda *_: (fake, "goal"))
+    with ProjectStore(actor) as store:
+        with pytest.raises(RuntimeError, match="pool unavailable"):
+            _recover_project(actor, store, p)
+        assert store.message(mid)["state"] == "pending"
+        assert not holds() and closed == [mid]
+        assert store.claim(second)
+
+
+def test_foreign_sweep_cannot_revoke_live_worker_for_missing_local_process(actor, monkeypatch):
+    from tools.process_registry import process_registry
+
+    p, _ = submit(actor, "A")
+    other, _ = submit(actor, "B")
+    with ProjectStore(actor) as store:
+        msg = store.claim(p)
+        owner = child(actor, msg)
+        with worker(owner):
+            with effect(owner):
+                record_process("proc_owned_elsewhere")
+            monkeypatch.setattr(process_registry, "get", lambda _: None)
+            recover()
+            with effect(owner):
+                assert not store.claim(other)
+            assert not query("SELECT * FROM agentready_inbox")
+        finish(store, p, msg)
+        recover()
+        assert not store.claim(other)
+        assert len(query("SELECT * FROM agentready_inbox")) == 1
+
+
+def test_recover_recorded_mail_answer_after_ack_before_settle(actor):
+    from tools.delegate_projects import recover_project_work
+    from tools.delegate_mail_work import ensure_mail_input, stage_mail_input
+    from tools.delegate_mail_store import MailStore
+
+    p, _ = submit(actor, "A")
+    db, sid = actor._session_db, p["session_id"]
+    db.create_session(sid, source="delegate", parent_session_id=actor.session_id,
+                      model_config={"_delegate_from": actor.session_id})
+    with ProjectStore(actor) as store, MailStore(actor) as mail:
+        finish(store, p, store.claim(p))
+        query("UPDATE assignments SET accepted_id=report_id")
+        mail_id = mail.send(sid, "verify", "verify-once")["message_id"]
+        mid = ensure_mail_input(actor, store, p, mail_id=mail_id)
+        msg = store.claim(p)
+        assert msg and msg["message_id"] == mid
+        owner = child(actor, msg)
+        text, metadata = stage_mail_input(owner, msg, [])
+        with effect(owner):
+            db.append_message(sid, "user", text, platform_message_id=mid, display_kind="agent_message",
+                              display_metadata=metadata)
+            db.append_message(sid, "assistant", "verified", finish_reason="stop")
+        mail.acknowledge_recorded()
+        assert query("SELECT delivered_at IS NOT NULL FROM delegation_mail WHERE message_id=?", mail_id) == [(1,)]
+        query("UPDATE assignment_resource_requests SET owner_started_at=1 WHERE message_id=?", mid)
+        recover()
+        recover_project_work(actor, {p["subagent_id"]})
+        assert store.message(mid)["state"] == "completed"
+        assert json.loads(store.message(mid)["result_json"])["recovered"]
+        assert not holds()
+
+
+def test_stopped_issuer_cannot_block_ready_competitor(actor):
+    from tests.hermes_runtime.test_assignments import _claim_child
+    from tools.delegate_projects import _enqueue_spawn, _dispatch_origin
+
+    p, _ = submit(actor, "stand")
+    with AssignmentStore(actor) as assignments, ProjectStore(actor) as projects:
+        owner = projects.claim(p)
+        root = assignments.open(title="review")["assignment_id"]
+        parent, _, _ = _claim_child(actor, root, "orchestrator")
+        with AssignmentStore(parent) as children, ProjectStore(parent) as store:
+            aid = children.open(title="QA", resources=["X"])["assignment_id"]
+            entry, = _enqueue_spawn(parent, store, [{"goal": "QA"}], _dispatch_origin(parent, False), aid)
+            project = store.get(entry["subagent_id"])
+            assert not store.claim(project)
+            other, _ = submit(actor, "competitor")
+            projects.pause(parent._persistent_project_id)
+            finish(projects, p, owner)
+            second = projects.claim(other)
+            assert second
+            projects.pause(parent._persistent_project_id, False)
+            finish(projects, other, second)
+            assert wake(entry["message_id"])
+            assert store.claim(project)
+
+
+def test_finish_check_waits_for_reserved_continuation_before_claim(actor):
+    from hermes_runtime.adapters.assignments_turn import review_open_assignments
+
+    p, _ = submit(actor, "deploy")
+    aid = p["assignment_id"]
+    actor._touched_assignment_ids = {aid}
+    with ProjectStore(actor) as store:
+        first = store.claim(p)
+        finish(store, p, first, summary="")
+        assert holds() and query("SELECT message_id FROM delegated_project_messages WHERE state='pending'")
+        assert review_open_assignments(actor) is None
+
+
+def test_sweep_interrupts_exact_local_claim_revoked_by_another_process(actor, monkeypatch):
+    p, _ = submit(actor, "A")
+    second, _ = submit(actor, "B")
+    interrupted = []
+    with ProjectStore(actor) as store:
+        msg = store.claim(p)
+        with worker(child(actor, msg)):
+            # Another process committed cancellation and cannot reach this local registry.
+            query("UPDATE assignment_resource_requests SET state='draining' WHERE ticket=?", msg["resource_ticket"])
+            monkeypatch.setattr("tools.delegate_tool_registry.interrupt_subagent",
+                                lambda sid, *, claim: interrupted.append((sid, claim)))
+            recover()
+            assert interrupted == [(p["subagent_id"], msg["claim_token"])]
+            assert not store.claim(second)
+        assert store.claim(second)
+
+
+def test_lost_continuation_returns_work_to_issuer_once(actor):
+    p, _ = submit(actor, "A")
+    second, _ = submit(actor, "B")
+    with ProjectStore(actor) as store:
+        first = store.claim(p)
+        finish(store, p, first, summary="")
+        query("UPDATE delegated_project_messages SET state='cancelled' WHERE event_key=?",
+              "continue:" + first["message_id"])
+        recover()
+        recover()
+        assert store.claim(second)
+        assert len(query("SELECT * FROM agentready_inbox WHERE message_id LIKE 'reservation-%'")) == 1
