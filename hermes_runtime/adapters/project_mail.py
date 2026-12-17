@@ -80,20 +80,31 @@ def _prepare(runner, event, parent_session):
     root_actor = SimpleNamespace(session_id=root, _session_db=db, _project_mail_origin=origin)
     with MailStore(root_actor) as mail:
         if recovery_id:
-            saved = mail.db._read_one("SELECT subagent_id, options_json FROM delegated_project_messages WHERE message_id=?",
-                                      (recovery_id,))
-            if not saved or not (mail_id := json.loads(saved[1]).get("agent_mail_id")):
+            saved = mail.db._read_one("""SELECT m.subagent_id,m.options_json,p.session_id FROM delegated_project_messages m
+                JOIN delegated_projects p USING(subagent_id) LEFT JOIN assignments a ON a.assignment_id=m.assignment_id
+                WHERE m.message_id=? AND m.state IN ('pending','running') AND
+                (m.generation IS NULL OR (a.generation=m.generation AND a.executor_id=m.subagent_id))""", (recovery_id,))
+            if not saved:
                 return True, None, None
+            mail_id = json.loads(saved[1]).get("agent_mail_id")
         else:
             mail_id = event["delegation_id"]
-        row = mail.db._read_one("SELECT * FROM delegation_mail WHERE message_id=?", (mail_id,))
-        if row is None or mail.tip(row["root_session_id"]) != root:
-            return True, None, None
-        target = mail.tip(row["target_session_id"])
-        if target == root:
-            return None, None, None
-        if row["delivered_at"] is not None and not recovery_id:
-            return True, None, None
+        if mail_id:
+            row = mail.db._read_one("SELECT * FROM delegation_mail WHERE message_id=?", (mail_id,))
+            if row is None or mail.tip(row["root_session_id"]) != root:
+                return True, None, None
+            from tools.delegate_mail_store import logical_recipient
+            with _transaction() as conn:
+                row = logical_recipient(conn, row)
+            if not row:
+                return True, None, None
+            target = mail.tip(row["target_session_id"])
+            if target == root:
+                return None, None, None
+            if row["delivered_at"] is not None and not recovery_id:
+                return True, None, None
+        else:
+            target = mail.tip(saved[2])
         path = []
         while target != root:
             project = mail.nodes.get(target)

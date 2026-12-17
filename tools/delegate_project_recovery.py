@@ -66,7 +66,7 @@ def publish_recovery_wakeups():
         asgn_join = "LEFT JOIN assignments a2 ON a2.assignment_id=COALESCE(m.assignment_id, p.assignment_id) " if has_assignments else ""
         asgn_quiet = "COALESCE(a2.status IN ('done','cancelled','blocked','paused'), 0) AS asgn_quiet " if has_assignments else "0 AS asgn_quiet "
         rows = conn.execute(
-            "SELECT p.parent_session_id,p.project_key,p.subagent_id,m.message_id,m.origin_json,m.options_json,"
+            "SELECT p.parent_session_id,p.project_key,p.subagent_id,m.message_id,m.origin_json,m.options_json,m.generation,m.assignment_id,"
             "COALESCE(m.owner_pid,a.owner_pid) AS pid,"
             "CASE WHEN m.owner_pid IS NOT NULL THEN m.owner_started_at ELSE a.owner_started_at END AS started,"
             f"{asgn_quiet}"
@@ -87,7 +87,7 @@ def publish_recovery_wakeups():
         if sid in live_projects or not (origin.get('wake') or mail_root):
             continue
         origin.pop('goal_project_id', None)
-        if json.loads(row['options_json']).get('agent_mail_id'):
+        if json.loads(row['options_json']).get('agent_mail_id') or (mail_root and row["generation"] is not None):
             origin['mail_project_message_id'] = mid
         identity = 'project-recovery-' + hashlib.sha256(f"{mid}:{row['pid']}:{row['started']}".encode()).hexdigest()
         summary = (f"Project {row['project_key']}, persistent subagent {sid}, has accepted work or a saved result awaiting delivery ({mid}). "

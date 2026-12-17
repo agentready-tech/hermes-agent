@@ -3,7 +3,7 @@
 import json
 
 from hermes_runtime.adapters.main_assignments import (
-    _children, _cursor, _goal_row, _lineage, _node_id, _page, _project_id, _root_node, one_shot_status,
+    _SUBTREE, _children, _cursor, _goal_row, _lineage, _node_id, _page, _project_id, _root_node, one_shot_status,
 )
 from hermes_runtime.adapters.main_subagents import _BUDGET, _VISIBLE_COLUMNS, _history_row, _limit, display_text
 from hermes_state_messages import DISPLAY_VISIBLE_SQL
@@ -31,11 +31,11 @@ def _plain(store, history, *, role, receipt=None):
 
 def _receipt_events(store, node, parent, project_id, history, before, limit):
     rows = store.db._read_all(
-        """WITH scoped AS (
+        f"""WITH scoped AS (
             SELECT message_id,accepted_at,completed_at,content,state,
                    CASE WHEN length(result_json)<=64000 THEN result_json END AS result_json
             FROM delegated_project_messages WHERE subagent_id=?
-            AND (? IS NULL OR assignment_id=?)
+            AND (? IS NULL OR assignment_id IN {_SUBTREE})
             AND COALESCE(json_extract(options_json, '$.agent_mail_wake'), 0)=0
             AND COALESCE(event_key,'') NOT GLOB 'mail-wake:*'
             AND COALESCE(event_key,'') NOT GLOB 'goal:project-*:mail-wake:*'
@@ -91,11 +91,11 @@ def _tools(store, node, project_id, history, before, limit):
             AND (platform_message_id GLOB 'project-msg-*'
                  OR COALESCE(display_kind,'') NOT IN ('agent_message','auto_continue'))
         ),"""
-        scope = """ AND EXISTS (
+        scope = f""" AND EXISTS (
             SELECT 1 FROM turns t JOIN delegated_project_messages p ON p.message_id=t.platform_message_id
             WHERE t.session_id=messages.session_id AND messages.id>t.id
               AND (t.next_id IS NULL OR messages.id<t.next_id)
-              AND p.subagent_id=? AND p.assignment_id=?
+              AND p.subagent_id=? AND p.assignment_id IN {_SUBTREE}
         )"""
         parameters = (*history, *history, node['id'], project_id)
     else:

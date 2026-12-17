@@ -71,7 +71,7 @@ def automation_notification_metadata(metadata):
     return {'notification_category': category} if category != 'result' else {}
 
 
-def mailbox_wake_disposition(authority, ref, payload):
+def mailbox_wake_disposition(authority, ref, payload, event=None):
     """Resolve a durable coordination wake or already-read completion at execution time."""
     descriptor = payload.get('local_automation_v1') or (payload.get('native_text_v1') or {}).get('automation')
     if not descriptor or descriptor.get('owner') != ref.session_id:
@@ -92,8 +92,21 @@ def mailbox_wake_disposition(authority, ref, payload):
             f"SELECT delegation_id, delivery_state FROM async_delegations WHERE delegation_id IN ({marks})",
             tuple(ids),
         )
-        if len(rows) == len(ids) and all(state == 'suppressed' for _, state in rows):
+        stale = {mid for mid, state in rows if state == 'suppressed'}
+        if stale == ids:
             return 'consumed'
+        if stale and event is not None:
+            from gateway.run import _format_gateway_process_notification
+            from tools.process_registry_notifications import async_delegation_display_text
+
+            remaining = tuple(ids - stale)
+            live = authority.db._read_all(
+                f"SELECT event_json FROM async_delegations WHERE delegation_id IN ({','.join('?' for _ in remaining)}) "
+                "ORDER BY dispatched_at", remaining)
+            events = [json.loads(raw) for (raw,) in live]
+            event.text = "\n\n".join(_format_gateway_process_notification(e) for e in events)
+            if "display_text" in event.metadata:
+                event.metadata["display_text"] = "\n".join(async_delegation_display_text(e) for e in events)[:2000]
         return None
     if not all(re.fullmatch(r'agent-mail-[a-f0-9]{32}', mid) for mid in ids):
         return None  # An older mixed admission may also contain a real child result.

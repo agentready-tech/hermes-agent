@@ -134,6 +134,7 @@ class ProjectStore:
             raise ValueError("Project scope must match the owning profile's state.db")
         self.actor = parent
         self.assign = False
+        self.escalation = None
         self.parent_id = str(parent.session_id)
         self._display_progress = getattr(parent, 'tool_progress_callback', None)
         from hermes_state_registry import acquire
@@ -266,6 +267,16 @@ class ProjectStore:
                 if saved[1] or _assignment_state(conn, aid) != "open":
                     return None
             generation = revision = None
+            if options and options.get("agent_mail_wake") and aid:
+                from tools.delegate_mail_store import pending_mail_rows, same_session
+                pending = pending_mail_rows(conn, message_ids=[options["agent_mail_id"]])
+                if not pending or not same_session(conn, pending[0]["target_session_id"], project["session_id"]):
+                    return None
+                bound = conn.execute("SELECT generation,revision,executor_id FROM assignments WHERE assignment_id=?", (aid,)).fetchone()
+                if bound and bound[2] == project["subagent_id"]:
+                    generation, revision = bound[:2]
+                    if not origin.get("wake"):
+                        origin["mail_results"] = True
             if self.assign:
                 from tools.assignments import AssignmentStore
                 if event_key:
@@ -274,6 +285,8 @@ class ProjectStore:
                     if existing:
                         return existing[0]
                 generation, revision = AssignmentStore.bind(conn, self, aid, project["subagent_id"], content)
+                if self.escalation:
+                    return self.report_id
             if aid and not project.get("assignment_id"):
                 conn.execute("UPDATE delegated_projects SET assignment_id=? WHERE subagent_id=? AND assignment_id IS NULL",
                              (aid, project["subagent_id"]))
@@ -343,8 +356,9 @@ class ProjectStore:
                 ).rowcount
                 if changed:
                     if message.get("generation") is not None and (canonical or result_envelope or json.loads(message["origin_json"]).get("wake")):
-                        conn.execute("UPDATE assignments SET report_id=? WHERE assignment_id=?",
-                                     (message["message_id"], message["assignment_id"]))
+                        from tools.assignments import settle_assignment
+                        if not settle_assignment(conn, message, result):
+                            result_envelope = None
                     conn.execute("UPDATE delegated_projects SET session_id=?,updated_at=? WHERE subagent_id=?",
                                  (result.get("session_id") or project["session_id"], time.time(), project["subagent_id"]))
                     if sync_join is None:
@@ -410,16 +424,16 @@ class ProjectStore:
     def read_workspace(self, subagent_id):
         with self.db._read_ctx() as conn:
             row = conn.execute("SELECT * FROM delegated_projects WHERE subagent_id=?", (subagent_id,)).fetchone()
-        project = self._owned(row)
+            project = self._owned(project_owner(conn, row) if row else None)
         if project["archived"] or project["paused"]:
             raise ValueError("Project is paused or archived")
         return json.loads(project["workspace_json"])
 
     def mutate_workspace(self, subagent_id, change, *, active_only=True):
-        owner = self.get(subagent_id)["parent_session_id"]
+        self.get(subagent_id)
         with _transaction() as conn:
-            row = conn.execute("SELECT workspace_json, archived, paused FROM delegated_projects WHERE subagent_id=? AND parent_session_id=?",
-                               (subagent_id, owner)).fetchone()
+            row = conn.execute("SELECT workspace_json, archived, paused FROM delegated_projects WHERE subagent_id=?",
+                               (subagent_id,)).fetchone()
             if row is None or (active_only and (row[1] or row[2])):
                 raise ValueError("Unknown project subagent")
             # Workspace metadata has multiple writers. Merge against the row protected by this transaction.

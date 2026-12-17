@@ -107,6 +107,53 @@ def _admit_scheduled_prompt(prompt, event_id, metadata, *, source="cron"):
     return {"message_id": identity}
 
 
+def assignment_route(aid):
+    from contextlib import closing
+    import sqlite3
+    from hermes_constants import get_hermes_home
+    from hermes_runtime.adapters.state import resolve_home
+    from tools.assignments import ancestors
+
+    path = get_hermes_home() / "state.db"
+    if not path.exists():
+        return None
+    with closing(sqlite3.connect(path)) as conn:
+        if not any(r[1] == "generation" for r in conn.execute("PRAGMA table_info(assignments)")):
+            return None
+        chain = list(ancestors(conn, aid))
+        if not resolve_home(chain[-1]["parent_session_id"]):
+            raise ValueError("Timer assignment is outside this conversation")
+        target = next((a for a in chain if a["executor_id"]), None)
+        if target:
+            return {"assignment_id": target["assignment_id"], "generation":target["generation"],
+                    "executor":target["executor_id"]}
+        return {"assignment_id": aid, "generation":0, "executor":None}
+
+
+def _timer_mail(route, prompt, metadata):
+    from tools.delegate_project_store import _transaction, _assignment_state
+    from tools.delegate_mail_store import write_mail_row
+    from tools.delegate_mail import publish_pending_mail
+    from hermes_runtime.adapters.state import current_home_session_id, main_gateway_origin
+
+    key = f"timer:{metadata['job_id']}:{metadata['execution_id']}"
+    root = current_home_session_id()
+    origin = main_gateway_origin()
+    if not origin:
+        return False, "Missing timer route", "", "missing_route"
+    with _transaction() as conn:
+        row = conn.execute("""SELECT p.session_id FROM assignments a JOIN delegated_projects p ON p.subagent_id=a.executor_id
+            WHERE a.assignment_id=? AND p.subagent_id=? AND a.generation=? AND p.archived=0""",
+            (route["assignment_id"],route["executor"],route["generation"])).fetchone()
+        if not row or _assignment_state(conn, metadata["assignment_id"]) != "open":
+            return False, "Inactive timer target", "", "assignment_paused"
+        receipt = write_mail_row(conn, dict(identity="agent-mail-"+uuid.uuid4().hex,root_id=root,self_id=root,
+            target=row[0],event_id=key,content=prompt,digest=hashlib.sha256(prompt.encode()).hexdigest(),
+            kind="message",origin={**origin,**route,"wake":True,"timer":key}))
+    publish_pending_mail()
+    return True, "Queued for assignment", receipt["message_id"], None
+
+
 def _check_job_assignment_gate(job, metadata):
     from cron.jobs import _assignment_gate_action, _assignment_status_map, _job_assignment_id
     from hermes_time import now as _hermes_now
@@ -119,6 +166,8 @@ def _check_job_assignment_gate(job, metadata):
     if action == "skip":
         return False, "Linked assignment is paused or blocked", "", "assignment_paused"
     if aid:
+        if job.get("assignment_route") and assignment_route(aid) != job["assignment_route"]:
+            return False, "Superseded timer", "", "assignment_closed"
         metadata["assignment_id"] = aid
     return None
 
@@ -160,7 +209,10 @@ def admit_cron(job, *, extra_prompt=None, cancel_event=None, execution_id=None):
         return early
     if monitor_context is not None:
         metadata["untrusted_monitor_observation"] = monitor_context
-    return _admit_job_prompt(job_id, request_id, "\n\n".join(p for p in (job.get("prompt"), extra_prompt) if p), metadata)
+    prompt = "\n\n".join(p for p in (job.get("prompt"), extra_prompt) if p)
+    if (job.get("assignment_route") or {}).get("executor"):
+        return _timer_mail(job["assignment_route"], prompt, metadata)
+    return _admit_job_prompt(job_id, request_id, prompt, metadata)
 
 
 def _admit_job_prompt(job_id, request_id, prompt, metadata):

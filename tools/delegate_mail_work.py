@@ -104,6 +104,14 @@ def ensure_mail_input(parent, projects, project, *, mail_id=None):
         if aid:
             origin["assignment_id"] = aid
         options = {'agent_mail_wake': True, 'agent_mail_id': first['message_id']}
+        if receipt_origin.get("subject") or receipt_origin.get("timer"):
+            with _transaction() as conn:
+                route = conn.execute("SELECT origin_json FROM delegated_project_messages WHERE assignment_id=? "
+                                     "AND subagent_id=? AND generation IS NOT NULL ORDER BY rowid DESC LIMIT 1",
+                                     (aid, project["subagent_id"])).fetchone()
+            if not route:
+                return None
+            origin = json.loads(route[0])
         if nested_owner:
             origin = {**origin, "wake": False}
         if not origin.get("wake") and not mail_origin:
@@ -135,7 +143,12 @@ def prepare_result_mail(parent, project, message, result):
         if not parent_sid or mail.nodes.get(parent_sid, {}).get("archived"):
             return None
         aid = message_assignment_id(message) or project.get("assignment_id")
-        return {"quiet": mail.prepare_send("parent", body, event_id, kind="result", wake=False, assignment_id=aid)}
+        nested = message.get("generation") is not None and parent_sid != mail.root_id
+        envelope = mail.prepare_send("parent", body, event_id, kind="result", wake=nested, assignment_id=aid)
+        if nested:
+            envelope["origin"].update(subject=aid, subject_generation=message["generation"],
+                                      report_id=message["message_id"])
+        return {"quiet": envelope}
 
 
 def write_result_mail(conn, message, _result, prepared, *, detached=False):
@@ -146,8 +159,20 @@ def write_result_mail(conn, message, _result, prepared, *, detached=False):
     origin = json.loads(message["origin_json"])
     if not origin.get("mail_results"):
         return False
-    write_mail_row(conn, prepared["quiet"])
-    return False
+    envelope = prepared["quiet"]
+    logical = envelope["origin"].get("subject")
+    if logical:
+        from tools.assignments import assignment
+        data = assignment(conn, logical)
+        if data["generation"] != message["generation"]:
+            return False
+        envelope["origin"]["assignment_id"] = data["parent_assignment_id"]
+        envelope["origin"]["wake"] = True
+        if _result.get("status") == "blocked":
+            envelope["content"] = _result["summary"]
+            envelope["origin"]["escalation"] = True
+    write_mail_row(conn, envelope)
+    return bool(logical and detached)
 
 
 def result_mail(parent, project, message, result, *, detached=False):
@@ -164,6 +189,7 @@ def recover_result_mail(parent, store, project):
             "SELECT message_id,result_json FROM delegated_project_messages WHERE subagent_id=? "
             "AND state NOT IN ('pending','running') "
             "AND NOT (state='cancelled' AND COALESCE(json_extract(options_json,'$.agent_mail_wake'),0)=1) "
+            "AND generation IS NULL "
             "AND json_extract(origin_json,'$.mail_results')=1 "
             "AND NOT EXISTS(SELECT 1 FROM delegation_mail WHERE event_key='result:' || delegated_project_messages.message_id)",
             (project["subagent_id"],),

@@ -1884,6 +1884,8 @@ def create_job(
     raw = locals()
     f = {key: norm(raw[key]) for key, norm in _CREATE_FIELD_NORMALIZERS.items()}
     _validate_future_expires_at(f["expires_at"], now_dt)
+    from hermes_runtime.standalone.events import assignment_route
+    route = assignment_route(f["assignment_id"]) if f["assignment_id"] else None
     normalized_skills = _normalize_skill_list(skill, skills)
     normalized_attach = attach_to_session if isinstance(attach_to_session, bool) else None
     normalized_reasoning_effort = _normalize_reasoning_effort(reasoning_effort)
@@ -1951,7 +1953,7 @@ def create_job(
     for key, value in (
         ("attach_to_session", normalized_attach), ("reasoning_effort", normalized_reasoning_effort),
         ("failure_deliver", f["failure_deliver"]), ("interpreter", f["interpreter"]),
-        ("assignment_id", f["assignment_id"]), ("expires_at", f["expires_at"]),
+        ("assignment_route", route), ("assignment_id", f["assignment_id"]), ("expires_at", f["expires_at"]),
     ):
         if value is not None:
             job[key] = value
@@ -2051,6 +2053,9 @@ def _normalize_job_updates(job: dict[str, Any], updates: dict[str, Any]) -> None
     for key, norm in _UPDATE_FIELD_NORMALIZERS.items():
         if key in updates:
             updates[key] = norm(updates[key])
+    if "assignment_id" in updates:
+        from hermes_runtime.standalone.events import assignment_route
+        updates["assignment_route"] = assignment_route(updates["assignment_id"]) if updates["assignment_id"] else None
     if "repeat" in updates:
         _rp = updates["repeat"]
         completed = (job.get("repeat") or {}).get("completed", 0)
@@ -2978,6 +2983,12 @@ def list_assignment_jobs(assignment_id: str, *, active_only: bool = False) -> li
         norm = _normalize_job_record(job)
         if active_only and (is_terminal_job(norm) or not is_job_runnable(norm)):
             continue
+        if active_only:
+            from hermes_runtime.standalone.events import assignment_route
+            if _assignment_gate_action(norm, False, {}, _hermes_now()) != "allow":
+                continue
+            if norm.get("assignment_route") and norm["assignment_route"] != assignment_route(cid):
+                continue
         result.append(norm)
     return result
 

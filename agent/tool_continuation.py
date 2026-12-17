@@ -20,19 +20,19 @@ def continuation_limit() -> int:
         return 3
 
 
-def can_reassess_turn(agent: Any) -> bool:
+def can_reassess_turn(agent: Any, *, assigned: bool = False) -> bool:
     from agent.delegation_context import is_delegated_child_process_context
     from agent.estop import is_engaged
     from hermes_cli.goals import load_goal
 
     if (
         getattr(agent, "_interrupt_requested", False)
-        or getattr(agent, "side_agent", False)
+        or (not assigned and getattr(agent, "side_agent", False))
         or getattr(agent, "_persist_disabled", False)
         or getattr(agent, "_run_budget_wrapup_injected", False)
         or getattr(agent, "_tool_guardrail_halt_decision", None)
-        or getattr(agent, "platform", "") in {"cron", "subagent"}
-        or is_delegated_child_process_context()
+        or getattr(agent, "platform", "") == "cron"
+        or (not assigned and (getattr(agent, "platform", "") == "subagent" or is_delegated_child_process_context()))
         or is_engaged()
     ):
         return False

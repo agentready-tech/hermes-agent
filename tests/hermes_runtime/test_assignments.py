@@ -1066,3 +1066,184 @@ def test_nested_active_owner_and_dynamic_transfer(main_home, monkeypatch):
         assert not store.list() and not projects.projects()
         with pytest.raises(ValueError):
             store.close(dev)
+
+
+def _settle_report(actor, project, message, text="H1"):
+    from tools.delegate_mail_work import prepare_result_mail
+    result = {"status":"completed", "summary":text, "session_id":project["session_id"]}
+    envelope = prepare_result_mail(actor, project, message, result)
+    with ProjectStore(actor) as projects:
+        assert projects.settle(project, message, result, result_envelope=envelope)
+    return message["message_id"]
+
+
+def _send_claim(actor, project, aid, text, report_id=None):
+    from tools.delegate_projects import _enqueue_send
+    with ProjectStore(actor) as projects:
+        projects.report_id = report_id
+        projects.replace_generation = None
+        _enqueue_send(actor, projects, project["subagent_id"], text, {"mail_results":True, "wake":False},
+                      "return:"+report_id if report_id else None, aid)
+        return projects.claim(project)
+
+
+def test_progress_replay_wait_sibling_and_new_evidence(main_home):
+    actor = _actor(main_home[1])
+    aid = _assignment(actor, "open", title="Review", revision="H1")["assignment_id"]
+    _, project, message = _claim_child(actor, aid, "review")
+    sibling = _assignment(actor, "open", title="Other")["assignment_id"]
+    for index, count in enumerate([0,1,2,3,0,1,2,3]):
+        key = "H1" if index < 4 else "H2"
+        if index:
+            message = _send_claim(actor, project, aid, "Recheck")
+        mid = _settle_report(actor, project, message, text=f"Checked again {index}")
+        with AssignmentStore(actor) as store:
+            args = dict(accept_report_id=mid, reason="verified", evidence=key)
+            decision = store.update(aid, **args)
+            assert decision["idle_count"] == count
+            assert bool(decision.get("escalation")) == (count == 3)
+            assert not store.update(aid, **args).get("escalation")
+            if count == 2:
+                store.update(aid, status="waiting", blocker="human", unblock="confirm")
+                store.update(sibling, stage="Next")
+                actor._touched_assignment_ids = {aid}
+                assert review_open_assignments(actor) is None
+                assert store.get(aid)["idle_count"] == 2
+            if count == 3:
+                assert decision["status"] == "blocked" and _pending_rows(aid) == 0
+
+
+def test_nested_finish_and_human_acceptance(main_home):
+    actor = _actor(main_home[1])
+    aid = _assignment(actor, "open", title="Release", revision="H1", requires_human=True,
+                      required_steps=["dev","review","qa"])["assignment_id"]
+    owner, root_project, root_message = _claim_child(actor, aid, "orchestrator")
+    assert "review" in review_open_assignments(owner)
+    assert review_open_assignments(owner) is None
+    workers = {}
+    for key in ("dev","review","qa"):
+        child = _assignment(owner, "open", title=key, step_key=key, revision="H1")
+        cid = child["assignment_id"]
+        _, project, message = _claim_child(owner, cid, key)
+        mid = _settle_report(owner, project, message, "defect" if key=="qa" else "H1")
+        workers[key] = cid, project, mid
+        with AssignmentStore(owner) as store:
+            with pytest.raises(ValueError):
+                store.close(cid)
+            if key != "qa":
+                store.update(cid, accept_report_id=mid, reason="verified")
+    with AssignmentStore(actor) as store:
+        store.update(aid, revision="H2")
+        with pytest.raises(ValueError, match="user turn"):
+            store.update(aid, human_approved=True, revision="H2")
+    for key, (cid, project, old) in workers.items():
+        with AssignmentStore(owner) as store:
+            store.update(cid, revision="H2")
+            with pytest.raises(ValueError):
+                store.close(cid, accept_report_id=old, reason="verified")
+            claim = _send_claim(owner, project, cid, "QA defect. Check H2", old)
+            assert claim["subagent_id"] == project["subagent_id"]
+            mid = _settle_report(owner, project, claim, "H2")
+            store.close(cid, accept_report_id=mid, reason="H2 passed")
+    with AssignmentStore(actor) as store:
+        def approve(prompt, **kwargs):
+            store.update(aid, human_approved=True, revision="H2")
+            return {"completed": True}
+        run_turn_segment(actor, approve, "I approve H2")
+        _settle_report(actor, root_project, root_message, "H1")
+        with pytest.raises(ValueError, match="Stale"):
+            store.close(aid, accept_report_id=root_message["message_id"], reason="old revision")
+        resumed = _send_claim(actor, root_project, aid, "Confirm H2")
+        mid = _settle_report(actor, root_project, resumed, "H2 ready")
+        assert store.close(aid, accept_report_id=mid, reason="verified")["human_input"] == 1
+
+
+@pytest.mark.parametrize("raw_first", [True, False])
+def test_pre_tree_database_reopens_through_both_initializers(tmp_path, raw_first):
+    import sqlite3
+    from hermes_state import SessionDB
+    from tools.async_delegation import _initialize_schema
+
+    path = tmp_path / "old.db"
+    conn = sqlite3.connect(path)
+    conn.executescript("""
+        CREATE TABLE assignments(assignment_id TEXT PRIMARY KEY, parent_session_id TEXT NOT NULL,
+            title TEXT NOT NULL,goal TEXT NOT NULL, tracker_ref TEXT, status TEXT, created_at REAL NOT NULL, updated_at REAL);
+        CREATE UNIQUE INDEX idx_assignments_tracker ON assignments(parent_session_id,tracker_ref)
+            WHERE tracker_ref IS NOT NULL AND status NOT IN ('done','cancelled');
+        INSERT INTO assignments VALUES('old','home','task','goal','ticket','active',1,1);
+    """)
+    if raw_first:
+        _initialize_schema(conn)
+    db = SessionDB(db_path=path)
+    db.close()
+    _initialize_schema(conn)
+    assert conn.execute("SELECT parent_assignment_id,executor_id,generation,goal FROM assignments").fetchone() == (
+        None, None, 0, "goal")
+    conn.execute("INSERT INTO assignments(assignment_id,parent_assignment_id,parent_session_id,title,goal,tracker_ref,status,updated_at,created_at) "
+                 "VALUES ('child','old','home','child','work','ticket','active',1,1)")
+    conn.commit()
+    conn.close()
+    db = SessionDB(db_path=path)
+    assert db._read_one("SELECT COUNT(*) FROM assignments")[0] == 2
+    db.close()
+
+
+def test_timer_once_and_stale_generation(main_home, monkeypatch):
+    from cron.jobs import create_job, list_assignment_jobs
+    from hermes_runtime.standalone.events import admit_cron, main_schedule_origin
+
+    actor = _actor(main_home[1])
+    aid = _assignment(actor, "open", title="Timed")["assignment_id"]
+    child, project, message = _claim_child(actor, aid, "timer")
+    monkeypatch.setattr("hermes_runtime.adapters.state.main_gateway_origin",
+                        lambda: {"session_key":"agent:home","origin_session_id":HOME_SESSION_ID})
+    job = create_job("Check later", "every 5m", assignment_id=aid, origin=main_schedule_origin())
+    _settle_report(actor, project, message, "waiting")
+    with AssignmentStore(actor) as store:
+        assert store.get(aid)["report_id"] is None
+    one = admit_cron(job, execution_id="one")
+    assert one[0] and admit_cron(job, execution_id="one") == one
+    with MailStore(child) as mail:
+        assert [row["message_id"] for row in mail.pending()] == [one[2]]
+    _claim_child(actor, aid, "new", replace_generation=1)
+    assert not admit_cron(job, execution_id="late")[0]
+    assert not list_assignment_jobs(aid, active_only=True)
+    with MailStore(child) as mail:
+        assert mail.pending() == []
+
+
+def test_readdress_unread_result_after_replacement(main_home):
+    actor = _actor(main_home[1])
+    aid = _assignment(actor, "open", title="Root")["assignment_id"]
+    owner, _, _ = _claim_child(actor, aid, "first")
+    cid = _assignment(owner, "open", title="Review")["assignment_id"]
+    _, project, message = _claim_child(owner, cid, "review")
+    mid = _settle_report(owner, project, message)
+    new, _, _ = _claim_child(actor, aid, "second", replace_generation=1)
+    with MailStore(owner) as old_mail, MailStore(new) as mail:
+        assert not old_mail.pending()
+        row, = mail.pending()
+        assert row["event_key"] == "result:" + mid
+        assert json.loads(row["origin_json"])["assignment_id"] == aid
+        project_action(new, "read", subagent_id=project["subagent_id"])
+        assert not mail.pending()
+
+
+def test_mixed_admission_drops_only_superseded_report(main_home):
+    from gateway.session_automation import mailbox_wake_disposition
+
+    _, db = main_home
+    ids = ["project-msg-" + c * 32 for c in "ab"]
+    with _transaction() as conn:
+        for mid, summary, state in zip(ids, ("obsolete","fresh"), ("suppressed","delivered"), strict=True):
+            event = dict(type="async_delegation", delegation_id=mid, summary=summary, status="completed")
+            conn.execute("INSERT INTO async_delegations(delegation_id,origin_session,origin_ui_session_id,"
+                "parent_session_id,origin_session_id,state,dispatched_at,updated_at,delivery_state,event_json) "
+                "VALUES (?,?,?,?,?,'completed',1,1,?,?)",
+                (mid, "home", HOME_SESSION_ID, HOME_SESSION_ID, HOME_SESSION_ID, state, json.dumps(event)))
+    keys = [json.dumps(["async_delegation", mid, ""]) for mid in ids]
+    payload = {"local_automation_v1":{"owner":HOME_SESSION_ID, "identity":keys[0], "identities":keys}}
+    event = SimpleNamespace(text="obsolete + fresh", metadata={})
+    assert mailbox_wake_disposition(SimpleNamespace(db=db), SimpleNamespace(session_id=HOME_SESSION_ID), payload, event) is None
+    assert "fresh" in event.text and "obsolete" not in event.text

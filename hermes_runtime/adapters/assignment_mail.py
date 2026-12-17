@@ -2,7 +2,7 @@
 import hashlib
 import json
 
-from hermes_runtime.adapters.main_assignments import _cursor, _lineage, _nodes
+from hermes_runtime.adapters.main_assignments import _SUBTREE, _cursor, _lineage, _nodes
 from hermes_runtime.adapters.main_subagents import display_text
 from hermes_state_common import _sql_json_extract
 from hermes_state_messages import DISPLAY_VISIBLE_SQL
@@ -113,7 +113,7 @@ def _mail_rows(store, visible, root, project_id, before, limit, focus, counterpa
             FROM delegation_mail m LEFT JOIN roster sender ON sender.sid=m.sender_session_id
               LEFT JOIN roster target ON target.sid=m.target_session_id
             WHERE m.root_session_id IN ({marks}) AND m.kind='message'
-              AND (? IS NULL OR json_extract(m.origin_json,'$.assignment_id')=?)
+              AND (? IS NULL OR json_extract(m.origin_json,'$.assignment_id') IN {_SUBTREE})
               AND (? OR (sender.node_id IS NOT NULL AND target.node_id IS NOT NULL))
               AND (? IS NULL OR ? IN (sender.node_id,target.node_id))
               AND (? IS NULL OR ? IN (sender.node_id,target.node_id))

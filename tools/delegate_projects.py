@@ -41,6 +41,10 @@ def _dispatch_origin(parent, background):
     origin = {**origin, "session_key": route, "origin_ui_session_id": ui}
     if getattr(parent, "_delegate_depth", 0) > 0:
         origin = {**origin, "wake": False}
+        if getattr(parent, "_assignment_claim", None):
+            from tools.delegate_mail_store import MailStore
+            with MailStore(parent) as mail:
+                origin.update(mail.routing_origin(mail.self_id), wake=False, project_mail_root=mail.root_id)
     if not origin.get("wake"):
         origin["mail_results"] = True
     return origin
@@ -70,8 +74,8 @@ def _publish_completed(store, project, message, result):
     event["session_key"] = event.get("session_key") or store.parent_id
     if not row:
         _persist_dispatch({**event, "status": event["status"]})
-    _persist_completion(event, result)
-    process_registry.completion_queue.put(event)
+    if _persist_completion(event, result) is not False:
+        process_registry.completion_queue.put(event)
 
 
 def _build_child(parent, store, project, message):
@@ -202,7 +206,8 @@ def _run(parent, store, project, message, child, text, *, sync_join=None):
         result.update(subagent_id=project["subagent_id"], session_id=child.session_id,
                       project=project["project_key"], message_id=message["message_id"])
         envelope = prepare_result_mail(parent, project, message, result)
-        store.settle(project, message, result, sync_join=sync_join, result_envelope=envelope)
+        if not store.settle(project, message, result, sync_join=sync_join, result_envelope=envelope):
+            return {"status": "cancelled", "message_id": message["message_id"]}
         return result
     except Exception as exc:
         logger.debug("Persistent project execution failed", exc_info=True)
@@ -289,7 +294,8 @@ def _recover_project(parent, store, project, *, sync_join=None):
         result = store.committed_result(project, message)
         if result:
             envelope = prepare_result_mail(parent, project, message, result)
-            store.settle(project, message, result, sync_join=sync_join, result_envelope=envelope)
+            if not store.settle(project, message, result, sync_join=sync_join, result_envelope=envelope):
+                continue
             _publish_completed(store, project, message, result)
             outcomes.append(result)
             continue
@@ -544,7 +550,11 @@ def _project_action(parent, store, action, tasks, subagent_id, message, query, e
             suppress_read_completions(store.db, read_ids, parent_session_id=store.parent_id)
         sid = store.resolve(project["session_id"])
         history = store.history(sid) if store.session_exists(sid) else []
-        return {"project": {k: v for k, v in project.items() if k != "instruction"}, "messages": [{"role": m["role"], "content": str(m.get("content") or "")[:2000]} for m in history[-12:]],
+        reports = [dict(r) for r in store.db._read_all(
+            "SELECT message_id,revision,result_json,decision,reason FROM delegated_project_messages "
+            "WHERE subagent_id=? AND assignment_id=? AND generation IS NOT NULL AND result_json IS NOT NULL "
+            "ORDER BY rowid DESC LIMIT 5", (subagent_id, project["assignment_id"]))]
+        return {"reports": reports, "project": {k: v for k, v in project.items() if k != "instruction"}, "messages": [{"role": m["role"], "content": str(m.get("content") or "")[:2000]} for m in history[-12:]],
                 "note": "Recent conversation excerpt; use session_search with this session_id for older evidence."}
     origin = _dispatch_origin(parent, background)
     if action == "spawn":
@@ -553,6 +563,8 @@ def _project_action(parent, store, action, tasks, subagent_id, message, query, e
         entries = _enqueue_send(parent, store, subagent_id, message, origin, event_id, assignment_id)
     else:
         raise ValueError("Unknown project action")
+    if store.escalation:
+        return {"status": "blocked", "escalation": store.escalation}
     token = _collect_project_results.set(True)
     try:
         results = recover_projects(parent)
