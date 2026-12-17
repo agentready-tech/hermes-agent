@@ -121,6 +121,12 @@ def _callback_tool(module: str, func: str, callback_attr: str, *arg_specs: _ArgS
 
 
 def _session_search(agent, args: dict, ctx: InlineToolContext) -> Any:
+    if getattr(agent, "_assignment_claim", None):
+        from tools.delegate_project_store import ProjectStore
+        with ProjectStore(agent) as projects:
+            allowed = {p["session_id"] for p in projects.projects()}
+            if args.get("profile") or not args.get("session_id") or args["session_id"] not in allowed:
+                return json.dumps({"error": "Select a direct child session in this assignment"})
     session_db = agent._get_session_db_for_recall()
     if not session_db:
         from hermes_state import format_session_db_unavailable

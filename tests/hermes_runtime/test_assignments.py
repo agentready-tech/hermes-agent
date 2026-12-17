@@ -955,3 +955,114 @@ def test_assignment_check_respects_silence_and_revisions(main_home, candidate, m
 
     result = run_turn_segment(actor, proceed, "Check", persist_user_display_metadata={"assignment_id": aid})
     assert result["final_response"] == final
+
+
+def _assignment(actor, op, **args):
+    response = json.loads(dispatch(actor, {"op": op, **args}))
+    assert "error" not in response, response
+    return response["assignment"]
+
+
+def test_required_children_tracker_and_revision(main_home):
+    actor = _actor(main_home[1])
+    root = _assignment(actor, "open", title="Release", required_steps=["dev", "qa"], revision="H1")
+    aid = root["assignment_id"]
+    args = dict(title="Work", parent_assignment_id=aid, tracker_ref="issue", revision="H1")
+    dev = _assignment(actor, "open", **args, step_key="dev")
+    assert _assignment(actor, "open", **args, step_key="dev") == dev
+    with AssignmentStore(actor) as store:
+        with pytest.raises(ValueError, match="qa"):
+            store.update(aid, status="done", result="ok")
+        store.close(dev["assignment_id"], result="H1")
+        with pytest.raises(ValueError, match="qa"):
+            store.close(aid, result="ok")
+        qa = store.open(**args, step_key="qa")
+        store.close(qa["assignment_id"], outcome="cancelled")
+        with pytest.raises(ValueError, match="qa"):
+            store.close(aid, result="ok")
+        qa = store.open(**args, step_key="qa")
+        store.close(qa["assignment_id"], result="passed")
+        with pytest.raises(ValueError, match="result"):
+            store.close(aid)
+        store.update(aid, revision="H2")
+        with pytest.raises(ValueError, match="qa"):
+            store.close(aid, result="ok")
+        assert store.get(aid)["status"] == "active"
+
+
+def test_replacement_fences_stale_claim(main_home, monkeypatch):
+    actor = _actor(main_home[1])
+    monkeypatch.setattr("tools.delegate_projects.recover_projects", lambda *_: [])
+    aid = _assignment(actor, "open", title="Release")["assignment_id"]
+
+    def spawn(name, **kwargs):
+        return project_action(actor, "spawn", tasks=[{"goal": "work", "project": name}],
+                              assignment_id=aid, **kwargs)["projects"][0]
+
+    first = spawn("A")
+    with ProjectStore(actor) as projects, AssignmentStore(actor) as store:
+        project = projects.get(first["subagent_id"])
+        old = projects.claim(project)
+        second = spawn("B", replace_generation=first["generation"])
+        assert second["generation"] == first["generation"] + 1
+        third = spawn("A", replace_generation=second["generation"])
+        assert third["generation"] == second["generation"] + 1
+        assert not projects.settle(project, old, {"status": "completed", "session_id": "obsolete"})
+        assert projects.get(first["subagent_id"])["session_id"] == first["session_id"]
+        assert store.get(aid)["report_id"] is None
+        assert projects.claim(project)["message_id"] == third["message_id"]
+
+
+def _claim_child(actor, aid, key, **options):
+    from tools.delegate_projects import _enqueue_spawn
+
+    with ProjectStore(actor) as projects:
+        projects.report_id = None
+        projects.replace_generation = options.get("replace_generation")
+        entry = _enqueue_spawn(actor, projects, [{"goal": key, "project": key}],
+                               {"wake": False, "mail_results": True}, aid)[0]
+        project = projects.get(entry["subagent_id"])
+        claim = projects.claim(project)
+        child = _actor(actor._session_db, project["session_id"], platform="subagent", side_agent=True,
+                       _delegate_depth=actor._delegate_depth + 1, _delegate_role="orchestrator",
+                       _assignment_id=aid, _persistent_project_id=project["subagent_id"],
+                       _assignment_claim=claim["claim_token"], _delegation_id=entry["message_id"])
+        return child, project, claim
+
+
+def test_nested_active_owner_and_dynamic_transfer(main_home, monkeypatch):
+    from tools.assignments import native_schema
+    from tools.delegate_tool import DELEGATE_TASK_SCHEMA
+
+    monkeypatch.setattr("tools.delegate_tool._get_max_spawn_depth", lambda: 3)
+    actor = _actor(main_home[1])
+    root = _assignment(actor, "open", title="Release", required_steps=["dev","review","qa"])["assignment_id"]
+    owner, _, _ = _claim_child(actor, root, "orchestrator")
+    schema = native_schema(owner, [{"function": DELEGATE_TASK_SCHEMA}])
+    assert "assignment" in schema[0]["function"]["parameters"]["properties"]["action"]["enum"]
+    children = [_assignment(owner, "open", title=key, step_key=key) for key in ("dev","review","qa")]
+    assert all(c["parent_assignment_id"] == root for c in children)
+    dev = children[0]["assignment_id"]
+    worker, project, _ = _claim_child(owner, dev, "worker")
+    for key in ("backend","frontend"):
+        assert _assignment(worker, "open", title=key)["parent_assignment_id"] == dev
+    with AssignmentStore(worker) as store:
+        assert {a["title"] for a in store.list()} == {"dev","backend","frontend"}
+        with pytest.raises(ValueError):
+            store.update(dev, criteria="rewrite")
+        with pytest.raises(ValueError):
+            store.get(children[1]["assignment_id"])
+    with monkeypatch.context() as patch:
+        patch.setattr("tools.delegate_tool._get_max_spawn_depth", lambda: 2)
+        assert "error" in json.loads(dispatch(worker, {"op":"open", "title":"too deep"}))
+    with monkeypatch.context() as patch:
+        patch.setattr("tools.delegate_tool._get_orchestrator_enabled", lambda: False)
+        assert "error" in json.loads(dispatch(owner, {"op":"open", "title":"disabled"}))
+    new, _, _ = _claim_child(actor, root, "replacement", replace_generation=1)
+    with AssignmentStore(new) as store, ProjectStore(new) as projects:
+        assert store.get(dev)["title"] == "dev"
+        assert projects.get(project["subagent_id"])["parent_session_id"] == new.session_id
+    with AssignmentStore(owner) as store, ProjectStore(owner) as projects:
+        assert not store.list() and not projects.projects()
+        with pytest.raises(ValueError):
+            store.close(dev)

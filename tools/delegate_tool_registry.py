@@ -243,6 +243,10 @@ def _owns_subagent_record(record: dict[str, Any], parent_agent: Any) -> bool:
     """
     if not _record_matches_home(record, _agent_profile_home(parent_agent)):
         return False
+    if getattr(parent_agent, "_assignment_claim", None):
+        from tools.delegate_project_store import ProjectStore
+        with ProjectStore(parent_agent) as projects:
+            return any(p["subagent_id"] == record["subagent_id"] for p in projects.projects())
     if _is_descendant_of(record.get("agent"), parent_agent):
         return True
     owner_sid = str(record.get("owner_agent_session_id") or "")

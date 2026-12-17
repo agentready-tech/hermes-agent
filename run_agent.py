@@ -1370,7 +1370,8 @@ class AIAgent(
             subagent_id=function_args.get("subagent_id"), message=function_args.get("message"), parent_agent=self,
             query=function_args.get("query", ""), event_id=function_args.get("event_id"),
             ephemeral=function_args.get("ephemeral", False), timeout_seconds=function_args.get("timeout_seconds", 30),
-            assignment_id=function_args.get("assignment_id"),
+            assignment_id=function_args.get("assignment_id"), replace_generation=function_args.get("replace_generation"),
+            report_id=function_args.get("report_id"),
         )
 
     _invoke_tool = _forward("agent.agent_runtime_helpers", "invoke_tool")

@@ -108,7 +108,8 @@ class MailStore(ProjectStore):
         self._tips = {}
         with _transaction() as conn:
             conn.row_factory = sqlite3.Row
-            rows = [dict(p) for p in conn.execute("SELECT * FROM delegated_projects WHERE json_type(workspace_json, '$.goal_state') IS NULL")]
+            from tools.delegate_project_store import project_owner
+            rows = [project_owner(conn, p) for p in conn.execute("SELECT * FROM delegated_projects WHERE json_type(workspace_json, '$.goal_state') IS NULL")]
         self.nodes = {self.tip(p["session_id"]): p for p in rows}
         self.self_id = self.tip(str(actor.session_id))
         self.root_id = self.root(self.self_id)
@@ -158,6 +159,15 @@ class MailStore(ProjectStore):
         for sid in (self.self_id, self.root_id, self.parent(self.self_id)):
             if sid:
                 candidates.setdefault(sid, {"subagent_id": sid, "session_id": sid, "goal": "Coordinator"})
+        if getattr(self.actor, "_assignment_claim", None):
+            from tools.assignments import active_input
+            with _transaction() as conn:
+                active = active_input(conn, self.actor)
+            if not active:
+                raise ValueError("Inactive assignment")
+            allowed = {self.self_id, self.parent(self.self_id)}
+            allowed.update(sid for sid, node in self.nodes.items() if node.get("issuer") == active)
+            candidates = {sid: p for sid, p in candidates.items() if sid in allowed}
         return [p for sid, p in candidates.items() if not p.get("archived") and self.root(sid) == self.root_id]
 
     def target(self, identity):

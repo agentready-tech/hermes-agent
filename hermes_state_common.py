@@ -701,6 +701,22 @@ CREATE INDEX IF NOT EXISTS idx_code_execution_runs_call ON code_execution_runs(s
 
 CREATE TABLE IF NOT EXISTS assignments (
     assignment_id TEXT PRIMARY KEY,
+    parent_assignment_id TEXT,
+    executor_id TEXT,
+    generation INTEGER NOT NULL DEFAULT 0,
+    report_id TEXT,
+    accepted_id TEXT,
+    result TEXT,
+    required_steps TEXT NOT NULL DEFAULT '[]',
+    step_key TEXT NOT NULL DEFAULT '',
+    revision TEXT NOT NULL DEFAULT '',
+    requires_human INTEGER NOT NULL DEFAULT 0,
+    human_input INTEGER,
+    idle_count INTEGER NOT NULL DEFAULT 0,
+    episode INTEGER NOT NULL DEFAULT 0,
+    facts TEXT NOT NULL DEFAULT '[]',
+    progressed INTEGER NOT NULL DEFAULT 0,
+    last_input INTEGER NOT NULL DEFAULT 0,
     parent_session_id TEXT NOT NULL,
     title TEXT NOT NULL,
     goal TEXT NOT NULL,
@@ -716,10 +732,6 @@ CREATE TABLE IF NOT EXISTS assignments (
     closed_at REAL
 );
 CREATE INDEX IF NOT EXISTS idx_assignments_parent ON assignments(parent_session_id, status, updated_at);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_assignments_tracker
-    ON assignments(parent_session_id, tracker_ref)
-    WHERE tracker_ref IS NOT NULL AND status NOT IN ('done', 'cancelled');
-
 CREATE TABLE IF NOT EXISTS delegated_projects (
     subagent_id TEXT PRIMARY KEY,
     parent_session_id TEXT NOT NULL,
@@ -752,6 +764,12 @@ CREATE TABLE IF NOT EXISTS delegated_project_messages (
     result_json TEXT,
     published INTEGER NOT NULL DEFAULT 0,
     assignment_id TEXT,
+    generation INTEGER,
+    revision TEXT,
+    decision TEXT,
+    evidence TEXT,
+    reason TEXT,
+    accounted INTEGER NOT NULL DEFAULT 0,
     UNIQUE(subagent_id, event_key)
 );
 CREATE INDEX IF NOT EXISTS delegated_project_inbox ON delegated_project_messages(subagent_id, state, accepted_at);
@@ -1545,3 +1563,12 @@ def _json_or(raw: Any, fallback: Any, warning: str) -> Any:
     except (json.JSONDecodeError, TypeError):
         logger.warning(warning)
         return fallback
+
+ASSIGNMENT_INDEX_SQL = """
+DROP INDEX IF EXISTS idx_assignments_tracker;
+CREATE INDEX IF NOT EXISTS idx_assignment_children ON assignments(parent_assignment_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_assignments_step_tracker
+    ON assignments(COALESCE(parent_assignment_id,parent_session_id), step_key, tracker_ref)
+    WHERE tracker_ref IS NOT NULL AND status NOT IN ('done', 'cancelled');
+
+"""

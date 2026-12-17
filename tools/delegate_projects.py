@@ -97,6 +97,10 @@ def _build_child(parent, store, project, message):
         or getattr(parent, "_assignment_id", None)
     )
     child._delegation_id = message["message_id"]
+    if message.get("generation") is not None:
+        from tools.assignments import native_schema
+        child._assignment_claim = message["claim_token"]
+        child.tools = native_schema(child)
     child._progress_identity_ref["delegation_id"] = message["message_id"]
     child._delegate_owner_kwargs = {"owner_session_id": owner_ui or None,
         "owner_transport": owner_transport, "owner_session_record": owner_record}
@@ -126,6 +130,18 @@ def _build_child(parent, store, project, message):
         except MailboxDeferred:
             child.close()
             raise
+    if getattr(child, "_assignment_claim", None) and not pending:
+        from tools.assignments import AssignmentStore
+        from hermes_runtime.adapters.assignments_turn import reset_turn_state, touch_assignment
+        reset_turn_state(child)
+        touch_assignment(child, child._assignment_id)
+        with AssignmentStore(child) as assignments:
+            current = assignments.get(child._assignment_id)
+            keys = ("assignment_id", "goal", "criteria", "constraints", "revision", "required_steps",
+                    "missing_steps", "open_children", "accepted_id", "stage", "blocker", "unblock")
+            context = {k: current[k] for k in keys}
+            context["children"] = [c for c in assignments.list() if c["assignment_id"] != child._assignment_id]
+        text += "\n[Assignment] " + json.dumps(context, ensure_ascii=False)
     child._delegate_output_schema = options.get("output_schema")
     if options.get("output_schema"):
         from tools.delegation_output_schema import append_output_contract
@@ -331,7 +347,7 @@ def include_projects(parent, payload, query=""):
 
 
 def _resolve_assignment_id(parent, assignment_id, *, fallback=None):
-    raw = assignment_id if assignment_id is not None else (getattr(parent, "_assignment_id", None) or fallback)
+    raw = assignment_id if assignment_id is not None else (fallback or getattr(parent, "_assignment_id", None))
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         return None
     from tools.assignments import TERMINAL_STATUSES, AssignmentStore, canonical_assignment_id, is_assignment_id, owns_main
@@ -339,7 +355,9 @@ def _resolve_assignment_id(parent, assignment_id, *, fallback=None):
     cid = canonical_assignment_id(raw.strip() if isinstance(raw, str) else raw)
     if not is_assignment_id(cid):
         raise ValueError(f"Invalid assignment_id: {raw!r}")
-    if owns_main(parent):
+    if assignment_id is not None and not (owns_main(parent) or getattr(parent, "_assignment_claim", None)):
+        raise ValueError("An assignment requires a verified owner")
+    if owns_main(parent) or getattr(parent, "_assignment_claim", None):
         with AssignmentStore(parent) as astore:
             asgn = astore.get(cid)
         if asgn["status"] in TERMINAL_STATUSES:
@@ -378,7 +396,7 @@ def _touch_parent_assignment(parent, assignment_id):
 
 
 def project_action(parent, action, *, tasks=None, subagent_id=None, message=None,
-                   query="", event_id=None, background=None, assignment_id=None):
+                   query="", event_id=None, background=None, assignment_id=None, replace_generation=None, report_id=None):
     from tools.assignments import is_assignment_id
 
     if action in ("send", "read", "stop", "archive") and is_assignment_id(subagent_id):
@@ -387,6 +405,10 @@ def project_action(parent, action, *, tasks=None, subagent_id=None, message=None
             "Use delegate_task(action='assignment', ...) for assignments, or pass a project-... subagent_id."
         )
     with ProjectStore(parent) as store:
+        store.replace_generation = replace_generation
+        store.report_id = report_id
+        if report_id:
+            event_id = "return:" + report_id
         return _project_action(
             parent, store, action, tasks, subagent_id, message, query, event_id, background,
             assignment_id=assignment_id,
@@ -426,10 +448,16 @@ def _enqueue_spawn(parent, store, tasks, origin, assignment_id):
 
     aid = _resolve_assignment_id(parent, assignment_id)
     keys = _spawn_keys(store, tasks)
+    store.assign = bool(assignment_id and len(tasks) == 1 and aid != getattr(parent, "_assignment_id", None))
+    if store.replace_generation is not None and not store.assign:
+        raise ValueError("Replacement requires one explicit assignment")
     plans = [(task, key, *_spawn_seed(aid, task)) for task, key in zip(tasks, keys, strict=True)]
+    if store.replace_generation is not None:
+        plans = [(task, key, text, options, f"{seed}:replace:{store.replace_generation}")
+                 for task, key, text, options, seed in plans]
     existing = {p["project_key"]: p["subagent_id"] for p in store.projects()}
     # A replayed identical spawn adds no work, so it must not unblock the assignment.
-    if any(key not in existing or store.existing_message_id(existing[key], seed) is None
+    if not store.assign and any(key not in existing or store.existing_message_id(existing[key], seed) is None
            for _, key, _, _, seed in plans):
         _activate_assignment(parent, aid)
     entries = []
@@ -453,8 +481,10 @@ def _enqueue_send(parent, store, subagent_id, message, origin, event_id, assignm
     # A retried event_id is the same input: report it without unblocking or unpausing anything.
     mid = store.existing_message_id(subagent_id, event_id)
     if mid is None:
-        _activate_assignment(parent, aid)
-        store.pause(subagent_id, False)
+        store.assign = bool(aid and aid != getattr(parent, "_assignment_id", None))
+        if not store.assign:
+            _activate_assignment(parent, aid)
+            store.pause(subagent_id, False)
         mid = store.enqueue(project, message, origin, event_id, assignment_id=aid)
     _touch_parent_assignment(parent, aid)
     return [{"subagent_id": project["subagent_id"], "session_id": project["session_id"],
@@ -530,6 +560,7 @@ def _project_action(parent, store, action, tasks, subagent_id, message, query, e
         _collect_project_results.reset(token)
     for entry in entries:
         receipt = store.message(entry["message_id"])
+        entry["generation"] = receipt.get("generation")
         entry["status"] = receipt["state"]
         if receipt["result_json"]:
             entry["result"] = json.loads(receipt["result_json"])

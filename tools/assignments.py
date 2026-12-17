@@ -37,6 +37,9 @@ _LEGACY_STATUS_MAP = {
 _MIGRATION_META_KEY = "legacy_goals_migrated_v1"
 _COLUMNS = (
     "assignment_id", "parent_session_id", "title", "goal", "criteria", "constraints",
+    "parent_assignment_id", "executor_id", "generation", "report_id", "accepted_id", "result",
+    "required_steps", "step_key", "revision", "requires_human", "human_input", "idle_count", "episode",
+    "facts", "progressed", "last_input",
     "tracker_ref", "status", "stage", "blocker", "unblock", "created_at", "updated_at", "closed_at",
 )
 _SCHEMA_FIELDS = {
@@ -196,6 +199,121 @@ def _row_to_dict(row: Any) -> dict[str, Any]:
     return dict(zip(_COLUMNS, row, strict=True)) if not isinstance(row, sqlite3.Row) else dict(row)
 
 
+ASSIGNMENT_NO_PROGRESS_LIMIT = 3
+
+
+def assignment(conn, aid):
+    row = conn.execute(f"SELECT {', '.join(_COLUMNS)} FROM assignments WHERE assignment_id=?", (aid,)).fetchone()
+    if not row:
+        raise ValueError("Unknown assignment")
+    data = _row_to_dict(row)
+    data["required_steps"] = json.loads(data["required_steps"])
+    return data
+
+
+def ancestors(conn, aid):
+    while aid:
+        node = assignment(conn, aid)
+        yield node
+        aid = node["parent_assignment_id"]
+
+
+def can_delegate(agent):
+    from tools.delegate_tool import _get_max_spawn_depth, _get_orchestrator_enabled
+
+    return ("delegate_task" in getattr(agent, "valid_tool_names", ())
+            and getattr(agent, "_delegate_role", "") == "orchestrator"
+            and _get_orchestrator_enabled() and agent._delegate_depth < _get_max_spawn_depth())
+
+
+def active_input(conn, agent):
+    from tools.delegate_mail_store import same_session
+
+    mid = getattr(agent, "_delegation_id", None)
+    if not mid or getattr(agent, "_interrupt_requested", False):
+        return None
+    row = conn.execute("""
+        SELECT a.assignment_id,p.session_id FROM delegated_project_messages m
+        JOIN assignments a ON a.assignment_id=m.assignment_id AND a.generation=m.generation
+        JOIN delegated_projects p ON p.subagent_id=m.subagent_id AND p.subagent_id=a.executor_id
+        WHERE m.message_id=? AND m.claim_token=? AND m.state='running' AND p.archived=0 AND p.paused=0
+        AND m.subagent_id=? AND a.assignment_id=?""",
+        (mid, getattr(agent, "_assignment_claim", None), getattr(agent, "_persistent_project_id", None),
+         getattr(agent, "_assignment_id", None))).fetchone()
+    if row and same_session(conn, row[1], agent.session_id):
+        return row[0]
+
+
+def check_owner(conn, agent, data, *, self_update=False):
+    from tools.delegate_mail_store import same_session
+
+    branch = list(ancestors(conn, data["parent_assignment_id"]))
+    if any(n["status"] in TERMINAL_STATUSES | {"paused", "blocked"} for n in branch):
+        raise ValueError("Assignment ancestor is closed or held")
+    if getattr(agent, "_delegate_depth", 0) or getattr(agent, "_delegation_id", None):
+        active = active_input(conn, agent)
+        if active and self_update and data["assignment_id"] == active:
+            return
+        if active and can_delegate(agent):
+            for node in branch:
+                if node["executor_id"]:
+                    if node["assignment_id"] == active:
+                        return
+                    break
+    elif (not any(n["executor_id"] for n in branch)
+          and same_session(conn, branch[-1]["parent_session_id"] if branch else data["parent_session_id"],
+                           agent.session_id)):
+        return
+    raise ValueError("This assignment belongs to another conversation")
+
+
+def requirements(conn, data):
+    children = conn.execute("SELECT assignment_id,step_key,revision,status FROM assignments WHERE parent_assignment_id=?",
+                            (data["assignment_id"],)).fetchall()
+    done = {key for _, key, rev, state in children if state == "done" and rev == data["revision"]}
+    return {"missing_steps": sorted(set(data["required_steps"]) - done),
+            "open_children": [aid for aid, _, _, state in children if state in OPEN_STATUSES]}
+
+
+def progress(conn, data, fact):
+    for node in (data, assignment(conn, data["parent_assignment_id"]) if data["parent_assignment_id"] else None):
+        if not node:
+            continue
+        facts = json.loads(node["facts"])
+        key = [data["step_key"] or data["assignment_id"], data["revision"], fact]
+        if key not in facts:
+            conn.execute("UPDATE assignments SET facts=?,progressed=1,episode=episode+(idle_count>=?),idle_count=0 "
+                         "WHERE assignment_id=?", (json.dumps([*facts, key]), ASSIGNMENT_NO_PROGRESS_LIMIT,
+                                                  node["assignment_id"]))
+
+
+def validate_steps(steps):
+    if not isinstance(steps, list) or not all(isinstance(s, str) and s.strip() for s in steps):
+        raise ValueError("required_steps must be a list of non-empty keys")
+    return json.dumps(sorted(set(steps)))
+
+
+def check_finish(conn, data, *, presenting=False):
+    remaining = requirements(conn, data)
+    missing = remaining["missing_steps"] + remaining["open_children"]
+    if data["requires_human"] and not data["human_input"]:
+        missing.append("human acceptance")
+    if not presenting:
+        if data["report_id"] and data["report_id"] != data["accepted_id"]:
+            missing.append(data["report_id"])
+        if data["executor_id"] and (data["report_id"] or data["accepted_id"] or conn.execute(
+                "SELECT 1 FROM delegated_project_messages WHERE assignment_id=? AND generation=? AND state IN ('pending','running')",
+                (data["assignment_id"], data["generation"])).fetchone()) and not conn.execute(
+            "SELECT 1 FROM delegated_project_messages WHERE message_id=? AND generation=? AND revision=?",
+            (data["accepted_id"], data["generation"], data["revision"])).fetchone():
+            missing.append("accepted result")
+        if not (data["result"] or data["accepted_id"]) and (data["required_steps"] or conn.execute(
+                "SELECT 1 FROM assignments WHERE parent_assignment_id=?", (data["assignment_id"],)).fetchone()):
+            missing.append("own result")
+    if missing:
+        raise ValueError("Missing: " + ", ".join(missing))
+
+
 class AssignmentStore:
     """Durable store for user/tracker assignments in the profile's state.db."""
 
@@ -209,6 +327,7 @@ class AssignmentStore:
         self.db_path = Path(db.db_path)
         if self.db_path.resolve() != (get_hermes_home() / "state.db").resolve():
             raise ValueError("Assignment scope must match the owning profile's state.db")
+        self.actor = parent
         self.parent_id = str(parent.session_id)
         self._display_progress = getattr(parent, "tool_progress_callback", None)
         self.db = acquire(self.db_path)
@@ -227,146 +346,211 @@ class AssignmentStore:
     def lineage(self) -> list[str]:
         return self.db.get_compression_lineage(self.parent_id) or [self.parent_id]
 
-    def _owned(self, row: Any) -> dict[str, Any]:
-        if row is None:
-            raise ValueError("Unknown assignment")
-        data = _row_to_dict(row)
-        if self.resolve(data["parent_session_id"]) != self.resolve(self.parent_id):
-            raise ValueError("This assignment belongs to another conversation")
-        return data
-
     def ensure_migrated(self) -> None:
         with _transaction() as conn:
             migrate_legacy_goals(conn)
 
     def get(self, assignment_id: str) -> dict[str, Any]:
-        cid = canonical_assignment_id(assignment_id)
-        if not is_assignment_id(cid):
-            raise ValueError("Unknown assignment")
         with _transaction() as conn:
             migrate_legacy_goals(conn)
-            row = conn.execute(f"SELECT {', '.join(_COLUMNS)} FROM assignments WHERE assignment_id=?", (cid,)).fetchone()
-        return self._owned(row)
+            data = assignment(conn, canonical_assignment_id(assignment_id))
+            check_owner(conn, self.actor, data, self_update=True)
+            return {**data, **requirements(conn, data)}
 
-    def open(self, *, title: str = "", goal: str = "", criteria: str = "",
-             constraints: str = "", tracker_ref: str | None = None) -> dict[str, Any]:
-        title_clean = title.strip()[:300]
-        goal_clean = goal.strip()
-        if not title_clean and not goal_clean:
+    def open(self, *, title="", goal="", criteria="", constraints="", tracker_ref=None,
+             parent_assignment_id=None, step_key="", revision="", required_steps=None, requires_human=False):
+        from tools.delegate_tool import _get_max_spawn_depth
+
+        if not title.strip() and not goal.strip():
             raise ValueError("Provide title or goal to open an assignment")
-        title_clean = title_clean or goal_clean[:300]
-        goal_clean = goal_clean or title_clean
-        tracker = tracker_ref.strip() if isinstance(tracker_ref, str) and tracker_ref.strip() else None
+        title = (title.strip() or goal.strip())[:300]
+        tracker = (tracker_ref or "").strip() or None
         lineage = self.lineage()
         marks = ",".join("?" for _ in lineage)
         now = time.time()
         with _transaction() as conn:
             migrate_legacy_goals(conn)
-            if tracker is not None:
+            if getattr(self.actor, "_delegate_depth", 0):
+                current = active_input(conn, self.actor)
+                if not current or not can_delegate(self.actor) or parent_assignment_id not in (None, current):
+                    raise ValueError("Requires an active orchestrator assignment")
+                parent_assignment_id = current
+            draft = dict(parent_assignment_id=parent_assignment_id, parent_session_id=self.parent_id)
+            check_owner(conn, self.actor, draft)
+            if len(list(ancestors(conn, parent_assignment_id))) >= _get_max_spawn_depth():
+                raise ValueError("Assignment depth limit reached")
+            if tracker:
                 existing = conn.execute(
-                    f"SELECT {', '.join(_COLUMNS)} FROM assignments WHERE parent_session_id IN ({marks}) "
-                    "AND tracker_ref=? AND status NOT IN ('done', 'cancelled') LIMIT 1",
-                    (*lineage, tracker),
-                ).fetchone()
-                if existing is not None:
-                    return _row_to_dict(existing)
+                    f"SELECT assignment_id FROM assignments WHERE parent_assignment_id IS ? "
+                    f"AND (parent_assignment_id IS NOT NULL OR parent_session_id IN ({marks})) "
+                    "AND step_key=? AND tracker_ref=? AND status NOT IN ('done','cancelled')",
+                    (parent_assignment_id, *lineage, step_key, tracker)).fetchone()
+                if existing:
+                    return assignment(conn, existing[0])
             aid = "asgn-" + uuid.uuid4().hex
             conn.execute(
                 "INSERT INTO assignments(assignment_id,parent_session_id,title,goal,criteria,constraints,"
-                "tracker_ref,status,stage,blocker,unblock,created_at,updated_at,closed_at) "
-                "VALUES (?,?,?,?,?,?,?,'active','','','',?,?,NULL)",
-                (aid, self.parent_id, title_clean, goal_clean, criteria.strip(), constraints.strip(), tracker, now, now),
-            )
-            row = conn.execute(f"SELECT {', '.join(_COLUMNS)} FROM assignments WHERE assignment_id=?", (aid,)).fetchone()
-        return _row_to_dict(row)
+                "tracker_ref,created_at,updated_at,parent_assignment_id,step_key,revision,required_steps,requires_human) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (aid, self.parent_id, title, goal.strip() or title, criteria.strip(), constraints.strip(), tracker,
+                 now, now, parent_assignment_id, step_key, revision, validate_steps(required_steps or []), requires_human))
+            return assignment(conn, aid)
 
-    def list(self, *, include_closed: bool = False, limit: int = 30) -> list[dict[str, Any]]:
-        lineage = self.lineage()
-        marks = ",".join("?" for _ in lineage)
-        where_closed = "" if include_closed else " AND status NOT IN ('done', 'cancelled')"
+    def list(self, *, include_closed=False, limit=30):
         with _transaction() as conn:
             migrate_legacy_goals(conn)
-            rows = conn.execute(
-                f"SELECT {', '.join(_COLUMNS)} FROM assignments WHERE parent_session_id IN ({marks}){where_closed} "
-                "ORDER BY CASE WHEN status IN ('done','cancelled') THEN 1 ELSE 0 END, updated_at DESC LIMIT ?",
-                (*lineage, limit),
-            ).fetchall()
-        return [_row_to_dict(r) for r in rows]
+            rows = conn.execute("SELECT assignment_id FROM assignments WHERE ? OR status NOT IN ('done','cancelled') "
+                                "ORDER BY status IN ('done','cancelled'),updated_at DESC", (include_closed,))
+            result = []
+            for (aid,) in rows:
+                data = assignment(conn, aid)
+                try:
+                    check_owner(conn, self.actor, data, self_update=True)
+                except ValueError:
+                    continue
+                result.append({**data, **requirements(conn, data)})
+                if len(result) >= limit:
+                    break
+            return result
+
+    @staticmethod
+    def bind(conn, store, aid, project_id, content):
+        data = assignment(conn, aid)
+        check_owner(conn, store.actor, data)
+        if data["status"] in TERMINAL_STATUSES | {"paused"}:
+            raise ValueError("Assignment is closed or paused")
+        generation = data["generation"]
+        if store.replace_generation is not None:
+            if generation != store.replace_generation or not data["executor_id"]:
+                raise ValueError("Stale generation")
+            conn.execute("""UPDATE delegated_project_messages SET state='cancelled',claim_token=NULL,published=1
+                            WHERE assignment_id=? AND generation=? AND state IN ('pending','running')""",
+                         (aid, generation))
+            conn.execute("""UPDATE async_delegations SET delivery_state='suppressed',delivery_claim=NULL
+                            WHERE delegation_id IN (SELECT message_id FROM delegated_project_messages
+                            WHERE assignment_id=? AND generation=?)""", (aid, generation))
+            generation += 1
+        elif data["executor_id"] not in (None, project_id):
+            raise ValueError("Specify replace_generation to change executor")
+        elif not generation:
+            generation = 1
+        if store.report_id:
+            if store.report_id != data["report_id"] or generation != data["generation"]:
+                raise ValueError("Stale report")
+            conn.execute("UPDATE delegated_project_messages SET decision='returned',reason=? WHERE message_id=?",
+                         (content, store.report_id))
+        conn.execute("""UPDATE assignments SET generation=?,executor_id=?,status='active',report_id=NULL,
+                        blocker='',unblock='' WHERE assignment_id=?""", (generation, project_id, aid))
+        conn.execute("UPDATE delegated_projects SET paused=0 WHERE subagent_id=?", (project_id,))
+        return generation, data["revision"]
+
+    def _decision(self, conn, data, fields):
+        mid = fields.get("accept_report_id")
+        if not mid:
+            return
+        reason = _text(fields, "reason", required=True)
+        evidence = _text(fields, "evidence") or data["revision"] or mid
+        row = conn.execute("SELECT decision,reason,evidence FROM delegated_project_messages WHERE message_id=? "
+                           "AND assignment_id=? AND generation=? AND revision=? AND state='completed'",
+                           (mid, data["assignment_id"], data["generation"], data["revision"])).fetchone()
+        if not row or mid != data["report_id"] or (row[0] and tuple(row) != ("accepted", reason, evidence)):
+            raise ValueError("Stale or conflicting report")
+        if not row[0]:
+            conn.execute("UPDATE delegated_project_messages SET decision='accepted',reason=?,evidence=? WHERE message_id=?",
+                         (reason, evidence, mid))
+            progress(conn, data, ["accepted", evidence])
+        data["accepted_id"] = mid
+
+    def _changes(self, conn, data, fields):
+        editable = {"title", "goal", "criteria", "constraints", "stage", "blocker", "unblock", "revision", "result"}
+        changes = {key: _text(fields, key) for key in editable & fields.keys() if fields[key] is not None}
+        if "required_steps" in fields:
+            changes["required_steps"] = validate_steps(fields["required_steps"])
+            if not set(data["required_steps"]) <= set(fields["required_steps"]):
+                raise ValueError("Cannot remove mandatory steps")
+        if fields.get("requires_human"):
+            changes["requires_human"] = 1
+        if changes.get("revision", data["revision"]) != data["revision"]:
+            changes.update(human_input=None, result=None)
+        if fields.get("human_approved"):
+            if not owns_main(self.actor) or not getattr(self.actor, "_assignment_human", False):
+                raise ValueError("Human confirmation requires a user turn")
+            if fields.get("revision") != data["revision"] or not data["requires_human"]:
+                raise ValueError("Confirm the current revision")
+            changes["human_input"] = 1
+        self._decision(conn, data, fields)
+        if fields.get("accept_report_id"):
+            changes["accepted_id"] = data["accepted_id"]
+        return changes
 
     def update(self, assignment_id: str, **fields: Any) -> dict[str, Any]:
-        current = self.get(assignment_id)
-        cid = current["assignment_id"]
+        cid = canonical_assignment_id(assignment_id)
+        now = time.time()
         status = fields.get("status")
-        if status is not None:
-            if status in TERMINAL_STATUSES:
-                return self.close(cid, outcome=status, stage=fields.get("stage"))
-            if status not in OPEN_STATUSES:
-                raise ValueError(f"Invalid assignment status: {status}")
-        if current["status"] in TERMINAL_STATUSES:
-            raise ValueError("Assignment is already closed")
-        updates: dict[str, Any] = {}
-        for key in ("title", "goal", "criteria", "constraints", "stage", "blocker", "unblock"):
-            if key in fields and fields[key] is not None:
-                updates[key] = str(fields[key]).strip()
-        if status is not None:
-            updates["status"] = status
-            if status in {"active", "waiting"}:
-                updates.setdefault("blocker", "")
-                updates.setdefault("unblock", "")
-        if not updates:
-            return current
-        updates["updated_at"] = time.time()
-        cols = ", ".join(f"{k}=?" for k in updates)
+        if status is not None and status not in ALL_STATUSES:
+            raise ValueError("Invalid assignment status")
         with _transaction() as conn:
-            conn.execute(f"UPDATE assignments SET {cols} WHERE assignment_id=?", (*updates.values(), cid))
+            migrate_legacy_goals(conn)
+            current = assignment(conn, cid)
+            check_owner(conn, self.actor, current, self_update=(
+                fields.keys() <= {"stage","blocker","unblock","status","required_steps","requires_human"}
+                and status not in TERMINAL_STATUSES | {"paused"}))
+            if current["status"] in TERMINAL_STATUSES:
+                if status == current["status"] and fields.get("accept_report_id") == current["accepted_id"]:
+                    self._decision(conn, current, fields)
+                    return current
+                raise ValueError("Assignment is already closed")
+            changes = self._changes(conn, current, fields)
+            if status:
+                changes["status"] = status
+                if status in {"active","waiting","done","cancelled"}:
+                    changes.setdefault("blocker", "")
+                    changes.setdefault("unblock", "")
+            if status in TERMINAL_STATUSES:
+                changes["closed_at"] = now
+            changes["updated_at"] = now
+            cols = ", ".join(f"{key}=?" for key in changes)
+            conn.execute(f"UPDATE assignments SET {cols} WHERE assignment_id=?", (*changes.values(), cid))
+            updated = assignment(conn, cid)
+            if status == "done":
+                check_finish(conn, updated)
+                progress(conn, updated, "done")
             if status in {"blocked", "paused"}:
                 from tools.delegate_project_store import retire_mail_wakes
-
                 retire_mail_wakes(conn, assignment_id=cid)
-            row = conn.execute(f"SELECT {', '.join(_COLUMNS)} FROM assignments WHERE assignment_id=?", (cid,)).fetchone()
-        updated = _row_to_dict(row)
-        if status == "paused" and current["status"] != "paused":
+            affected = [cid]
+            if status == "cancelled":
+                for parent in affected:
+                    affected.extend(r[0] for r in conn.execute("SELECT assignment_id FROM assignments "
+                        "WHERE parent_assignment_id=? AND status NOT IN ('done','cancelled')", (parent,)))
+                conn.executemany("UPDATE assignments SET status='cancelled',closed_at=?,updated_at=? WHERE assignment_id=?",
+                                 [(now, now, aid) for aid in affected])
+            for aid in affected:
+                if status in TERMINAL_STATUSES:
+                    self._cancel(conn, aid, now)
+        if status in TERMINAL_STATUSES:
+            for aid in affected:
+                self._remove_cron_jobs(aid)
+        elif status == "paused" and current["status"] != "paused":
             self._sync_cron_pause(cid, True)
         elif current["status"] in {"paused", "blocked"} and status in {"active", "waiting"}:
             self._sync_cron_pause(cid, False)
         return updated
 
-    def close(self, assignment_id: str, *, outcome: str = "done", stage: str | None = None) -> dict[str, Any]:
+    def close(self, assignment_id, *, outcome="done", stage=None, **fields):
         if outcome not in TERMINAL_STATUSES:
             raise ValueError("Close outcome must be 'done' or 'cancelled'")
-        current = self.get(assignment_id)
-        cid = current["assignment_id"]
-        now = time.time()
-        stage_val = stage.strip() if isinstance(stage, str) else current["stage"]
-        with _transaction() as conn:
-            conn.execute(
-                "UPDATE assignments SET status=?, stage=?, blocker='', unblock='', updated_at=?, closed_at=COALESCE(closed_at, ?) "
-                "WHERE assignment_id=?",
-                (outcome, stage_val, now, now, cid),
-            )
-            from tools.delegate_project_store import cancel_assignment_inputs
+        return self.update(assignment_id, status=outcome, stage=stage, **fields)
 
-            cancel_assignment_inputs(conn, cid)
-            msg_rows = conn.execute(
-                "SELECT message_id FROM delegated_project_messages WHERE assignment_id=? AND state NOT IN ('pending', 'running')",
-                (cid,),
-            ).fetchall()
-            done_ids = [r[0] for r in msg_rows if r and r[0]]
-            if done_ids and conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='async_delegations'"
-            ).fetchone():
-                placeholders = ",".join("?" for _ in done_ids)
-                conn.execute(
-                    f"""UPDATE async_delegations
-                           SET delivery_state='suppressed', updated_at=?, delivery_claim=NULL
-                         WHERE delegation_id IN ({placeholders})
-                           AND state NOT IN ('running', 'finalizing')
-                           AND delivery_state IN ('pending', 'delivered')""",
-                    (now, *done_ids),
-                )
-            row = conn.execute(f"SELECT {', '.join(_COLUMNS)} FROM assignments WHERE assignment_id=?", (cid,)).fetchone()
-        self._remove_cron_jobs(cid)
-        return _row_to_dict(row)
+    @staticmethod
+    def _cancel(conn, cid, now):
+        from tools.delegate_project_store import cancel_assignment_inputs
+
+        cancel_assignment_inputs(conn, cid)
+        conn.execute("""UPDATE async_delegations SET delivery_state='suppressed',updated_at=?,delivery_claim=NULL
+                        WHERE delegation_id IN (SELECT message_id FROM delegated_project_messages WHERE assignment_id=?)
+                        AND state NOT IN ('running','finalizing') AND delivery_state IN ('pending','delivered')""",
+                     (now, cid))
 
     def pause(self, assignment_id: str) -> dict[str, Any]:
         current = self.get(assignment_id)
@@ -438,6 +622,7 @@ def _touch(agent: Any, assignment_id: str) -> None:
 
 def _handle_open(agent: Any, store: AssignmentStore, args: dict[str, Any]) -> dict[str, Any]:
     saved = store.open(
+        **{k: args[k] for k in _OPEN if k in args},
         title=_text(args, "title", limit=300),
         goal=_text(args, "goal", limit=4000),
         criteria=_text(args, "criteria", limit=2000),
@@ -458,7 +643,7 @@ def _handle_update(agent: Any, store: AssignmentStore, args: dict[str, Any]) -> 
     if "status" in args and args["status"] is not None:
         fields["status"] = _text(args, "status", required=True, limit=64)
     prev_status = store.get(aid)["status"]
-    saved = store.update(aid, **fields)
+    saved = store.update(aid, **fields, **{k: args[k] for k in _UPDATE if k in args})
     _touch(agent, saved["assignment_id"])
     if prev_status in {"paused", "blocked"} and saved["status"] in {"active", "waiting"}:
         _recover_held_inputs(agent, store, saved["assignment_id"])
@@ -490,7 +675,7 @@ def _handle_close(agent: Any, store: AssignmentStore, args: dict[str, Any]) -> d
     aid = _text(args, "assignment_id", required=True, limit=128)
     outcome = _text(args, "outcome", limit=32) or "done"
     stage = _text(args, "stage", limit=1000) if "stage" in args and args["stage"] is not None else None
-    saved = store.close(aid, outcome=outcome, stage=stage)
+    saved = store.close(aid, outcome=outcome, stage=stage, **{k: args[k] for k in _DECIDE if k in args})
     _touch(agent, saved["assignment_id"])
     return {"success": True, "assignment": saved}
 
@@ -506,16 +691,23 @@ _OP_HANDLERS = {
     "close": _handle_close,
     "list": _handle_list,
 }
+_DECIDE = {"accept_report_id", "reason", "evidence", "result"}
+_UPDATE = _DECIDE | {"required_steps", "revision", "requires_human", "human_approved"}
+_OPEN = {"parent_assignment_id", "step_key", "required_steps", "revision", "requires_human"}
+_SCHEMA_FIELDS.update({key: {"type": "string"} for key in _UPDATE | _OPEN | {"report_id"}})
+_SCHEMA_FIELDS.update(required_steps={"type":"array", "items":{"type":"string"}},
+                      requires_human={"type":"boolean"}, human_approved={"type":"boolean"},
+                      replace_generation={"type":"integer"})
 _OP_FIELDS = {
-    "open": {"title", "goal", "criteria", "constraints", "tracker_ref"},
-    "update": {"assignment_id", "title", "goal", "criteria", "constraints", "status", "stage", "blocker", "unblock"},
-    "close": {"assignment_id", "outcome", "stage"},
+    "open": _OPEN | {"title", "goal", "criteria", "constraints", "tracker_ref"},
+    "update": _UPDATE | {"assignment_id", "title", "goal", "criteria", "constraints", "status", "stage", "blocker", "unblock"},
+    "close": _DECIDE | {"assignment_id", "outcome", "stage"},
     "list": {"include_closed"},
 }
 
 
 def dispatch(agent: Any, args: dict[str, Any]) -> str:
-    if not owns_main(agent):
+    if not owns_main(agent) and not getattr(agent, "_assignment_claim", None):
         return tool_error("Assignments are available only in the owning main conversation")
     op = args.get("op")
     if not isinstance(op, str) or op not in _OP_HANDLERS:
@@ -534,9 +726,9 @@ def native_schema(agent: Any, tool_defs=None, *, enabled_toolsets=None, disabled
     """Attach assignment fields onto delegate_task and cronjob_manage for the owning main agent."""
     tool_defs = agent.tools if tool_defs is None else tool_defs
     names = {tool["function"]["name"] for tool in tool_defs}
-    if "delegate_task" not in names or not owns_main(agent):
+    if "delegate_task" not in names or not (owns_main(agent) or getattr(agent, "_assignment_claim", None)):
         return tool_defs
-    if "cronjob_manage" not in names:
+    if "cronjob_manage" not in names and owns_main(agent):
         from model_tools import get_tool_definitions
 
         available = get_tool_definitions(
