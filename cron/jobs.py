@@ -2941,7 +2941,14 @@ def _assignment_status_map(assignment_ids: Collection[str]) -> tuple[bool, dict[
             f"SELECT assignment_id, status FROM assignments WHERE assignment_id IN ({marks})",
             tuple(ids),
         ).fetchall()
-        return True, {str(row[0]): str(row[1]) for row in rows}
+        statuses = dict(rows)
+        if any(col[1] == "parent_assignment_id" for col in conn.execute("PRAGMA table_info(assignments)")):
+            from tools.delegate_project_store import _assignment_state
+            for aid, status in statuses.items():
+                state = _assignment_state(conn, aid)
+                if state != "open" and status not in {"paused", "blocked", "done", "cancelled"}:
+                    statuses[aid] = "paused" if state == "paused" else "cancelled"
+        return True, statuses
     except sqlite3.Error:
         logger.debug("Assignment status lookup deferred", exc_info=True)
         return False, {}

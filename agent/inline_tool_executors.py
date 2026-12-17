@@ -121,7 +121,7 @@ def _callback_tool(module: str, func: str, callback_attr: str, *arg_specs: _ArgS
 
 
 def _session_search(agent, args: dict, ctx: InlineToolContext) -> Any:
-    if getattr(agent, "_assignment_claim", None):
+    if getattr(agent, "_assignment_claim", None) or getattr(agent, "_assignment_helper", False):
         from tools.delegate_project_store import ProjectStore
         with ProjectStore(agent) as projects:
             allowed = {p["session_id"] for p in projects.projects()}

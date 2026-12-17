@@ -167,7 +167,7 @@ def _timer_mail(route, prompt, metadata):
                 "content": prompt,
                 "digest": digest,
                 "kind": "message",
-                "origin": {**origin, **route, "wake": True, "timer": key},
+                "origin": {**origin, **route, "wake": True, "timer": key, "timer_assignment": metadata["assignment_id"]},
             })
             message_id = receipt["message_id"]
     publish_pending_mail()

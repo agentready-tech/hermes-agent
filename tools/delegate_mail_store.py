@@ -97,6 +97,12 @@ def pending_mail_rows(conn, *, message_ids=None):
                 "SELECT 1 FROM assignments WHERE assignment_id=? AND generation=?",
                 (origin.get("assignment_id"), origin["generation"])).fetchone():
             continue
+        if origin.get("report_id") and not origin.get("subject") and not conn.execute(
+                "SELECT 1 FROM assignments WHERE assignment_id=? AND report_id=? AND accepted_id IS NOT report_id",
+                (origin["assignment_id"], origin["report_id"])).fetchone():
+            continue
+        if origin.get("timer_assignment") and _assignment_state(conn, origin["timer_assignment"]) != "open":
+            continue
         if origin.get("sender_assignment") and not conn.execute(
                 "SELECT 1 FROM assignments WHERE assignment_id=? AND generation=?",
                 (origin["sender_assignment"],origin["sender_generation"])).fetchone():
@@ -188,6 +194,9 @@ class MailStore(ProjectStore):
         for sid in (self.self_id, self.root_id, self.parent(self.self_id)):
             if sid:
                 candidates.setdefault(sid, {"subagent_id": sid, "session_id": sid, "goal": "Coordinator"})
+        if getattr(self.actor, "_assignment_helper", False) and not getattr(self.actor, "_assignment_claim", None):
+            candidates = {sid: p for sid, p in candidates.items()
+                          if sid == self.parent(self.self_id) or self.parent(sid) == self.self_id}
         if getattr(self.actor, "_assignment_claim", None):
             from tools.assignments import active_input
             with _transaction() as conn:
@@ -269,9 +278,18 @@ class MailStore(ProjectStore):
                     raise ValueError("Stale sender")
                 sender = assignment(conn, active)
                 envelope["origin"].update(sender_assignment=active, sender_generation=sender["generation"])
-                recipient_node = self.nodes.get(envelope["target"])
-                if recipient_node:
-                    envelope["origin"]["assignment_id"] = recipient_node["assignment_id"]
+            recipient_node = self.nodes.get(envelope["target"])
+            if recipient_node and kind == "message":
+                binding = conn.execute(
+                    """SELECT a.executor_id,a.generation FROM assignments a WHERE a.assignment_id=?
+                    AND EXISTS (SELECT 1 FROM delegated_project_messages WHERE subagent_id=?
+                                AND assignment_id=a.assignment_id AND generation IS NOT NULL AND decision IS NOT 'technical')""",
+                    (recipient_node["assignment_id"], recipient_node["subagent_id"]),
+                ).fetchone()
+                if binding:
+                    if binding[0] != recipient_node["subagent_id"]:
+                        raise ValueError("Superseded recipient")
+                    envelope["origin"].update(assignment_id=recipient_node["assignment_id"], generation=binding[1])
             result = write_mail_row(conn, envelope)
             if result["message_id"] != envelope["identity"]:
                 result["duplicate"] = True

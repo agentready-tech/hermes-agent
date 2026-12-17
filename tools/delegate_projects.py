@@ -104,6 +104,8 @@ def _build_child(parent, store, project, message):
         from tools.assignments import native_schema
         child._assignment_claim = message["claim_token"]
         child.tools = native_schema(child)
+    elif child._assignment_id and getattr(parent, "_delegate_depth", 0):
+        child._assignment_helper = True
     child._progress_identity_ref["delegation_id"] = message["message_id"]
     child._delegate_owner_kwargs = {"owner_session_id": owner_ui or None,
         "owner_transport": owner_transport, "owner_session_record": owner_record}
@@ -150,6 +152,12 @@ def _build_child(parent, store, project, message):
                                           (current["accepted_id"],))
             if accepted:
                 context["accepted"] = dict(accepted)
+            feedback = store.db._read_one(
+                "SELECT content FROM delegated_project_messages WHERE assignment_id=? AND event_key LIKE 'return:%' "
+                "AND rowid > COALESCE((SELECT rowid FROM delegated_project_messages WHERE message_id=?),0) "
+                "ORDER BY rowid DESC LIMIT 1", (child._assignment_id, current["accepted_id"]))
+            if feedback:
+                context["feedback"] = feedback[0]
             context["instructions"] = ("Open each child assignment with its own step_key and revision. "
                 "Pass its ID to spawn. Accept via close(accept_report_id,reason,evidence) or return feedback "
                 "via send(report_id). For a wait specify blocker and unblock. Report your own outcome in the final reply.")

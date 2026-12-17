@@ -82,7 +82,7 @@ def _prepare(runner, event, parent_session):
         if recovery_id:
             saved = mail.db._read_one("""SELECT m.subagent_id,m.options_json,p.session_id FROM delegated_project_messages m
                 JOIN delegated_projects p USING(subagent_id) LEFT JOIN assignments a ON a.assignment_id=m.assignment_id
-                WHERE m.message_id=? AND m.state IN ('pending','running') AND
+                WHERE m.message_id=? AND (m.state IN ('pending','running') OR m.published=0) AND
                 (m.generation IS NULL OR (a.generation=m.generation AND a.executor_id=m.subagent_id))""", (recovery_id,))
             if not saved:
                 return True, None, None

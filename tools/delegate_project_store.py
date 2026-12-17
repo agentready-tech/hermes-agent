@@ -242,6 +242,10 @@ class ProjectStore:
         now = time.time()
         identity = "project-" + uuid.uuid4().hex
         with _transaction() as conn:
+            if getattr(self.actor, "_assignment_claim", None):
+                from tools.assignments import active_input, can_delegate
+                if not active_input(conn, self.actor) or not can_delegate(self.actor):
+                    raise ValueError("Inactive assignment or delegation not allowed")
             conn.execute(
                 "INSERT OR IGNORE INTO delegated_projects("
                 "subagent_id,parent_session_id,project_key,session_id,goal,context,created_at,updated_at,workspace_json,assignment_id"
@@ -282,10 +286,13 @@ class ProjectStore:
                         origin["mail_results"] = True
             if getattr(self.actor, "_assignment_claim", None):
                 self._check_control(conn, project["subagent_id"])
+            if not generation and not self.assign and conn.execute(
+                    "SELECT 1 FROM delegated_project_messages WHERE subagent_id=? AND generation IS NOT NULL "
+                    "AND decision IS NOT 'technical'",
+                    (project["subagent_id"],)).fetchone():
+                raise ValueError("Use a separate executor session for this assignment")
             if self.assign:
-                if saved[2] and aid != saved[2] and conn.execute(
-                        "SELECT 1 FROM delegated_project_messages WHERE subagent_id=? AND generation IS NOT NULL",
-                        (project["subagent_id"],)).fetchone():
+                if saved[2] and saved[2] != aid:
                     raise ValueError("Use a separate executor session for this assignment")
                 from tools.assignments import AssignmentStore
                 if event_key:
@@ -328,8 +335,14 @@ class ProjectStore:
                 asgn_state = _assignment_state(conn, message_assignment_id(row))
                 if asgn_state == "paused":
                     continue
-                if asgn_state == "closed" or mail_wake_satisfied(conn, row):
-                    conn.execute("UPDATE delegated_project_messages SET state='cancelled',completed_at=?,published=1,"
+                mail_id = json.loads(row["options_json"]).get("agent_mail_id")
+                obsolete = mail_wake_satisfied(conn, row)
+                if mail_id and row["generation"] is not None and row["state"] == "pending":
+                    from tools.delegate_mail_store import pending_mail_rows, same_session
+                    ready = pending_mail_rows(conn, message_ids=[mail_id])
+                    obsolete = not ready or not same_session(conn, ready[0]["target_session_id"], project["session_id"])
+                if asgn_state == "closed" or obsolete:
+                    conn.execute("UPDATE delegated_project_messages SET state='cancelled',completed_at=?,published=1,decision='technical',"
                                  "owner_pid=NULL,claim_token=NULL WHERE message_id=?", (time.time(), row["message_id"]))
                     continue
                 if row["generation"] is not None:
@@ -359,7 +372,8 @@ class ProjectStore:
                     return False
                 changed = conn.execute(
                     "UPDATE delegated_project_messages SET state=?,result_json=?,completed_at=?,owner_pid=NULL,claim_token=NULL,published=?,"
-                    "content=CASE WHEN ? THEN '' ELSE content END,options_json=CASE WHEN ? THEN '{}' ELSE options_json END WHERE message_id=? AND claim_token=?",
+                    "content=CASE WHEN ? AND COALESCE(event_key,'') NOT LIKE 'return:%' THEN '' ELSE content END,"
+                    "options_json=CASE WHEN ? THEN '{}' ELSE options_json END WHERE message_id=? AND claim_token=?",
                     (result.get("status", "failed"), json.dumps(result, ensure_ascii=False), time.time(),
                      int(not json.loads(message["origin_json"]).get("wake")),
                      canonical, canonical, message["message_id"], message["claim_token"]),

@@ -214,14 +214,23 @@ def _persist_completion(event: dict[str, Any], result: dict[str, Any]) -> bool |
     if remote := worker_ledger():
         return remote.complete(event, result)
     now = time.time()
-    with _DB_LOCK, _transaction() as conn:
-        if conn.execute("""SELECT 1 FROM delegated_project_messages m JOIN assignments a USING(assignment_id)
-                WHERE m.message_id=? AND m.generation IS NOT NULL AND (m.generation!=a.generation OR
-                a.status IN ('done','cancelled') OR json_extract(m.result_json,'$.status')='waiting')""",
-                (event["delegation_id"],)).fetchone():
-            conn.execute("UPDATE async_delegations SET state='completed',delivery_state='suppressed',updated_at=? "
-                         "WHERE delegation_id=?", (now, event["delegation_id"]))
-            return False
+    from hermes_cli.sqlite_util import transaction
+
+    with _DB_LOCK, transaction(_connect(), immediate=True) as conn:
+        receipt = conn.execute("""SELECT m.assignment_id,m.generation!=a.generation OR m.published=1 OR
+                a.status IN ('done','cancelled') OR m.decision IS NOT NULL
+                FROM delegated_project_messages m JOIN assignments a USING(assignment_id)
+                WHERE m.message_id=? AND m.generation IS NOT NULL""", (event["delegation_id"],)).fetchone()
+        if receipt:
+            from tools.delegate_project_store import _assignment_state
+            if receipt[1]:
+                conn.execute("UPDATE async_delegations SET state='completed',delivery_state='suppressed',updated_at=? "
+                             "WHERE delegation_id=? AND state IN ('running','finalizing')", (now, event["delegation_id"]))
+                return False
+            if result.get("status") != "blocked" and _assignment_state(conn, receipt[0]) == "paused":
+                # Leave the unpublished receipt for recovery on resume.
+                conn.execute("UPDATE async_delegations SET owner_pid=NULL WHERE delegation_id=?", (event["delegation_id"],))
+                return False
         conn.execute("""UPDATE async_delegations SET state=?, completed_at=?, updated_at=?,
                event_json=?, result_json=?, delivery_state=?
                WHERE delegation_id=?""",
@@ -499,6 +508,8 @@ def suppress_read_completions(db: Any, delegation_ids: Any, *, parent_session_id
         conn.execute(f"""UPDATE delegation_mail SET delivered_at=?,content='' WHERE kind='result'
                       AND json_extract(origin_json,'$.report_id') IN ({placeholders})
                       AND delivered_at IS NULL""", (now, *ids))
+        conn.execute(f"""UPDATE delegated_project_messages SET published=1 WHERE message_id IN ({placeholders})
+                      AND generation IS NOT NULL AND state NOT IN ('pending','running')""", tuple(ids))
         cur = conn.execute(
             f"""UPDATE async_delegations
                    SET delivery_state='suppressed', updated_at=?, delivery_claim=NULL

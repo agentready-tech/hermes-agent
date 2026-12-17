@@ -257,7 +257,7 @@ def active_input(conn, agent):
         return row[0]
 
 
-def check_owner(conn, agent, data, *, self_update=False):
+def check_owner(conn, agent, data, *, self_update=False, human_decision=False):
     from tools.delegate_mail_store import same_session
 
     branch = list(ancestors(conn, data["parent_assignment_id"]))
@@ -273,7 +273,7 @@ def check_owner(conn, agent, data, *, self_update=False):
                     if node["assignment_id"] == active:
                         return
                     break
-    elif not any(n["executor_id"] for n in branch) and same_session(
+    elif (human_decision or not any(n["executor_id"] for n in branch)) and same_session(
         conn, branch[-1]["parent_session_id"] if branch else data["parent_session_id"], agent.session_id
     ):
         return
@@ -339,9 +339,12 @@ def account_attempt(conn, aid, *, report=None, position=None):
         (count, position, aid),
     )
     if count == ASSIGNMENT_NO_PROGRESS_LIMIT:
+        accepted = conn.execute("SELECT evidence FROM delegated_project_messages WHERE message_id=?",
+                                (data["accepted_id"],)).fetchone()
         reason = (
             f"{aid}: no confirmed progress in {count} attempts. Stage: {data['stage'] or data['title']}. "
-            f"Last accepted: {data['accepted_id'] or data['result'] or 'none'}. Review evidence or reassign."
+            f"Last accepted: {accepted[0] if accepted else data['result'] or 'none'} "
+            f"({data['accepted_id'] or aid}). Review evidence or reassign."
         )
         conn.execute(
             "UPDATE assignments SET status='blocked',blocker=?,unblock='Review evidence or reassign' "
@@ -352,13 +355,13 @@ def account_attempt(conn, aid, *, report=None, position=None):
             return reason
 
 
-def finish_state(conn, data, current=None):
+def finish_state(conn, data, current=None, *, timer_result=False):
     """Distinguish a real wait, an actionable obligation and a report ready for review."""
     from tools.async_delegation import _owner_liveness
 
     if data["status"] in TERMINAL_STATUSES | {"paused"}:
         return "wait"
-    if data["status"] in {"blocked", "waiting"} and data["blocker"] and data["unblock"]:
+    if data["status"] == "blocked" and data["blocker"] and data["unblock"]:
         return "wait"
     aid = data["assignment_id"]
     workers = conn.execute(
@@ -372,17 +375,19 @@ def finish_state(conn, data, current=None):
         return "wait"
     remaining = requirements(conn, data)
     children = [assignment(conn, cid) for cid in remaining["open_children"]]
-    if set(remaining["missing_steps"]) - {c["step_key"] for c in children}:
-        return "work"
     if any(c["report_id"] and c["report_id"] != c["accepted_id"] or c["status"] == "blocked" for c in children):
+        return "work"
+    if data["report_id"] and data["report_id"] != data["accepted_id"]:
+        return "work"
+    if data["status"] == "waiting" and data["blocker"] and data["unblock"]:
+        return "wait"
+    if set(remaining["missing_steps"]) - {c["step_key"] for c in children}:
         return "work"
     if any(finish_state(conn, child) != "wait" for child in children):
         return "work"
     if children:
         return "wait"
-    if data["report_id"] and data["report_id"] != data["accepted_id"]:
-        return "work"
-    if AssignmentStore._active_cron_jobs(aid):
+    if not timer_result and AssignmentStore._active_cron_jobs(aid):
         return "wait"
     if data["requires_human"] and not data["human_input"]:
         return "human" if current else "work"
@@ -392,9 +397,24 @@ def finish_state(conn, data, current=None):
 
 
 def settle_assignment(conn, message, result):
+    from gateway.response_filters import is_intentional_silence_response
+    from tools.delegate_project_store import _assignment_state
+
     aid, mid = message["assignment_id"], message["message_id"]
     data = assignment(conn, aid)
-    mode = finish_state(conn, data, mid) if result.get("status") == "completed" else "report"
+    held = _assignment_state(conn, aid) == "paused"
+    candidate = {**data, "status": "active"} if data["status"] == "paused" else data
+    completed = result.get("status") == "completed"
+    summary = str(result.get("summary") or "").strip()
+    silent = not summary or is_intentional_silence_response(summary)
+    mail_id = json.loads(message["options_json"]).get("agent_mail_id")
+    timer_result = bool(mail_id and not silent and conn.execute(
+        "SELECT 1 FROM delegation_mail WHERE message_id=? AND json_extract(origin_json,'$.timer') IS NOT NULL",
+        (mail_id,),
+    ).fetchone())
+    mode = finish_state(conn, candidate, mid, timer_result=timer_result) if completed else "report"
+    if held and mode == "human":
+        mode = "work"
     if mode == "human":
         data.update(blocker=f"Human review required for {data['revision']}", unblock="Confirm the revision in main")
         data["status"] = "waiting"
@@ -409,17 +429,13 @@ def settle_assignment(conn, message, result):
             (json.dumps(result), mid),
         )
         return True
-    if (
-        mode == "report"
-        and str(result.get("summary") or "").strip() in {"", "NO_REPLY"}
-        and result.get("status") == "completed"
-    ):
+    if mode == "report" and silent and completed:
         mode = "work"
     if mode == "report":
         conn.execute("UPDATE assignments SET report_id=? WHERE assignment_id=?", (mid, aid))
         return True
     if mode == "work":
-        escalation = account_attempt(conn, aid, report=mid)
+        escalation = None if held else account_attempt(conn, aid, report=mid)
         if escalation:
             result.update(status="blocked", summary=escalation)
             conn.execute(
@@ -449,6 +465,8 @@ def settle_assignment(conn, message, result):
 def check_finish(conn, data):
     remaining = requirements(conn, data)
     missing = remaining["missing_steps"] + remaining["open_children"]
+    if data["idle_count"] >= ASSIGNMENT_NO_PROGRESS_LIMIT:
+        missing.append("new confirmed progress")
     if data["requires_human"] and not data["human_input"]:
         missing.append("human acceptance")
     if data["report_id"] and data["report_id"] != data["accepted_id"]:
@@ -459,10 +477,13 @@ def check_finish(conn, data):
             WHERE assignment_id=? AND generation=? AND decision IS NOT 'technical' ORDER BY rowid DESC LIMIT 1""",
             (data["assignment_id"], data["generation"]),
         ).fetchone()
-        if current and tuple(current) != (data["accepted_id"], data["revision"], "completed", "accepted"):
+        # A purely technical wake creates no candidate. It cannot validate an older generation either.
+        if (current and tuple(current) != (data["accepted_id"], data["revision"], "completed", "accepted")) or (
+            not current and data["accepted_id"]
+        ):
             missing.append("accepted result")
     if not (data["result"] or data["accepted_id"]) and (
-        data["required_steps"]
+        data["required_steps"] or data["step_key"]
         or conn.execute("SELECT 1 FROM assignments WHERE parent_assignment_id=?", (data["assignment_id"],)).fetchone()
     ):
         missing.append("own result")
@@ -623,6 +644,8 @@ class AssignmentStore:
                             WHERE assignment_id=? AND generation=? AND state IN ('pending','running')""",
                 (aid, generation),
             )
+            conn.execute("UPDATE delegated_project_messages SET published=1 WHERE assignment_id=? AND generation=?",
+                         (aid, generation))
             conn.execute(
                 """UPDATE async_delegations SET delivery_state='suppressed',delivery_claim=NULL
                             WHERE delegation_id IN (SELECT message_id FROM delegated_project_messages
@@ -646,12 +669,14 @@ class AssignmentStore:
                 store.blocked_return = {"status": "blocked", "report_id": store.report_id}
                 return None, None
             escalated = account_attempt(conn, aid, report=store.report_id)
-            if escalated:
+            if escalated or assignment(conn, aid)["idle_count"] >= ASSIGNMENT_NO_PROGRESS_LIMIT:
                 conn.execute(
                     "UPDATE delegated_project_messages SET decision='escalated',reason=? WHERE message_id=?",
                     (content, store.report_id),
                 )
-                store.blocked_return = {"status": "blocked", "report_id": store.report_id, "escalation": escalated}
+                store.blocked_return = {"status": "blocked", "report_id": store.report_id}
+                if escalated:
+                    store.blocked_return["escalation"] = escalated
                 return None, None
             conn.execute(
                 "UPDATE delegated_project_messages SET decision=COALESCE(decision,'returned'),reason=CASE "
@@ -704,6 +729,8 @@ class AssignmentStore:
         if fields.get("requires_human"):
             changes["requires_human"] = 1
         if changes.get("revision", data["revision"]) != data["revision"]:
+            if fields.get("accept_report_id"):
+                raise ValueError("Cannot accept a report for another revision")
             changes.update(human_input=None, result=None)
         if "result" in changes and not data["executor_id"] and changes["result"]:
             progress(conn, data, ["result", _text(fields, "evidence") or data["revision"] or "completed"])
@@ -737,6 +764,7 @@ class AssignmentStore:
                 conn,
                 self.actor,
                 current,
+                human_decision=fields.keys() == {"human_approved", "revision"} and fields["human_approved"] is True,
                 self_update=(
                     fields.keys() <= {"stage", "blocker", "unblock", "status", "required_steps", "requires_human"}
                     and status not in TERMINAL_STATUSES | {"paused"}
@@ -748,8 +776,10 @@ class AssignmentStore:
                     return current
                 raise ValueError("Assignment is already closed")
             changes = self._changes(conn, current, fields)
-            if current.get("escalation"):
+            if fields.get("accept_report_id") and assignment(conn, cid)["idle_count"] >= ASSIGNMENT_NO_PROGRESS_LIMIT:
                 status = None
+                changes.pop("blocker", None)
+                changes.pop("unblock", None)
             if status:
                 changes["status"] = status
                 if status in {"active", "waiting", "done", "cancelled"}:
@@ -810,8 +840,8 @@ class AssignmentStore:
 
         cancel_assignment_inputs(conn, cid)
         conn.execute(
-            "UPDATE delegated_project_messages SET state='cancelled',claim_token=NULL,published=1 "
-            "WHERE assignment_id=? AND generation IS NOT NULL AND state='running'",
+            "UPDATE delegated_project_messages SET state=CASE WHEN state='running' THEN 'cancelled' ELSE state END,"
+            "claim_token=NULL,published=1 WHERE assignment_id=? AND generation IS NOT NULL",
             (cid,),
         )
         retire_continuation(conn, cid)
@@ -912,7 +942,7 @@ def _handle_update(agent: Any, store: AssignmentStore, args: dict[str, Any]) -> 
             fields[key] = _text(args, key, limit=limit)
     if "status" in args and args["status"] is not None:
         fields["status"] = _text(args, "status", required=True, limit=64)
-    prev_status = store.get(aid)["status"]
+    prev_status = None if args.get("human_approved") else store.get(aid)["status"]
     saved = store.update(aid, **fields, **{k: args[k] for k in _UPDATE if k in args})
     _touch(agent, saved["assignment_id"])
     if prev_status in {"paused", "blocked"} and saved["status"] in {"active", "waiting"}:

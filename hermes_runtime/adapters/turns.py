@@ -210,6 +210,13 @@ class ActiveHomeTurn:
 
     def take_records(self, *, close_if_empty=False, only_if=None):
         with self.lock:
+            if close_if_empty:
+                # Finish Check writes continuations atomically with the attempt counter.
+                # Drain those receipts before releasing the original gateway turn.
+                for identity, content in self.inbox.pending():
+                    if identity.startswith("continue:") and identity not in self._known_inputs:
+                        self._known_inputs.add(identity)
+                        self.pending.append((identity, content))
             if only_if and not all(only_if(content) for _, content in self.pending):
                 return []
             pending, self.pending = self.pending, []

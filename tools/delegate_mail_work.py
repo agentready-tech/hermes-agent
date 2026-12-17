@@ -145,9 +145,12 @@ def prepare_result_mail(parent, project, message, result):
         aid = message_assignment_id(message) or project.get("assignment_id")
         nested = message.get("generation") is not None and parent_sid != mail.root_id
         envelope = mail.prepare_send("parent", body, event_id, kind="result", wake=nested, assignment_id=aid)
-        if nested:
-            envelope["origin"].update(subject=aid, subject_generation=message["generation"],
-                                      report_id=message["message_id"])
+        if message.get("generation") is not None:
+            envelope["origin"]["report_id"] = message["message_id"]
+            if nested:
+                envelope["origin"].update(subject=aid, subject_generation=message["generation"])
+            else:
+                envelope["origin"]["generation"] = message["generation"]
         return {"quiet": envelope}
 
 
@@ -214,6 +217,8 @@ def stage_mail_input(child, message, history):
                 with _transaction() as conn:
                     if _assignment_state(conn, message_assignment_id(message)) != "open" or mail_wake_satisfied(conn, message):
                         raise MailboxDeferred
+                    if message.get("generation") is not None:
+                        raise MailboxDeferred(pending_delivery=True)
             return message["content"], None
         metadata = {**row['display_metadata'], 'agent_mail_delivery_id': row['message_id']}
         return row["content"], metadata
