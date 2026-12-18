@@ -92,7 +92,7 @@ def _read(path: Path) -> Lease:
         raw = path.read_text(encoding="utf-8-sig")
     except FileNotFoundError:
         return Lease()
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return Lease(holder=HUMAN, viewer_id="unreadable-lease", reason="lease file unreadable")
     try:
         data = json.loads(raw)
