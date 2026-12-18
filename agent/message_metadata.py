@@ -73,6 +73,22 @@ def uid_list(value: Any) -> list[str]:
     return list(dict.fromkeys(u for u in (value if isinstance(value, list) else ()) if isinstance(u, str) and u))
 
 
+def merge_user_receipts(left: Any, right: Any) -> dict | None:
+    """Return changed metadata only. A single visible input makes the composite visible."""
+    from agent.context_compressor import MODEL_ONLY_DISPLAY_METADATA_KEY
+
+    original = left if isinstance(left, dict) else {}
+    merged = original.copy()
+    incoming = right if isinstance(right, dict) else {}
+    key = "agentready_inbox_ids"
+    ids = uid_list(merged.get(key)) + uid_list(incoming.get(key))
+    if ids:
+        merged[key] = list(dict.fromkeys(ids))
+    if not incoming.get(MODEL_ONLY_DISPLAY_METADATA_KEY):
+        merged.pop(MODEL_ONLY_DISPLAY_METADATA_KEY, None)
+    return merged if merged != original else None
+
+
 def message_uid_or_none(msg: Mapping[str, Any]) -> Optional[str]:
     """The dict's ``message_uid`` when it is a non-empty string, else ``None`` (never coerced: an int or a
     blank would be a bug upstream of the write, not an identity)."""

@@ -363,7 +363,60 @@ def account_attempt(conn, aid, *, report=None, position=None):
             return reason
 
 
-def finish_state(conn, data, current=None, *, timer_result=False):
+def _pending_operation(conn, session, home, taken):
+    from hermes_runtime.adapters.state import resolve_home
+
+    rows = conn.execute("""
+        SELECT op.session_id, op.operation_id, op.state FROM tool_operations op
+        LEFT JOIN sessions s ON s.id=op.session_id
+        WHERE op.deferred=1 AND op.delivered_at IS NULL
+          AND (op.session_id=? OR s.ended_at IS NULL OR s.end_reason='compression')
+    """, (session,))
+    for sid, operation_id, state in rows:
+        # A parent link alone does not make a tool, cron or delegated session a home continuation.
+        if sid != session and (home is None or resolve_home(sid) != home):
+            continue
+        if state == "running":
+            return True
+        # publish() reconciles delivered_at on a later pass. A consumed completion
+        # cannot wake the agent again, even if the operation still has a null stamp.
+        receipt = conn.execute("SELECT message_id, delivered_at FROM agentready_inbox WHERE event_key=?",
+                               (json.dumps(["tool_operation", operation_id]),)).fetchone()
+        if receipt is None or (receipt[1] is None and receipt[0] not in taken):
+            return True
+    return False
+
+
+def _awaiting_delivery(conn, data, current, turn):
+    from hermes_runtime.adapters.state import resolve_home
+
+    if current:
+        # A project executor owes its own report, independent of the home mailbox.
+        session = conn.execute("SELECT session_id FROM delegated_projects WHERE subagent_id=?",
+                               (data["executor_id"],)).fetchone()[0]
+        return _pending_operation(conn, session, None, ())
+    wakeup = getattr(turn, "wakeup", None)
+    if getattr(turn, "pending", None) or (wakeup and wakeup.is_set()):
+        return True
+    session = data["parent_session_id"]
+    home = resolve_home(session)
+    taken = getattr(turn, "_taken_inputs", ())
+    if home is not None:
+        # Acknowledgement waits for turn.finish(), including for inputs already admitted.
+        if any(mid not in taken for (mid,) in conn.execute(
+            "SELECT message_id FROM agentready_inbox WHERE delivered_at IS NULL"
+        )):
+            return True
+    return _pending_operation(conn, session, home, taken)
+
+
+def finish_state(conn, data, current=None, *, timer_result=False, turn=None):
+    if _awaiting_delivery(conn, data, current, turn):
+        return "wait"
+    return _assignment_state_for_finish(conn, data, current, timer_result=timer_result)
+
+
+def _assignment_state_for_finish(conn, data, current=None, *, timer_result=False):
     """Distinguish a real wait, an actionable obligation and a report ready for review."""
     from tools.async_delegation import _owner_liveness
 
@@ -391,7 +444,7 @@ def finish_state(conn, data, current=None, *, timer_result=False):
         return "work"
     if set(remaining["missing_steps"]) - {c["step_key"] for c in children}:
         return "work"
-    if any(finish_state(conn, child) != "wait" for child in children):
+    if any(_assignment_state_for_finish(conn, child) != "wait" for child in children):
         return "work"
     if data["status"] == "waiting" and data["blocker"] and data["unblock"]:
         return "wait"

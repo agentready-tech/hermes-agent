@@ -1339,8 +1339,7 @@ def test_real_child_dispatch_schema_join_and_simple_close(main_home, monkeypatch
 def test_main_no_progress_survives_replay(main_home):
     from hermes_runtime.adapters.inbox import HomeInbox
 
-    _, db = main_home
-    actor = _actor(db)
+    actor = _actor(main_home[1])
     aid = _assignment(actor, "open", title="Investigate")["assignment_id"]
 
     def proceed(prompt, **kwargs):
@@ -1351,9 +1350,10 @@ def test_main_no_progress_survives_replay(main_home):
     with AssignmentStore(actor) as store:
         for i in range(1, 4):
             identity = f"work-{i}"
-            db.append_message(actor.session_id, "user", identity, platform_message_id=identity)
+            actor._session_db.append_message(actor.session_id, "user", identity, platform_message_id=identity)
             result = run_turn_segment(actor, proceed, identity, persist_user_platform_id=identity)
             if i < 3:
+                actor._agentready_active_turn = SimpleNamespace(_taken_inputs=dict(HomeInbox().pending()))
                 run_turn_segment(actor, proceed, identity, persist_user_platform_id=identity)
             assert store.get(aid)["idle_count"] == i
             assert ("no confirmed progress" in result["final_response"]) == (i == 3)

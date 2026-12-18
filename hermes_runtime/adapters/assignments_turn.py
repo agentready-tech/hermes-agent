@@ -182,6 +182,8 @@ def review_open_assignments(agent: Any, final_response: Any = None) -> str | Non
         touched = [active]
     if not touched:
         return None
+    turn = getattr(agent, "_agentready_active_turn", None)
+    current = agent._delegation_id if assigned else None
     stalled: list[dict[str, Any]] = []
     try:
         with AssignmentStore(agent) as store:
@@ -191,7 +193,7 @@ def review_open_assignments(agent: Any, final_response: Any = None) -> str | Non
                 except ValueError:
                     continue
                 with _transaction() as conn:
-                    if finish_state(conn, assignment(conn, aid), agent._delegation_id if assigned else None) == "work":
+                    if finish_state(conn, assignment(conn, aid), current, turn=turn) == "work":
                         stalled.append(data)
     except (ValueError, RuntimeError, OSError, sqlite3.Error):
         logger.debug("Assignment stop-gate check skipped", exc_info=True)
@@ -232,17 +234,22 @@ def _account_main(agent, input_id, result):
                                "AND platform_message_id=?", (*lineage, input_id)).fetchone()
             if not row[0]:
                 return
+            turn = getattr(agent, "_agentready_active_turn", None)
+            # Do not let the first continuation mask other stalls from this same attempt.
+            continuations = []
             for aid in getattr(agent, "_assignment_stalled", ()):
                 data = assignment(conn, aid)
-                if data["last_input"] >= row[0] or data["executor_id"] or finish_state(conn, data) != "work":
+                if data["last_input"] >= row[0] or data["executor_id"] or finish_state(conn, data, turn=turn) != "work":
                     continue
                 escalation = account_attempt(conn, aid, position=row[0])
                 if escalation:
                     result["final_response"] = escalation
                 elif assignment(conn, aid)["status"] != "blocked":
-                    key = f"continue:{aid}:{row[0]}"
-                    content = event_prompt("Continue unfinished assignment", "assignment", key, {"assignment_id":aid})
-                    conn.execute("""INSERT OR IGNORE INTO agentready_inbox
-                        (message_id,event_key,content,accepted_at,accepted_after_row_id)
-                        SELECT ?,?,?,strftime('%s','now'),MAX(id) FROM messages""",
-                        (key, json.dumps(["assignment", key]), json.dumps(content)))
+                    continuations.append(aid)
+            for aid in continuations:
+                key = f"continue:{aid}:{row[0]}"
+                content = event_prompt("Continue unfinished assignment", "assignment", key, {"assignment_id": aid})
+                conn.execute("""INSERT OR IGNORE INTO agentready_inbox
+                    (message_id,event_key,content,accepted_at,accepted_after_row_id)
+                    SELECT ?,?,?,strftime('%s','now'),MAX(id) FROM messages""",
+                    (key, json.dumps(["assignment", key]), json.dumps(content)))
