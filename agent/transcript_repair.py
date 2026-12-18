@@ -166,7 +166,8 @@ def resolve_and_repair_transcript_batch(
                 # Receipt IDs belong to the merged payload. Preserve concurrent presentation
                 # changes (e.g. reactions) by merging into the stored metadata under the same CAS.
                 live = msg.get("display_metadata")
-                if role == "user" and isinstance(live, dict) and live.get("agentready_inbox_ids"):
+                # Even an empty dict can be the result of removing model_only.
+                if role == "user" and isinstance(live, dict):
                     stored = decode_row_fn(target_row).get("display_metadata")
                     metadata = merge_user_receipts(stored, live)
                     if metadata is not None:

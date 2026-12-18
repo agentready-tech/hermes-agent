@@ -66,9 +66,10 @@ class HomeInbox:
                     # A repaired user row may predate acceptance. Match its exact receipt
                     # even when the merge updated an existing row in place.
                     recorded = conn.execute("""
-                        SELECT 1 FROM messages m WHERE role='user' AND display_metadata IS NOT NULL
+                        SELECT 1 FROM messages m WHERE role='user' AND json_valid(m.display_metadata)
+                        AND json_type(m.display_metadata, '$.agentready_inbox_ids')='array'
                         AND EXISTS (SELECT 1 FROM json_each(m.display_metadata, '$.agentready_inbox_ids')
-                                    WHERE value=?)
+                                    WHERE type='text' AND value=?)
                         ORDER BY m.id DESC LIMIT 1
                     """, (identity,)).fetchone()
                 if recorded:
