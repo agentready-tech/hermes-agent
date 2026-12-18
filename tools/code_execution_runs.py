@@ -20,6 +20,8 @@ class CodeRun:
     def __init__(self, session_id, code, uid=None, resume_run_id=None):
         home = get_hermes_home()
         home.mkdir(parents=True, exist_ok=True, mode=0o700)
+        from tools.assignment_resources import executing
+        self.owner = executing.get()
         self.store = ToolOperationStore(home)
         self.session_id = session_id
         self.ordinal = 0
@@ -60,7 +62,7 @@ class CodeRun:
                 self.request_steps[request_id] = key
         uid = self.run_id + ":" + key
         row, execute = self.store.admit(self.session_id, uid, uid, name, args, resource_key(name),
-            self.run_id, internal=True)
+            self.run_id, internal=True, owner=self.owner)
         if not execute:
             if "operation_id" not in row:
                 raise RuntimeError("Resource busy; resume this code run after its owner's completion")

@@ -1522,7 +1522,8 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         consumer; both must progress without a later foreground turn.
         """
         await asyncio.sleep(3)  # let platforms finish connecting
-        from tools.async_delegation import ORPHAN_SWEEP_INTERVAL_S
+        from hermes_runtime.adapters.project_mail import is_project_mail
+        from tools.async_delegation import ORPHAN_SWEEP_INTERVAL_S, return_completion_offer
         from tools.process_registry import process_registry as _pr
         last_orphan_sweep = None
         while self._running:
@@ -1558,8 +1559,13 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                     try:
                         delivered = await self._deliver_async_delegation_group(group)
                         if delivered is False:
-                            for evt in group:
-                                _pr.completion_queue.put(evt)
+                            async with self._completion_event_scope(group[0]):
+                                for evt in group:
+                                    # A deferred project wake must have only one retry owner.
+                                    if is_project_mail(evt):
+                                        return_completion_offer(evt)
+                                    else:
+                                        _pr.completion_queue.put(evt)
                     except Exception as e:
                         for evt in group:
                             _pr.completion_queue.put(evt)

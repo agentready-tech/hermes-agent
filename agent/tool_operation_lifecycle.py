@@ -66,8 +66,9 @@ def prepare_operation(agent, name, args, task_id, call_id):
         return None
     from hermes_runtime.adapters.tool_operations import ToolOperationStore
     store = ToolOperationStore(managed_home())
+    from tools.assignment_resources import owner_of
     row, execute = store.admit(agent.session_id or task_id, uid, call_id, name, args,
-        resource_key(name), agent._managed_tool_group)
+        resource_key(name), agent._managed_tool_group, owner=owner_of(agent))
     return ToolOperation(agent, store, row, execute)
 
 

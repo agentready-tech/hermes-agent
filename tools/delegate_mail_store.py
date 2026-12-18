@@ -56,6 +56,31 @@ def same_session(conn, first, second):
     return bool(first and second and (first == second or _lineage_root(first) == _lineage_root(second)))
 
 
+def logical_recipient(conn, row):
+    origin = json.loads(row["origin_json"])
+    if origin.get("dependency_target"):
+        from tools.assignment_dependencies import recipient
+        return recipient(conn, row, origin)
+    if not origin.get("subject"):
+        return row
+    from tools.assignment_dependencies import assigned_issuer
+    address = assigned_issuer(conn, origin["subject"])
+    if not address:
+        return None
+    subject = conn.execute("""SELECT report_id,accepted_id,episode,status FROM assignments
+        WHERE assignment_id=? AND generation=?""", (origin["subject"], origin["subject_generation"])).fetchone()
+    if not subject:
+        return None
+    report, accepted, episode, status = subject
+    if origin.get("escalation"):
+        if episode != origin["episode"] or status not in ("waiting", "blocked"):
+            return None
+    elif report != origin["report_id"] or report == accepted:
+        return None
+    origin["assignment_id"] = address[0]
+    return {**dict(row), "target_session_id": address[1], "origin_json": json.dumps(origin)}
+
+
 def pending_mail_rows(conn, *, message_ids=None):
     """Read currently admissible mail."""
     from tools.delegate_project_store import _assignment_state
@@ -65,13 +90,33 @@ def pending_mail_rows(conn, *, message_ids=None):
     rows = conn.execute(
         f"SELECT m.*,p.assignment_id AS recipient_assignment FROM delegation_mail m "
         f"LEFT JOIN delegated_projects p ON p.session_id=m.target_session_id "
-        f"WHERE m.delivered_at IS NULL AND COALESCE(p.archived,0)=0 "
+        f"WHERE m.delivered_at IS NULL AND (COALESCE(p.archived,0)=0 OR json_extract(m.origin_json,'$.subject') IS NOT NULL "
+        "OR json_extract(m.origin_json,'$.dependency_target') IS NOT NULL) "
         f"AND COALESCE(m.kind, 'message') != 'child_goal'{exact} ORDER BY m.rowid",
         message_ids or (),
     ).fetchall()
     result = []
     for row in rows:
+        row = logical_recipient(conn, row)
+        if not row:
+            continue
         origin = json.loads(row["origin_json"] or "{}")
+        if origin.get("subject") and not origin.get("escalation") and _assignment_state(conn, origin["subject"]) != "open":
+            continue
+        if origin.get("generation") is not None and not conn.execute(
+                "SELECT 1 FROM assignments WHERE assignment_id=? AND generation=?",
+                (origin.get("assignment_id"), origin["generation"])).fetchone():
+            continue
+        if origin.get("report_id") and not origin.get("subject") and not conn.execute(
+                "SELECT 1 FROM assignments WHERE assignment_id=? AND report_id=? AND accepted_id IS NOT report_id",
+                (origin["assignment_id"], origin["report_id"])).fetchone():
+            continue
+        if origin.get("timer_assignment") and _assignment_state(conn, origin["timer_assignment"]) != "open":
+            continue
+        if origin.get("sender_assignment") and not conn.execute(
+                "SELECT 1 FROM assignments WHERE assignment_id=? AND generation=?",
+                (origin["sender_assignment"],origin["sender_generation"])).fetchone():
+            continue
         aid = origin.get("assignment_id") or row["recipient_assignment"]
         if aid and _assignment_state(conn, aid) != "open":
             continue
@@ -108,7 +153,8 @@ class MailStore(ProjectStore):
         self._tips = {}
         with _transaction() as conn:
             conn.row_factory = sqlite3.Row
-            rows = [dict(p) for p in conn.execute("SELECT * FROM delegated_projects WHERE json_type(workspace_json, '$.goal_state') IS NULL")]
+            from tools.delegate_project_store import project_owner
+            rows = [project_owner(conn, p) for p in conn.execute("SELECT * FROM delegated_projects WHERE json_type(workspace_json, '$.goal_state') IS NULL")]
         self.nodes = {self.tip(p["session_id"]): p for p in rows}
         self.self_id = self.tip(str(actor.session_id))
         self.root_id = self.root(self.self_id)
@@ -158,6 +204,18 @@ class MailStore(ProjectStore):
         for sid in (self.self_id, self.root_id, self.parent(self.self_id)):
             if sid:
                 candidates.setdefault(sid, {"subagent_id": sid, "session_id": sid, "goal": "Coordinator"})
+        if getattr(self.actor, "_assignment_helper", False) and not getattr(self.actor, "_assignment_claim", None):
+            candidates = {sid: p for sid, p in candidates.items()
+                          if sid == self.parent(self.self_id) or self.parent(sid) == self.self_id}
+        if getattr(self.actor, "_assignment_claim", None):
+            from tools.assignments import active_input
+            with _transaction() as conn:
+                active = active_input(conn, self.actor)
+            if not active:
+                raise ValueError("Inactive assignment")
+            allowed = {self.self_id, self.parent(self.self_id)}
+            allowed.update(sid for sid, node in self.nodes.items() if node.get("issuer") == active)
+            candidates = {sid: p for sid, p in candidates.items() if sid in allowed}
         return [p for sid, p in candidates.items() if not p.get("archived") and self.root(sid) == self.root_id]
 
     def target(self, identity):
@@ -223,6 +281,25 @@ class MailStore(ProjectStore):
     def send(self, recipient, content, event_id=None, *, kind="message", wake=True, assignment_id=None):
         envelope = self.prepare_send(recipient, content, event_id, kind=kind, wake=wake, assignment_id=assignment_id)
         with _transaction() as conn:
+            if getattr(self.actor, "_assignment_claim", None):
+                from tools.assignments import active_input, assignment
+                active = active_input(conn, self.actor)
+                if not active:
+                    raise ValueError("Stale sender")
+                sender = assignment(conn, active)
+                envelope["origin"].update(sender_assignment=active, sender_generation=sender["generation"])
+            recipient_node = self.nodes.get(envelope["target"])
+            if recipient_node and kind == "message":
+                binding = conn.execute(
+                    """SELECT a.executor_id,a.generation FROM assignments a WHERE a.assignment_id=?
+                    AND EXISTS (SELECT 1 FROM delegated_project_messages WHERE subagent_id=?
+                                AND assignment_id=a.assignment_id AND generation IS NOT NULL AND decision IS NOT 'technical')""",
+                    (recipient_node["assignment_id"], recipient_node["subagent_id"]),
+                ).fetchone()
+                if binding:
+                    if binding[0] != recipient_node["subagent_id"]:
+                        raise ValueError("Superseded recipient")
+                    envelope["origin"].update(assignment_id=recipient_node["assignment_id"], generation=binding[1])
             result = write_mail_row(conn, envelope)
             if result["message_id"] != envelope["identity"]:
                 result["duplicate"] = True
@@ -255,6 +332,15 @@ class MailStore(ProjectStore):
                       WHERE value=mail.message_id)))
                 WHERE mail.delivered_at IS NULL AND mail.delivery_id IS NOT NULL""").fetchall()
             matched = {mid for mid, target, sid in candidates if same_session(conn, sid, target)}
+            # A synchronous join is durable only once its tool result reached native history.
+            joins = conn.execute("""SELECT mail.message_id,mail.target_session_id,msg.session_id
+                FROM delegation_mail mail JOIN messages msg ON msg.role='tool' AND msg.tool_name='delegate_task'
+                AND instr(msg.content,json_extract(mail.origin_json,'$.report_id'))>0
+                WHERE mail.delivered_at IS NULL AND mail.kind='result' AND json_valid(msg.content)
+                AND EXISTS (SELECT 1 FROM json_each(msg.content,'$.projects') p
+                  WHERE json_extract(p.value,'$.message_id')=json_extract(mail.origin_json,'$.report_id')
+                  AND json_type(p.value,'$.result')='object')""")
+            matched.update(mid for mid, target, sid in joins if same_session(conn, sid, target))
             unsynced = conn.execute(
                 "SELECT 1 FROM async_delegations WHERE delivery_state!='delivered' "
                 "AND delegation_id IN (SELECT message_id FROM delegation_mail WHERE delivered_at IS NOT NULL) LIMIT 1",
@@ -278,7 +364,9 @@ class MailStore(ProjectStore):
         sid = self.tip(sid or self.self_id)
         with _transaction() as conn:
             rows = pending_mail_rows(conn)
+        active = getattr(self.actor, "_assignment_id", None) if getattr(self.actor, "_assignment_claim", None) else None
         return [dict(row) for row in rows if self.tip(row["target_session_id"]) == sid
+                and (not active or json.loads(row["origin_json"]).get("assignment_id") in (None, active))
                 and (not ordinary_only or row["kind"] == "message")]
 
     def delivery(self, live_ids, *, first_id=None, request_id=None):
@@ -290,13 +378,18 @@ class MailStore(ProjectStore):
         delivery_id = pending[start]['delivery_id']
         batch = _delivery_batch(pending, start, delivery_id)
         with _transaction() as conn:
+            if getattr(self.actor, "_assignment_claim", None):
+                from tools.assignments import active_input
+                if not active_input(conn, self.actor):
+                    return None
             ids = [row['message_id'] for row in batch]
             ready = pending_mail_rows(conn, message_ids=ids)
-            if len(ready) != len(batch) or any(row['delivery_id'] != delivery_id for row in ready):
+            if len(ready) != len(batch) or any(row['delivery_id'] != delivery_id or
+                    not same_session(conn, row["target_session_id"], self.self_id) for row in ready):
                 return None
             delivery_id = delivery_id or request_id or 'agent-mail-delivery-' + uuid.uuid4().hex
-            conn.executemany("UPDATE delegation_mail SET delivery_id=? WHERE message_id=? AND delivered_at IS NULL",
-                             [(delivery_id, row["message_id"]) for row in batch])
+            conn.executemany("UPDATE delegation_mail SET delivery_id=?,target_session_id=? WHERE message_id=? AND delivered_at IS NULL",
+                             [(delivery_id, self.self_id, row["message_id"]) for row in batch])
         text = "\n\n".join(mail_header(row['message_id'], row['sender_session_id'], row['kind']) + row['content'] for row in batch)
         text += MAIL_INSTRUCTIONS
         metadata = {"agent_message_ids": [row["message_id"] for row in batch]}

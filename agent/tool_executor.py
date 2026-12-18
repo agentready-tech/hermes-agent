@@ -763,7 +763,8 @@ def _dispatch_authorized_once(
         from agent.agy_turn import require_current_tool_authority
         from tools.environments.kubernetes_pins import sandbox_pin_scope
         require_current_tool_authority(agent)
-        with sandbox_pin_scope():
+        from tools.assignment_resources import effect
+        with sandbox_pin_scope(), effect(agent):
             return execute(ref.args)
 
     return _run_with_activity_heartbeat(agent, ref.name, dispatch)

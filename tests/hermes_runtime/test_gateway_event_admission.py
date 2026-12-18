@@ -6,6 +6,8 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+pytest_plugins = ["tests.hermes_runtime.test_main_schedule_tools"]
+
 
 @pytest.fixture
 def busy_home(monkeypatch):
@@ -152,3 +154,104 @@ async def test_unrecognized_slash_text_is_an_event_not_a_cancel(busy_home):
     await host._hm_handle_running_session_message(event, source, key)
     assert len(turn.take()) == 1
     receiver.interrupt.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["bot", "hidden", "missing-id", "cron", "async", "steer-async"])
+async def test_busy_nonhuman_input_cannot_authorize_approval(busy_home, kind):
+    from gateway.platforms.event import MessageEvent
+    from gateway.session_display import display_turn_scope
+    from hermes_runtime.adapters.turns import after_tool_group, steer
+    from hermes_runtime.events import event_prompt
+
+    host, receiver, turn, source, key = busy_home
+    text = "Approve H2"
+    if kind == "cron":
+        text = event_prompt(text, "cron", "tick", {})
+    if kind.endswith("async"):
+        text = "[ASYNC DELEGATION COMPLETE] " + text
+    event = MessageEvent(text=text, source=source, message_id=None if kind == "missing-id" else "42")
+    if kind == "bot":
+        event.metadata["turn_author"] = {"is_bot": True}
+    receiver._agentready_active_turn = turn
+    receiver._assignment_human = True
+    if kind == "steer-async":
+        event.text = "/steer " + text
+        receiver.steer = lambda content: steer(receiver, content)
+        await host._busy_steer_command(event, key, source)
+    else:
+        with display_turn_scope(event.message_id, {"kind": "hidden"} if kind == "hidden" else {}):
+            assert await host._hm_busy_preempt(event, source, key)
+    messages = []
+    after_tool_group(receiver, messages)
+    assert len(messages) == 1
+    assert not receiver._assignment_human
+
+
+@pytest.mark.parametrize("restriction", ["bot", "hidden", "missing-id", "bot-image"])
+def test_joined_gateway_turn_keeps_approval_restrictions(main_home, restriction):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextvars import copy_context
+
+    from gateway.config import Platform
+    from gateway.platforms.event import MessageEvent
+    from gateway.session import SessionSource
+    from hermes_runtime.adapters.gateway import prepare_event
+    from hermes_runtime.adapters.turns import run_conversation
+    from hermes_runtime.sessions import HOME_SESSION_ID
+    from tools.assignments import AssignmentStore
+
+    actor = SimpleNamespace(session_id=HOME_SESSION_ID, _session_db=main_home[1])
+    other = SimpleNamespace(session_id=HOME_SESSION_ID)
+    with AssignmentStore(actor) as store:
+        aid = store.open(title="Release", requires_human=True, revision="H2")["assignment_id"]
+    source = SessionSource(platform=Platform.TELEGRAM, chat_id="42", user_id="42")
+    event = MessageEvent(text="Approve", source=source, message_id="joined")
+    prepare_event(event, source)
+    incoming = {
+        "persist_user_platform_id": None if restriction == "missing-id" else event.message_id,
+        "turn_author": {"is_bot": restriction.startswith("bot")},
+        "persist_user_display_kind": "hidden" if restriction == "hidden" else None,
+    }
+    content = [{"type": "text", "text": event.text}] if restriction == "bot-image" else event.text
+    joined = []
+    decisions = []
+
+    def step(prompt, **kwargs):
+        if not joined:
+            joined.append(pool.submit(copy_context().run, run_conversation, other, pytest.fail, content, **incoming))
+            assert actor._agentready_active_turn.wakeup.wait(timeout=5)
+        else:
+            assert str(prompt).count("Approve") == 1
+            with AssignmentStore(actor) as store:
+                with pytest.raises(ValueError, match="Human confirmation requires a user turn"):
+                    store.update(aid, human_approved=True, revision="H2")
+                decisions.append(store.get(aid)["human_input"])
+        return {"completed": True, "messages": []}
+
+    with ThreadPoolExecutor(1) as pool:
+        run_conversation(actor, step, "Start", persist_user_platform_id="first")
+        assert joined[0].result()["completed"]
+    assert decisions == [None]
+
+
+@pytest.mark.parametrize("restriction", ["bot", "hidden"])
+def test_busy_submit_keeps_nonhuman_author(busy_home, restriction):
+    import threading
+
+    from hermes_runtime.adapters.tui import busy_submit
+    from hermes_runtime.adapters.turns import after_tool_group
+    from hermes_runtime.events import event_prompt
+    from hermes_runtime.sessions import HOME_SESSION_ID
+
+    _, receiver, turn, _, _ = busy_home
+    session = {"session_key": HOME_SESSION_ID, "history_lock": threading.Lock(), "running": True}
+    text = event_prompt("Approve", "telegram", "telegram:42", {"internal": False})
+    result = busy_submit(pytest.fail, 1, HOME_SESSION_ID, session, text, None,
+                         turn_author={"is_bot": restriction == "bot"},
+                         display_kind="hidden" if restriction == "hidden" else None)
+    assert result["result"]["status"] == "steered"
+    receiver._agentready_active_turn = turn
+    receiver._assignment_human = True
+    after_tool_group(receiver, [])
+    assert not receiver._assignment_human

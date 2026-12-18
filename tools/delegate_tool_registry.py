@@ -106,14 +106,14 @@ def _close_subagent_steering(subagent_id: str, agent: Any) -> Optional[str]:
             return None
         return pending if isinstance(pending, str) and pending.strip() else None
 
-def interrupt_subagent(subagent_id: str) -> bool:
+def interrupt_subagent(subagent_id: str, *, claim=None) -> bool:
     """Request that one running subagent stop at its next iteration boundary
     (cooperative: the flag propagates to in-flight tools and recurses into
     grandchildren via AIAgent.interrupt()). True iff a matching subagent was found."""
     with _active_subagents_lock:
         record = _active_subagents.get(subagent_id)
     agent = record.get("agent") if record else None
-    if agent is None:
+    if agent is None or (claim and getattr(agent, "_assignment_claim", None) != claim):
         return False
     try:
         return bool(request_hard_interrupt(agent, f"Interrupted via TUI ({subagent_id})"))
@@ -243,6 +243,10 @@ def _owns_subagent_record(record: dict[str, Any], parent_agent: Any) -> bool:
     """
     if not _record_matches_home(record, _agent_profile_home(parent_agent)):
         return False
+    if getattr(parent_agent, "_assignment_claim", None):
+        from tools.delegate_project_store import ProjectStore
+        with ProjectStore(parent_agent) as projects:
+            return any(p["subagent_id"] == record["subagent_id"] for p in projects.projects())
     if _is_descendant_of(record.get("agent"), parent_agent):
         return True
     owner_sid = str(record.get("owner_agent_session_id") or "")

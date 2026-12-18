@@ -113,6 +113,9 @@ MAIN_SCHEDULE_INSTRUCTIONS = (
 
 MAIN_ASSIGNMENT_INSTRUCTIONS = (
     "## Accepted assignments in the main conversation\n"
+    "For shared resources declare all exact case-sensitive skill keys in resources on assignment open. "
+    "Assign one persistent project explicitly for deployment through final verification. Never nest resource "
+    "requests or report before remote work stops. Resource waits resume automatically. Do not poll.\n"
     "Open an assignment with delegate_task(action='assignment', op='open', title=..., goal=..., criteria=...) "
     "when taking multi-step work or an ongoing responsibility beyond a direct one-off reply. "
     "Open it before delegating workers or scheduling follow-up timers, and include tracker_ref when tracking an external issue.\n"
@@ -120,6 +123,13 @@ MAIN_ASSIGNMENT_INSTRUCTIONS = (
     "rather than opening a duplicate. Pass assignment_id when spawning or messaging persistent workers "
     "(delegate_task(action='spawn'|'send', assignment_id=...)) and when scheduling timers (cronjob_manage(assignment_id=...)). "
     "Assignment IDs (asgn-...) and worker IDs (project-...) are separate: never pass an assignment_id as subagent_id.\n"
+    "Use depends_on on open/update for required assignment IDs. Prepare one named persistent project "
+    "with explicit assignment_id now. It starts automatically after all results are accepted. Do not poll. "
+    "Record required_steps and revision. Open child assignments with step_key and parent_assignment_id. "
+    "Accept a completed report with accept_report_id, reason and stable verified evidence, or return findings "
+    "via send(report_id=...) to the same worker. Replace explicitly with replace_generation. "
+    "For requires_human, confirm human_approved with the current revision only after the user agrees. "
+    "Supply your own result before closing a parent. "
     "Update progress or state with op='update' (status='active'|'waiting'|'blocked'|'paused', stage=..., blocker=..., unblock=...). "
     "When awaiting a user decision, set status='blocked' with blocker and unblock and ask clearly in this conversation. "
     "Close finished or cancelled work with op='close' (outcome='done'|'cancelled'), which stops linked timers.\n"

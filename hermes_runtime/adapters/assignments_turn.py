@@ -103,6 +103,17 @@ def record_wake_assignments(agent: Any, prompt: str, kwargs: dict[str, Any]) -> 
                 ]
                 if data["criteria"]:
                     lines.append(f"Criteria: {data['criteria']}")
+                lines.append(f"Revision: {data['revision']}, generation: {data['generation']}, "
+                             f"missing: {data['missing_steps']}, open: {data['open_children']}, "
+                             f"report: {data['report_id']}, accepted: {data['accepted_id']}")
+                if data.get("pending_reason"):
+                    lines.append(data["message"])
+                if "dependency_state" in data:
+                    lines.append(f"Dependencies: {data['dependency_state']}, held={data['dependency_held']}, inputs={data['depends_on']}, "
+                                 f"waiting={data['waiting_for']}, message={data['dependency_message_id']}, "
+                                 f"reports={data['dependency_reports']}, issue={data['dependency_issue']}")
+                if data["blocker"]:
+                    lines.append(f"Blocked: {data['blocker']}. Next: {data['unblock']}")
                 if data["stage"]:
                     lines.append(f"Stage: {data['stage']}")
                 blocks.append("\n".join(lines))
@@ -114,10 +125,18 @@ def record_wake_assignments(agent: Any, prompt: str, kwargs: dict[str, Any]) -> 
     return prompt + "\n\n" + "\n\n".join(blocks)
 
 
-def run_turn_segment(agent: Any, proceed, *args, **kwargs):
+def run_turn_segment(agent: Any, proceed, *args, inbox_records=None, **kwargs):
     """Run one main turn segment with assignment state attached and zero hidden muting."""
+    from hermes_runtime.adapters.turns import _human_followup, _input_text, allows_human_input, internal_prompt
+
     reset_turn_state(agent)
     prompt = args[0] if args else kwargs.get("user_message")
+    text = _input_text(prompt)
+    # Inspect continuation records before concatenation. An internal wake can precede a user input.
+    human_input = (any(_human_followup(content) for _, content in inbox_records)
+                   if inbox_records is not None else
+                   isinstance(text, str) and text and not internal_prompt(text))
+    agent._assignment_human = bool(human_input and allows_human_input(kwargs))
     if isinstance(prompt, str):
         enriched = record_wake_assignments(agent, prompt, kwargs)
         if enriched != prompt:
@@ -126,7 +145,12 @@ def run_turn_segment(agent: Any, proceed, *args, **kwargs):
                 args = (enriched, *args[1:])
             else:
                 kwargs["user_message"] = enriched
-    result = proceed(*args, **kwargs)
+    try:
+        result = proceed(*args, **kwargs)
+    finally:
+        agent._assignment_human = False
+    if result.get("completed") and not result.get("interrupted") and agent._assignment_nudges:
+        _account_main(agent, kwargs.get("persist_user_platform_id"), result)
     # The gate already persisted the answer. Only change what the gateway delivers,
     # so the transcript keeps one copy and the normal stream deduplication applies.
     reply = agent._assignment_reply
@@ -142,11 +166,20 @@ def review_open_assignments(agent: Any, final_response: Any = None) -> str | Non
     """Deterministic stop check: nudge once if an active assignment has no worker or timer."""
     from agent.tool_continuation import can_reassess_turn
 
-    if not owns_main(agent) or not can_reassess_turn(agent):
+    from tools.assignments import active_input, assignment, finish_state, _transaction
+
+    assigned = bool(getattr(agent, "_assignment_claim", None))
+    if not (assigned or owns_main(agent)) or not can_reassess_turn(agent, assigned=assigned):
         return None
     if getattr(agent, "_assignment_nudges", 0) >= 1:
         return None
     touched = sorted(aid for aid in (getattr(agent, "_touched_assignment_ids", None) or ()) if is_assignment_id(aid))
+    if assigned:
+        with _transaction() as conn:
+            active = active_input(conn, agent)
+        if not active:
+            return None
+        touched = [active]
     if not touched:
         return None
     stalled: list[dict[str, Any]] = []
@@ -157,11 +190,9 @@ def review_open_assignments(agent: Any, final_response: Any = None) -> str | Non
                     data = store.get(aid)
                 except ValueError:
                     continue
-                if data["status"] != "active":
-                    continue
-                act = store.activity(aid)
-                if not act["running_workers"] and not act["active_timers"]:
-                    stalled.append(data)
+                with _transaction() as conn:
+                    if finish_state(conn, assignment(conn, aid), agent._delegation_id if assigned else None) == "work":
+                        stalled.append(data)
     except (ValueError, RuntimeError, OSError, sqlite3.Error):
         logger.debug("Assignment stop-gate check skipped", exc_info=True)
         return None
@@ -174,10 +205,44 @@ def review_open_assignments(agent: Any, final_response: Any = None) -> str | Non
             and not is_intentional_silence_response(final_response)):
         agent._assignment_reply = final_response
     agent._assignment_nudges = getattr(agent, "_assignment_nudges", 0) + 1
-    items = ", ".join(f"{item['assignment_id']} ({item['title']})" for item in stalled)
+    agent._assignment_stalled = [item["assignment_id"] for item in stalled]
+    items = ", ".join(f"{item['assignment_id']} ({item['title']}), missing={item['missing_steps']}, "
+                      f"open={item['open_children']}, report={item['report_id']}" for item in stalled)
+    if assigned:
+        return f"[Assignment check] {items}. Complete missing steps and review child results or explain the blocker."
     return (
         f"[Assignment check] Active assignment(s) have no running subagent and no scheduled timer: {items}. "
         "Continue with the next step, delegate to a subagent with assignment_id, schedule a follow-up timer "
         "with cronjob_manage(assignment_id=...), update status to waiting/blocked, or close with "
         "delegate_task(action='assignment', op='close', assignment_id=...)."
     )
+
+
+def _account_main(agent, input_id, result):
+    from hermes_runtime.events import event_prompt
+    from tools.assignments import _transaction, account_attempt, assignment, finish_state
+
+    if not owns_main(agent) or getattr(agent, "_tool_guardrail_halt_decision", None):
+        return
+    with AssignmentStore(agent) as store:
+        lineage = store.lineage()
+        marks = ",".join("?" for _ in lineage)
+        with _transaction() as conn:
+            row = conn.execute(f"SELECT MIN(id) FROM messages WHERE session_id IN ({marks}) AND role='user' "
+                               "AND platform_message_id=?", (*lineage, input_id)).fetchone()
+            if not row[0]:
+                return
+            for aid in getattr(agent, "_assignment_stalled", ()):
+                data = assignment(conn, aid)
+                if data["last_input"] >= row[0] or data["executor_id"] or finish_state(conn, data) != "work":
+                    continue
+                escalation = account_attempt(conn, aid, position=row[0])
+                if escalation:
+                    result["final_response"] = escalation
+                elif assignment(conn, aid)["status"] != "blocked":
+                    key = f"continue:{aid}:{row[0]}"
+                    content = event_prompt("Continue unfinished assignment", "assignment", key, {"assignment_id":aid})
+                    conn.execute("""INSERT OR IGNORE INTO agentready_inbox
+                        (message_id,event_key,content,accepted_at,accepted_after_row_id)
+                        SELECT ?,?,?,strftime('%s','now'),MAX(id) FROM messages""",
+                        (key, json.dumps(["assignment", key]), json.dumps(content)))

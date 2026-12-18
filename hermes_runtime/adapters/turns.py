@@ -50,39 +50,86 @@ def steer_socket_path():
     return str(directory / "inbox.sock")
 
 
-def _human_followup(content):
-    """Only user chat envelopes can be shown as live user input or supersede a completed reply."""
+def _input_text(content):
     if isinstance(content, list):
-        content = next((part.get("text") for part in content
-                        if isinstance(part, dict) and part.get("type") == "text"), None)
+        return next((part.get("text") for part in content
+                     if isinstance(part, dict) and part.get("type") == "text"), None)
+    return content
+
+
+def _event_header(content):
     if not isinstance(content, str) or not content.startswith("[AgentReady event]\n"):
         return None
     try:
         header = json.loads(content.split("\n", 2)[1])
     except (IndexError, ValueError):
         return None
-    if not isinstance(header, dict):
+    return header if isinstance(header, dict) else None
+
+
+def _human_followup(content):
+    """Only user chat envelopes can be shown as live user input or supersede a completed reply."""
+    content = _input_text(content)
+    header = _event_header(content)
+    if not header:
         return None
     source, event_id, sender = header.get("source"), header.get("event_id", ""), header.get("metadata")
-    if source == "telegram" and isinstance(sender, dict) and sender.get("internal") is False:
-        return header, content
-    if source == "agentready" and str(event_id).startswith("panel:"):
+    if not isinstance(sender, dict) or not isinstance(event_id, str) or not event_id:
+        return None
+    if source == "agentready" and event_id.startswith("panel:") and "internal" not in sender:
+        return header, content  # owner-authenticated panel_submission._steer
+    if source in ("agentready", "telegram") and sender.get("internal") is False:
         return header, content
     return None
 
 
 def _internal_inbox_event(content):
-    return isinstance(content, str) and content.startswith("[AgentReady event]\n") and _human_followup(content) is None
+    text = _input_text(content)
+    return isinstance(text, str) and text.startswith("[AgentReady event]\n") and _human_followup(content) is None
+
+
+def internal_prompt(text):
+    return text.startswith("[ASYNC DELEGATION") or _internal_inbox_event(text)
+
+
+def allows_human_input(kwargs):
+    return bool(kwargs.get("persist_user_platform_id") and not kwargs.get("persist_user_display_kind")
+                and not (kwargs.get("turn_author") or {}).get("is_bot"))
+
+
+def mark_internal(content):
+    """Keep the original event identity when only the content crosses the inbox socket."""
+    event = _human_followup(content)
+    if not event:
+        return content
+    header, text = event
+    header["metadata"]["internal"] = True
+    lines = text.split("\n", 2)
+    lines[1] = json.dumps(header, ensure_ascii=False, sort_keys=True)
+    marked = "\n".join(lines)
+    if isinstance(content, list):
+        return [{**part, "text": marked} if isinstance(part, dict) and part.get("text") == text else part
+                for part in content]
+    return marked
 
 
 def _preserve_completed_reply(agent, result, pending):
     from gateway.response_filters import is_intentional_silence_agent_result
 
+    def needs_separate_reply(content):
+        # /steer corrects the current response, even when it arrives after the last tool.
+        header = _event_header(_input_text(content))
+        if not header:
+            return _internal_inbox_event(content)
+        metadata = header.get("metadata")
+        return not (header.get("source") == "telegram" and isinstance(metadata, dict)
+                    and metadata.get("explicit_steer") is True)
+
     text = result.get("final_response")
     if (not getattr(agent, "_mute_notification_reply", False)
             and isinstance(text, str) and text.strip() and not result.get("failed") and not result.get("interrupted")
             and not is_intentional_silence_agent_result(result, text)
-            and any(_human_followup(content) or _internal_inbox_event(content) for content in pending)):
+            and any(needs_separate_reply(content) for content in pending)):
         emit = getattr(agent, "_managed_completed_reply_callback", None)
         if emit is not None:
             emit(result)
@@ -210,6 +257,13 @@ class ActiveHomeTurn:
 
     def take_records(self, *, close_if_empty=False, only_if=None):
         with self.lock:
+            if close_if_empty:
+                # Finish Check writes continuations atomically with the attempt counter.
+                # Drain those receipts before releasing the original gateway turn.
+                for identity, content in self.inbox.pending():
+                    if identity.startswith("continue:") and identity not in self._known_inputs:
+                        self._known_inputs.add(identity)
+                        self.pending.append((identity, content))
             if only_if and not all(only_if(content) for _, content in self.pending):
                 return []
             pending, self.pending = self.pending, []
@@ -270,6 +324,8 @@ def run_conversation(self, proceed, *args, **kwargs):
                 break
             except BlockingIOError:
                 content = args[0] if args else kwargs.get("user_message", "")
+                if not allows_human_input(kwargs):
+                    content = mark_internal(content)
                 joined = forward_to_active_turn(content, wait=True)
                 if joined is not None:
                     self.session_id = joined.get("session_id", self.session_id)
@@ -338,10 +394,13 @@ def run_conversation(self, proceed, *args, **kwargs):
                 continuation.pop("user_message", None)
                 continuation.pop("persist_user_message", None)
                 continuation.pop("persist_user_timestamp", None)
+                # The previous turn author does not own messages admitted by the inbox.
+                continuation.pop("turn_author", None)
                 continuation["persist_user_platform_id"] = records[0][0] if records else None
                 continuation["persist_user_display_kind"] = None
                 continuation["persist_user_display_metadata"] = {"agentready_inbox_ids": [identity for identity, _ in records]}
-                result = run_turn_segment(self, proceed, combine_event_content(pending), **continuation)
+                result = run_turn_segment(self, proceed, combine_event_content(pending),
+                                          inbox_records=records, **continuation)
             turn.finish(result=result)
             return result
         except BaseException as error:
@@ -365,6 +424,7 @@ def after_tool_group(agent, messages):
     contents = [content for _, content in records]
     if not _present_human_followups(agent, contents, messages=messages):
         return
+    agent._assignment_human = any(_human_followup(content) for content in contents)
     # Keep internal wake prompts out of user-visible rows while keeping the model's reply visible.
     for internal, batch in groupby(records, key=lambda record: _internal_inbox_event(record[1])):
         identities, inputs = zip(*batch)

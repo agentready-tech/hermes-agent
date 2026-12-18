@@ -57,7 +57,10 @@ def _goal_row(store, project_id):
     cid = _project_id(project_id)
     try:
         with _astore(store) as astore:
-            return astore.get(cid)
+            data = astore.get(cid)
+            if data["parent_assignment_id"]:
+                raise ValueError("Select the root assignment")
+            return data
     except ValueError as exc:
         raise RuntimeStoreError('not_found') from exc
 
@@ -114,7 +117,7 @@ def _assignments(store, params):
               SELECT rowid AS ordinal, assignment_id, parent_session_id, title, goal, criteria, constraints,
                      tracker_ref, status, stage, blocker, unblock, created_at, updated_at, closed_at,
                      NOT (status IN ('done', 'cancelled')) AS priority
-              FROM assignments WHERE parent_session_id IN ({marks})
+              FROM assignments WHERE parent_assignment_id IS NULL AND parent_session_id IN ({marks})
             ) SELECT * FROM goals
               WHERE priority<? OR (priority=? AND ordinal<?)
               ORDER BY priority DESC, ordinal DESC LIMIT ?""",
@@ -140,6 +143,10 @@ def _page(items, more):
     return {'before': f"{last['time']:.17f}|{last['id']}" if last else None, 'has_more': more}
 
 
+_SUBTREE = """(WITH RECURSIVE tree(id) AS (SELECT ? UNION SELECT a.assignment_id
+             FROM assignments a JOIN tree ON a.parent_assignment_id=tree.id) SELECT id FROM tree)"""
+
+
 def _nodes(store, parent_sid, project_scope, before, limit, *, identity=None):
     """An exact delegate creation or persistent worker; other session forks stay out."""
     from hermes_state_common import _sql_json_extract
@@ -153,11 +160,15 @@ def _nodes(store, parent_sid, project_scope, before, limit, *, identity=None):
         f"""WITH delegates AS (
           SELECT d.subagent_id AS id, d.session_id, d.project_key AS title, d.goal, d.created_at AS time,
             'project' AS kind, d.archived, d.paused, NULL AS ended_at
-          FROM delegated_projects d WHERE d.parent_session_id IN ({marks})
+          FROM delegated_projects d
+          LEFT JOIN assignments task ON task.assignment_id=d.assignment_id AND task.executor_id=d.subagent_id
+          LEFT JOIN assignments issuer ON issuer.assignment_id=task.parent_assignment_id
+          LEFT JOIN delegated_projects owner ON owner.subagent_id=issuer.executor_id
+          WHERE COALESCE(owner.session_id,d.parent_session_id) IN ({marks})
             AND json_type(d.workspace_json, '$.goal_state') IS NULL
-            AND (? IS NULL OR d.assignment_id=? OR EXISTS (
+            AND (? IS NULL OR d.assignment_id IN {_SUBTREE} OR EXISTS (
               SELECT 1 FROM delegated_project_messages m
-              WHERE m.subagent_id=d.subagent_id AND m.assignment_id=?))
+              WHERE m.subagent_id=d.subagent_id AND m.assignment_id IN {_SUBTREE}))
           UNION ALL
           SELECT s.id,s.id,s.title,'',s.started_at,'session',0,0,s.ended_at
           FROM sessions s WHERE ? IS NULL AND s.parent_session_id IN ({marks})
@@ -179,9 +190,9 @@ def _children(store, parent, project_id, before, limit, *, identity=None):
 
 def _persistent_status(store, node, project_id):
     row = store.db._read_one(
-        """SELECT state AS status
+        f"""SELECT state AS status
            FROM delegated_project_messages WHERE subagent_id=?
-           AND (? IS NULL OR assignment_id=?)
+           AND (? IS NULL OR assignment_id IN {_SUBTREE})
            ORDER BY CASE state WHEN 'running' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END, rowid DESC LIMIT 1""",
         (node['id'], project_id, project_id),
     )
@@ -234,6 +245,27 @@ def _root_node(store, identity, project_id):
     return nodes[0]
 
 
+def _owned_node(store, identity, project_id, visited=()):
+    """Validate a nested parent by following the same owned edges as graph pagination."""
+    if identity in visited:
+        raise RuntimeStoreError("not_found")
+    row = store.db._read_one("""SELECT COALESCE(owner.session_id,d.parent_session_id)
+        FROM delegated_projects d LEFT JOIN assignments task ON task.assignment_id=d.assignment_id
+        AND task.executor_id=d.subagent_id LEFT JOIN assignments issuer ON issuer.assignment_id=task.parent_assignment_id
+        LEFT JOIN delegated_projects owner ON owner.subagent_id=issuer.executor_id WHERE d.subagent_id=?""", (identity,))
+    if not row or row[0] in _lineage(store, store.parent_id):
+        return _root_node(store, identity, project_id)
+    lineage = _lineage(store, row[0])
+    parent = store.db._read_one(f"SELECT subagent_id FROM delegated_projects WHERE session_id IN "
+                                f"({','.join('?' for _ in lineage)})", tuple(lineage))
+    if parent and project_id:
+        node = _owned_node(store, parent[0], project_id, (*visited, identity))
+        children, _ = _children(store, node, project_id, _cursor(None), 1, identity=identity)
+        if children:
+            return children[0]
+    raise RuntimeStoreError("not_found")
+
+
 def _graph(store, params):
     raw_id = params.get('project_id')
     project_id = _project_id(raw_id) if raw_id is not None else None
@@ -242,7 +274,7 @@ def _graph(store, params):
     default_limit = _CHILD_PAGE_SIZE if parent_id is not None else 12
     before, limit = _cursor(params.get('before')), min(_limit(params.get('limit'), default_limit), 12)
     if parent_id is not None:
-        parent = _root_node(store, parent_id, project_id)
+        parent = _owned_node(store, parent_id, project_id)
         children, more = _children(store, parent, project_id, before, limit)
         return {'goal': detail, 'nodes': [_node_card(store, node, parent_id, project_id) for node in children],
                 'page': _page(children, more)}

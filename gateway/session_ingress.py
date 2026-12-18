@@ -256,7 +256,7 @@ async def execute_admission(authority, ref, row):
             mailbox = None
             if event.internal:
                 from gateway.session_automation import mailbox_wake_disposition
-                mailbox = await asyncio.to_thread(mailbox_wake_disposition, authority, ref, row['payload'])
+                mailbox = await asyncio.to_thread(mailbox_wake_disposition, authority, ref, row['payload'], event)
                 if mailbox == 'consumed':
                     authority.pending_results[row['admission_id']] = {
                         'result': {'final_response': '', 'messages': []}, 'usage': {}}

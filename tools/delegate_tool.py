@@ -18,6 +18,7 @@ import weakref
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from tools.assignment_dependencies import invalid_placement
 from tools.terminal_tool import set_approval_callback as _set_subagent_approval_cb
 from utils import is_truthy_value
 
@@ -309,6 +310,8 @@ def _build_child_agent(
     child_session_ref["session_id"] = getattr(child, "session_id", "") or ""
     child._progress_identity_ref = child_session_ref
     child._delegate_depth, child._delegate_role = child_depth, effective_role  # post-degrade role
+    if getattr(parent_agent, "_assignment_claim", None) or getattr(parent_agent, "_assignment_helper", False):
+        child._assignment_helper = True
     child._subagent_id, child._parent_subagent_id = subagent_id, parent_subagent_id
     _apply_child_compression_cap(child, delegation_cfg)
     # Ownership chain for action=list/steer/stop; weakref so a finished parent
@@ -495,7 +498,7 @@ def delegate_task(
     subagent_id: Optional[str] = None, message: Optional[str] = None, parent_agent=None,
     credentials_cfg: Optional[dict[str, Any]] = None,
     query: str = "", event_id: Optional[str] = None, ephemeral: bool = False, timeout_seconds: float = 30,
-    assignment_id: Optional[str] = None,
+    assignment_id: Optional[str] = None, replace_generation: int | None = None, report_id: str | None = None,
 ) -> str:
     """Spawn child agents (single ``goal`` or ``tasks=[...]`` batch) or control running ones. ``action``
     list/steer/stop run synchronously and bypass the pause gate, depth limit and async dispatch. ``role`` is legacy
@@ -504,11 +507,14 @@ def delegate_task(
     if parent_agent is None:
         return tool_error("delegate_task requires a parent agent context.")
 
+    if ephemeral and assignment_id:
+        return tool_error("An assignment requires a persistent project")
     requested_background = is_truthy_value(background, default=False) if background is not None else None
     normalized_action = (action or "").strip().lower()
     from tools.delegate_tool_control import control_action
     control = control_action(parent_agent, normalized_action, subagent_id, message, event_id, query, timeout_seconds,
-                             background=requested_background, assignment_id=assignment_id)
+                             background=requested_background, assignment_id=assignment_id,
+                             replace_generation=replace_generation, report_id=report_id)
     if control is not None:
         return control
     if normalized_action and normalized_action != "spawn":
@@ -577,7 +583,8 @@ def delegate_task(
                              for i, task in enumerate(task_list)]
             from tools.delegate_projects import project_action
             return json.dumps(project_action(parent_agent, "spawn", tasks=project_tasks, event_id=event_id,
-                                             background=background, assignment_id=assignment_id), ensure_ascii=False)
+                                             background=requested_background, assignment_id=assignment_id,
+                                             replace_generation=replace_generation), ensure_ascii=False)
         except (ValueError, TypeError) as exc:
             return tool_error(str(exc))
 
@@ -842,13 +849,14 @@ registry.register(
     name="delegate_task",
     toolset="delegation",
     schema=DELEGATE_TASK_SCHEMA,
-    handler=lambda args, **kw: delegate_task(
+    handler=lambda args, **kw: invalid_placement(args) or delegate_task(
         goal=args.get("goal"), context=args.get("context"), tasks=_strip_model_hidden_task_fields(args.get("tasks")),
         max_iterations=args.get("max_iterations"), role=args.get("role"),
         background=_model_background_value(args, kw.get("parent_agent")), output_schema=args.get("output_schema"),
         images=args.get("images"), action=args.get("action"), subagent_id=args.get("subagent_id"), message=args.get("message"),
         query=args.get("query", ""), event_id=args.get("event_id"), ephemeral=args.get("ephemeral", False), timeout_seconds=args.get("timeout_seconds", 30),
-        assignment_id=args.get("assignment_id"), parent_agent=kw.get("parent_agent"),
+        assignment_id=args.get("assignment_id"), replace_generation=args.get("replace_generation"),
+        report_id=args.get("report_id"), parent_agent=kw.get("parent_agent"),
     ),
     check_fn=check_delegate_requirements,
     emoji="🔀",

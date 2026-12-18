@@ -10,7 +10,7 @@ from hermes_state_runtime import RuntimeStoreError, find_session_admission
 from hermes_runtime.adapters.hermes import enabled
 from hermes_runtime.adapters.inbox import HomeInbox
 from hermes_runtime.adapters.main_transport import require_owner
-from hermes_runtime.adapters.turns import forward_to_active_turn
+from hermes_runtime.adapters.turns import forward_to_active_turn, internal_prompt
 from hermes_runtime.events import event_prompt
 from hermes_runtime.sessions import HOME_SESSION_ID
 
@@ -61,7 +61,7 @@ async def _steer(authority, actor, request):
         if (not isinstance(text, str) or not text.strip() or set(request.payload) - {'text', 'clarify_batch'}
                 or has_blocking_approval(authority.sessions[target].route)):
             return None
-        content = event_prompt(text, 'agentready', event_id, {})
+        content = event_prompt(text, 'agentready', event_id, {'internal': internal_prompt(text)})
         if not await asyncio.to_thread(forward_to_active_turn, content, input_id=identity):
             return None
     return {'admission_id': identity, 'status': 'steered'}

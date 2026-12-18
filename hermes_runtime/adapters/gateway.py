@@ -1,6 +1,7 @@
 """Hermes gateway routing and business-event translation."""
 
 import logging
+import time
 import uuid
 from hermes_runtime.events import event_prompt
 from hermes_runtime.sessions import (
@@ -8,7 +9,7 @@ from hermes_runtime.sessions import (
     HOME_SESSION_TITLE,
     home_session_key,
 )
-from hermes_runtime.adapters.turns import forward_to_active_turn
+from hermes_runtime.adapters.turns import forward_to_active_turn, internal_prompt, mark_internal
 
 
 def recover_home(self, recovered, *, session_key, source, now):
@@ -44,30 +45,29 @@ def recover_home(self, recovered, *, session_key, source, now):
         return None
 
 
+def input_metadata(event, source, text):
+    """Preserve both the sender's restrictions and the Telegram reply binding in the inbox."""
+    from gateway.response_filters import display_kind_for_event
+
+    author = event.metadata.get("turn_author") or {}
+    return {
+        "internal": bool(not event.message_id or event.internal or display_kind_for_event(event)
+                         or source.is_bot or author.get("is_bot") or internal_prompt(text)),
+        "chat_id": str(source.chat_id or ""),
+        "thread_id": str(source.thread_id or ""),
+        "user_id": str(source.user_id or ""),
+    }
+
+
 def prepare_event(event, source):
-    try:
-        text = str(getattr(event, "text", "") or "")
-        if not text.startswith("[AgentReady event]"):
-            platform = (
-                source.platform.value
-                if hasattr(source.platform, "value")
-                else str(source.platform)
-            )
-            message_id = str(getattr(event, "message_id", "") or "")
-            event.text = event_prompt(
-                text,
-                platform,
-                "{}:{}".format(
-                    platform, message_id or int(__import__("time").time() * 1000)
-                ),
-                {
-                    "chat_id": str(getattr(source, "chat_id", "") or ""),
-                    "thread_id": str(getattr(source, "thread_id", "") or ""),
-                    "user_id": str(getattr(source, "user_id", "") or ""),
-                },
-            )
-    except Exception:
-        logging.getLogger(__name__).debug("Managed event translation failed", exc_info=True)
+    text = str(event.text or "")
+    metadata = input_metadata(event, source, text)
+    if text.startswith("[AgentReady event]"):
+        if metadata["internal"]:
+            event.text = mark_internal(text)
+        return
+    platform = source.platform.value
+    event.text = event_prompt(text, platform, f"{platform}:{event.message_id or int(time.time() * 1000)}", metadata)
 
 
 async def busy_event(self, proceed, event, session_key):
@@ -121,12 +121,7 @@ async def admit_busy_event(self, event, session_key):
         text,
         platform,
         f"{platform}:{event.message_id or uuid.uuid4().hex}",
-        {
-            "chat_id": str(event.source.chat_id or ""),
-            "thread_id": str(event.source.thread_id or ""),
-            "user_id": str(event.source.user_id or ""),
-            "internal": bool(getattr(event, "internal", False)),
-        },
+        input_metadata(event, event.source, event.text or ""),
     )
     images = self._consume_pending_native_image_paths(session_key)
     if images:
