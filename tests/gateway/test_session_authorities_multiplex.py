@@ -141,3 +141,32 @@ async def test_removed_last_secondary_never_resolves_to_launch(tmp_path, monkeyp
             authority.db.close()
         for _, home in homes:
             process_ownership.release(home)
+
+
+@pytest.mark.asyncio
+async def test_desktop_lease_expiry_at_gateway_startup(tmp_path, monkeypatch):
+    from gateway.run_runtime import initialize_gateway_runtime
+    from gateway.runtime_ownership import process_ownership
+    from tools.bot_desktop import lease
+
+    root, homes = _reserve_homes(tmp_path, monkeypatch, names=('expired', 'live', 'broken'))
+    paths = [home / 'bot-desktop/lease.json' for _, home in homes]
+    stale = json.dumps(lease.Lease(holder='human', viewer_id='old', epoch=7, expires_at=1).as_dict())
+    live = json.dumps(lease.Lease(holder='human', viewer_id='live', epoch=3, expires_at=10**10).as_dict())
+    for path, content in zip(paths, [stale, stale, live, '{']):
+        path.parent.mkdir()
+        path.write_text(content)
+    process_ownership.reserve([home for _, home in homes])
+    try:
+        runner = _runner(root, homes)
+        await initialize_gateway_runtime(runner)
+        for path in paths[:2]:
+            record = json.loads(path.read_text())
+            assert (record['holder'], record['epoch']) == ('agent', 8)
+        assert paths[2].read_text() == live
+        assert paths[3].read_text() == '{'
+    finally:
+        for authority in runner.session_authorities:
+            authority.db.close()
+        for _, home in homes:
+            process_ownership.release(home)

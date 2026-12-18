@@ -6,6 +6,7 @@ The agent lives in whatever process hosts it (messaging gateway, ``hermes chat``
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -197,3 +198,42 @@ def test_screen_start_and_stop_reach_the_models_turn_notes(tmp_path, monkeypatch
         if launcher.poll() is None:
             launcher.kill()
             launcher.wait(5)
+
+
+def test_desktop_lease_expiry_without_file_change(tmp_path, monkeypatch):
+    from unittest.mock import patch
+
+    from hermes_constants import hermes_home_key
+    from tools.bot_desktop import lease
+    from tui_gateway import server
+
+    home = tmp_path / "live"
+    path = home / "bot-desktop/lease.json"
+    broken = tmp_path / "broken"
+    corrupt = broken / "bot-desktop/lease.json"
+    corrupt.parent.mkdir(parents=True)
+    corrupt.write_bytes(b"\xff")
+    grant = lease.acquire("viewer", profile_key=str(home))
+    mtime = path.stat().st_mtime_ns
+    events = []
+    _serialize_polls(server, monkeypatch)
+    monkeypatch.setattr(server, "_watched_lease_homes", lambda: [home, broken])
+    monkeypatch.setattr(server, "_broadcast_global_event", lambda ev, payload: events.append((ev, payload)))
+    server._poll_lease_files()
+    with patch.object(time, "time", return_value=grant.expires_at - 1):
+        server._poll_lease_files()
+        assert path.stat().st_mtime_ns == mtime
+        assert json.loads(path.read_text())["holder"] == "human"
+        assert not _lease_events(events)
+    with patch.object(time, "time", return_value=grant.expires_at):
+        server._poll_lease_files()
+        server._poll_lease_files()
+        persisted = json.loads(path.read_text())
+        assert persisted["holder"] == "agent"
+        assert persisted["epoch"] == grant.epoch + 1
+        assert _lease_events(events) == [
+            {"profile_key": hermes_home_key(home), "lease": lease.public_view(lease.Lease(**persisted))}
+        ]
+        assert corrupt.read_bytes() == b"\xff"
+        closed = lease.get(str(broken))
+        assert (closed.holder, closed.viewer_id) == ("human", "unreadable-lease")

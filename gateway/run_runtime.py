@@ -34,6 +34,17 @@ def reserved_profile_homes(runner):
     return homes
 
 
+def _reconcile_desktop_lease(home: Path) -> None:
+    """A previous viewer's disconnect timer may have died with the old process."""
+    from tools.bot_desktop import lease
+
+    try:
+        if (home / 'bot-desktop/lease.json').is_file():
+            lease.get(str(home))
+    except OSError:
+        logger.warning("Could not reconcile desktop lease for %s", home, exc_info=True)
+
+
 async def _build_profile_authority(runner, name, home, *, register):
     """One profile's authority against its own ``state.db``; raises when that store is unusable."""
     from gateway.run import _profile_runtime_scope
@@ -50,6 +61,7 @@ async def _build_profile_authority(runner, name, home, *, register):
             raise RuntimeError(f'session authority database does not belong to the reserved profile {home}')
         if shared_host() and owns_home(home):
             await asyncio.to_thread(ensure_home_session)
+        await asyncio.to_thread(_reconcile_desktop_lease, home)
         registry.add(home, None, name=name)
         try:
             authority = await initialize_session_authority(
