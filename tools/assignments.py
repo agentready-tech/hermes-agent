@@ -363,7 +363,37 @@ def account_attempt(conn, aid, *, report=None, position=None):
             return reason
 
 
-def finish_state(conn, data, current=None, *, timer_result=False):
+def _awaiting_delivery(conn, data, current, turn):
+    from hermes_runtime.adapters.state import resolve_home
+    from tools.delegate_mail_store import same_session
+
+    wakeup = getattr(turn, "wakeup", None)
+    if getattr(turn, "pending", None) or (wakeup and wakeup.is_set()):
+        return True
+    session = data["parent_session_id"]
+    if current:
+        # A project executor owes its own report, independent of the home mailbox.
+        session = conn.execute("SELECT session_id FROM delegated_projects WHERE subagent_id=?",
+                               (data["executor_id"],)).fetchone()[0]
+    elif resolve_home(session) is not None:
+        # Acknowledgement waits for turn.finish(), including for inputs already admitted.
+        taken = getattr(turn, "_taken_inputs", ())
+        if any(mid not in taken for (mid,) in conn.execute(
+            "SELECT message_id FROM agentready_inbox WHERE delivered_at IS NULL"
+        )):
+            return True
+    return any(same_session(conn, session, sid) for (sid,) in conn.execute(
+        "SELECT DISTINCT session_id FROM tool_operations WHERE deferred=1 AND delivered_at IS NULL"
+    ))
+
+
+def finish_state(conn, data, current=None, *, timer_result=False, turn=None):
+    if _awaiting_delivery(conn, data, current, turn):
+        return "wait"
+    return _assignment_state_for_finish(conn, data, current, timer_result=timer_result)
+
+
+def _assignment_state_for_finish(conn, data, current=None, *, timer_result=False):
     """Distinguish a real wait, an actionable obligation and a report ready for review."""
     from tools.async_delegation import _owner_liveness
 
@@ -391,7 +421,7 @@ def finish_state(conn, data, current=None, *, timer_result=False):
         return "work"
     if set(remaining["missing_steps"]) - {c["step_key"] for c in children}:
         return "work"
-    if any(finish_state(conn, child) != "wait" for child in children):
+    if any(_assignment_state_for_finish(conn, child) != "wait" for child in children):
         return "work"
     if data["status"] == "waiting" and data["blocker"] and data["unblock"]:
         return "wait"
