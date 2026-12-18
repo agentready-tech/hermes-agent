@@ -5,12 +5,13 @@ clone lookup) and sync markers after commit."""
 from __future__ import annotations
 
 import hashlib
+import json
 import sqlite3
 from typing import Any, Callable, Dict, List, Mapping
 
 from agent.context_compressor import _DB_PERSISTED_MARKER
 from agent.message_metadata import (
-    CANONICAL_ROW, DB_ROW_SNAPSHOT, MESSAGE_UID, copy_identity_fields, message_uid_or_none)
+    CANONICAL_ROW, DB_ROW_SNAPSHOT, MESSAGE_UID, copy_identity_fields, merge_user_receipts, message_uid_or_none)
 from hermes_state_common import _id_chunks, _placeholders
 from hermes_state_identity import _fill_missing_tool_call_uids, _restore_row_identity
 from hermes_state_messages import _MESSAGE_WRITE_COLUMNS
@@ -162,6 +163,15 @@ def resolve_and_repair_transcript_batch(
                 if any(target_row[column] != serialized[column] for column in _OWNED_COLUMNS):
                     _rewrite_row(conn, session_id, target_row, serialized)
                     wrote = True
+                # Receipt IDs belong to the merged payload. Preserve concurrent presentation
+                # changes (e.g. reactions) by merging into the stored metadata under the same CAS.
+                live = msg.get("display_metadata")
+                if role == "user" and isinstance(live, dict) and live.get("agentready_inbox_ids"):
+                    stored = decode_row_fn(target_row).get("display_metadata")
+                    metadata = merge_user_receipts(stored, live)
+                    if metadata is not None:
+                        conn.execute("UPDATE messages SET display_metadata=? WHERE id=?",
+                                     (json.dumps(metadata), target_id))
                 missing = {c: target_row[c] for c in _LIVE_MISSING_METADATA if msg.get(c) is None}
                 if any(value is not None for value in missing.values()):
                     decoded = decode_row_fn(target_row)

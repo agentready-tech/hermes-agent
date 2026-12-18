@@ -55,15 +55,21 @@ class HomeInbox:
 
     def acknowledge_recorded(self, identities=None):
         with self.transaction() as conn:
-            rows = conn.execute("SELECT message_id,accepted_after_row_id FROM agentready_inbox WHERE delivered_at IS NULL").fetchall()
-            for identity, floor in rows:
+            rows = conn.execute("SELECT message_id FROM agentready_inbox WHERE delivered_at IS NULL").fetchall()
+            for (identity,) in rows:
                 if identities is not None and identity not in identities:
                     continue
                 # UUID receipts travel as native persistence-only metadata. Text
                 # matching could retire a second, identical but unadmitted input.
                 recorded = conn.execute("SELECT 1 FROM messages WHERE role='user' AND platform_message_id=? LIMIT 1", (identity,)).fetchone()
                 if not recorded:
-                    candidates = conn.execute("SELECT display_metadata FROM messages WHERE role='user' AND id>? AND display_metadata IS NOT NULL", (floor,)).fetchall()
-                    recorded = any(identity in json.loads(row[0]).get("agentready_inbox_ids", []) for row in candidates)
+                    # A repaired user row may predate acceptance. Match its exact receipt
+                    # even when the merge updated an existing row in place.
+                    recorded = conn.execute("""
+                        SELECT 1 FROM messages m WHERE role='user' AND display_metadata IS NOT NULL
+                        AND EXISTS (SELECT 1 FROM json_each(m.display_metadata, '$.agentready_inbox_ids')
+                                    WHERE value=?)
+                        ORDER BY m.id DESC LIMIT 1
+                    """, (identity,)).fetchone()
                 if recorded:
                     conn.execute("UPDATE agentready_inbox SET delivered_at=?,content='null' WHERE message_id=?", (time.time(), identity))

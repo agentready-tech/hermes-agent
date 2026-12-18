@@ -1714,3 +1714,22 @@ def test_repair_records_dropped_tool_row_on_survivor(dropped, ahead):
     assert repairs == 1
     assert len(messages) == 1
     assert messages[0]["_absorbed_row_ids"] == [21]
+
+
+def test_metadata_only_user_merge_reflushes_receipts_and_tracks_absorbed_row():
+    from agent.agent_runtime_helpers import repair_message_sequence_with_cursor
+    from agent.context_compressor import _DB_PERSISTED_MARKER
+
+    agent = _bare_agent()
+    messages = [
+        {"role": "user", "content": "Done", "_row_id": 1, _DB_PERSISTED_MARKER: True,
+         "display_metadata": {"agentready_inbox_ids": ["one", "two"], "model_only": True}},
+        {"role": "user", "content": "", "_row_id": 2,
+         "display_metadata": {"agentready_inbox_ids": ["two", "three"]}},
+    ]
+    agent._db_flush_scan_prefix = messages[:1]
+    assert repair_message_sequence_with_cursor(agent, messages) == 1
+    assert messages[0]["display_metadata"] == {"agentready_inbox_ids": ["one", "two", "three"]}
+    assert messages[0]["_absorbed_row_ids"] == [2]
+    assert _DB_PERSISTED_MARKER not in messages[0]
+    assert agent._db_flush_scan_prefix is None
