@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "defaultRuntimeVersion": "2026.12.16.1",
+  "defaultRuntimeVersion": "2026.12.22.1",
   "versions": {
     "af0266796d58-mail-replies": {
       "image": "ghcr.io/agentready-tech/agentsee-hermes-kubernetes@sha256:e2abde50c28c20919210f766546a0857f4620f077a476433ee14d558718da7ef",
@@ -5770,6 +5770,44 @@
         "productionTestsPerformed": false
       },
       "description": "Recover queued messages per profile and preserve replies across assignment updates.",
+      "sandboxImage": "ghcr.io/agentready-tech/agentsee-worker-sandbox@sha256:d2fcb117ec8673d601a01804941ce3b34974d91a12f4434129e45a48145bc6a2",
+      "publisherRecipe": "agentready-tech/AgentReady:.github/workflows/agentsee-hermes-release.yml"
+    },
+    "2026.12.22.1": {
+      "image": "ghcr.io/agentready-tech/agentsee-worker-hermes@sha256:a978c063149f3cafb225af3b179d14c0c2f9133ceba5c03be791b4a13ffd1333",
+      "tag": "ghcr.io/agentready-tech/agentsee-worker-hermes:2026.12.22.1",
+      "configDigest": "sha256:c3098a38ec6204a7c1a1a051082f06e2e5601ed2f987c16506144ae1e5b1a1dc",
+      "platform": "linux/amd64",
+      "sourceRevision": "c696f088654db927f18ddf69d76fcf8d0747b97e",
+      "runtimePolicy": "shared-per-worker",
+      "distribution": {
+        "registryImage": "ghcr.io/agentready-tech/agentsee-worker-hermes@sha256:a978c063149f3cafb225af3b179d14c0c2f9133ceba5c03be791b4a13ffd1333",
+        "registryTag": "ghcr.io/agentready-tech/agentsee-worker-hermes:2026.12.22.1",
+        "digest": "sha256:a978c063149f3cafb225af3b179d14c0c2f9133ceba5c03be791b4a13ffd1333",
+        "configDigest": "sha256:c3098a38ec6204a7c1a1a051082f06e2e5601ed2f987c16506144ae1e5b1a1dc",
+        "sourceRevision": "c696f088654db927f18ddf69d76fcf8d0747b97e",
+        "sourceRepository": "agentready-tech/hermes-agent",
+        "packagePublisherRepository": "agentready-tech/AgentReady",
+        "private": false,
+        "packageVisibility": "public",
+        "pullVerified": true,
+        "runtimePolicy": "shared-per-worker",
+        "fullSourceBuild": true,
+        "workflowRunId": 51053974055,
+        "workflowAttempt": 1,
+        "delivery": "kubernetes-native-ghcr-pull",
+        "ordinaryRolloutReadiness": true,
+        "productionTestsPerformed": false,
+        "previousRuntimeImage": "ghcr.io/agentready-tech/agentsee-worker-hermes@sha256:3e430eb233ea2e2bb0b9d2180ee14b890f2affbbc3bdf322d902d1bb704016e2",
+        "deployRunId": 51058137122
+      },
+      "validation": {
+        "runtimeReady": true,
+        "futureDefaultConfigured": true,
+        "releaseRegressionTestsPassed": 570,
+        "productionTestsPerformed": false
+      },
+      "description": "Wake unclaimed inbox completions after the home writer unlocks.",
       "sandboxImage": "ghcr.io/agentready-tech/agentsee-worker-sandbox@sha256:d2fcb117ec8673d601a01804941ce3b34974d91a12f4434129e45a48145bc6a2",
       "publisherRecipe": "agentready-tech/AgentReady:.github/workflows/agentsee-hermes-release.yml"
     }
