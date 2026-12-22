@@ -411,6 +411,15 @@ def run_conversation(self, proceed, *args, **kwargs):
             self._agentready_active_turn = None
             _LOCK_DEPTH.value = 0
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+            # A completion can miss the closed socket while this writer still
+            # holds the lock. Its publisher then leaves the wake to us.
+            if turn is not None:
+                try:
+                    if any(key not in turn._taken_inputs for key, _ in turn.inbox.pending()):
+                        from hermes_runtime.adapters.startup import offer_inbox_wake
+                        offer_inbox_wake(turn.inbox)
+                except Exception:
+                    logging.getLogger(__name__).exception("Failed to wake pending inbox after turn exit")
 
 
 def after_tool_group(agent, messages):
