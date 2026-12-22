@@ -126,19 +126,8 @@ class ToolOperationStore:
                 logger.debug("Tool completion remains in the durable inbox", exc_info=True)
                 forwarded = None
             if not forwarded:
-                # The worker is still in the dispatching Gateway process. Offer
-                # its durable wake there now, rather than waiting for another
-                # process's orphan sweep to discover the saved completion.
-                from hermes_constants import set_hermes_home_override, reset_hermes_home_override
-                from hermes_runtime.adapters.startup import _wake_inbox
-                from tools.async_delegation import restore_undelivered_completions
-                from tools.process_registry import process_registry
-                token = set_hermes_home_override(self.home)
-                try:
-                    _wake_inbox(self.inbox, reconcile=False)
-                    restore_undelivered_completions(process_registry.completion_queue)
-                finally:
-                    reset_hermes_home_override(token)
+                from hermes_runtime.adapters.startup import offer_inbox_wake
+                offer_inbox_wake(self.inbox)
         else:
             with self.inbox.transaction() as conn:
                 conn.execute("UPDATE tool_operations SET delivered_at=? WHERE operation_id=?", (time.time(), identity))

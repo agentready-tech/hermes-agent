@@ -93,3 +93,46 @@ def test_managed_gateway_keeps_native_manual_session_commands(monkeypatch, comma
                 asyncio.run(handler(host, event))
         else:
             assert asyncio.run(handler(host, event)) == "Native session storage unavailable"
+
+
+@pytest.mark.parametrize("count", [0, 1, 2])
+def test_deferred_completion_during_turn_cleanup_wakes_once(tmp_path, monkeypatch, count):
+    from queue import Queue
+
+    from hermes_runtime.adapters import hermes, state, turns
+    from hermes_runtime.adapters.startup import _wake_inbox
+    from hermes_runtime.adapters.tool_operations import ToolOperationStore
+    from tools.process_registry import process_registry
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr("hermes_state.DEFAULT_DB_PATH", tmp_path / "state.db")
+    monkeypatch.setattr(hermes, "_home", tmp_path)
+    state.ensure_home_session()
+    queue = Queue()
+    monkeypatch.setattr(process_registry, "completion_queue", queue)
+    agent = SimpleNamespace(session_id="agentready_home")
+    store = ToolOperationStore(tmp_path)
+
+    def complete_during_cleanup(errors):
+        assert turns.home_turn_active()
+        assert not agent._agentready_active_turn.accepting
+        for operation in operations:
+            store.complete(operation, "browser result")
+        assert queue.empty()
+
+    def proceed(*args, **kwargs):
+        agent._agentready_active_turn.defer_browser_cleanup("browser", complete_during_cleanup)
+        return {"completed": True, "final_response": "sent"}
+
+    operations = []
+    for i in range(count):
+        row, _ = store.admit(agent.session_id, f"uid-{i}", f"call-{i}", "browser_exec", {}, f"browser-{i}", "group")
+        operations.append(row["operation_id"])
+        store.defer(row["operation_id"])
+    result = turns.run_conversation(agent, proceed, "check")
+    assert result["final_response"] == "sent"
+    assert len(store.inbox.pending()) == count
+    assert queue.qsize() == int(count > 0)
+    assert not _wake_inbox(store.inbox)
+    with store.inbox.transaction() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM async_delegations").fetchone()[0] == int(count > 0)

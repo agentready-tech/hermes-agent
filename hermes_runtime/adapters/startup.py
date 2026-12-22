@@ -45,6 +45,19 @@ def _wake_inbox(inbox, *, reconcile=True):
     return False
 
 
+def offer_inbox_wake(inbox):
+    """Offer the saved wake in the dispatching profile's gateway immediately."""
+    from hermes_constants import set_hermes_home_override, reset_hermes_home_override
+    from tools.async_delegation import restore_undelivered_completions
+    from tools.process_registry import process_registry
+    token = set_hermes_home_override(inbox.home)
+    try:
+        _wake_inbox(inbox, reconcile=False)
+        restore_undelivered_completions(process_registry.completion_queue)
+    finally:
+        reset_hermes_home_override(token)
+
+
 def _work_pending():
     from tui_gateway.turn_marker import read_turn_marker
     from tools.delegate_project_store import _transaction
