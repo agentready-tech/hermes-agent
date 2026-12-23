@@ -117,12 +117,14 @@ def publish_recovery_wakeups(message_ids=None):
 
 
 def publish_wakeup(identity, parent, origin, summary, *, agent_message=False,
-                   goal="Restore accepted work after restart", republish=False):
+                   goal="Restore accepted work after restart", republish=False, before_write=None):
     # One deterministic recovery notice per abandoned owner/input, including across
     # the managed serve and messaging gateway processes sharing this profile.
     from tools.async_delegation import _MAX_DELIVERY_ATTEMPTS
 
     with _transaction() as conn:
+        if before_write is not None:
+            before_write(conn)
         if "resource_ticket" in origin:
             from tools.assignment_resources import valid_wake
             if not valid_wake(conn, {**origin, "delegation_id": identity}):

@@ -41,7 +41,14 @@ def main_schedule_options(arguments):
     if not main_scheduling_enabled():
         return {}
     validate_main_schedule(arguments)
-    return {"deliver": "local", "origin": main_schedule_origin()}
+    from agent.delegation_context import is_delegated_child_process_context
+    from hermes_runtime.adapters.state import resolve_home
+
+    origin = main_schedule_origin()
+    # Only the tool dispatch knows the creator. All managed schedules share the same platform.
+    if not is_delegated_child_process_context() and resolve_home(arguments.get("session_id")):
+        origin["timer_target"] = "main"
+    return {"deliver": "local", "origin": origin}
 
 
 def main_schedule_origin():
@@ -57,14 +64,14 @@ def manual_schedule_context(job):
             "this reports its outcome.")
 
 
-def enqueue(prompt, source, event_id, metadata=None):
+def enqueue(prompt, source, event_id, metadata=None, *, before_write=None):
     from hermes_runtime.adapters.inbox import HomeInbox
     from hermes_runtime.events import event_prompt
     if not str(prompt).strip() or not event_id or not source:
         raise ValueError("An event requires nonempty content, source and stable event_id")
     content = event_prompt(prompt, source, event_id, metadata)
     inbox = HomeInbox()
-    identity, pending = inbox.enqueue(content)
+    identity, pending = inbox.enqueue(content, before_write=before_write)
     if pending:
         from hermes_runtime.adapters.turns import forward_to_active_turn
         try:
@@ -82,7 +89,7 @@ def scheduled_prompt_id(source, event_id):
     return f"main-{source}-" + hashlib.sha256(event_id.encode()).hexdigest()
 
 
-def _admit_scheduled_prompt(prompt, event_id, metadata, *, source="cron"):
+def _admit_scheduled_prompt(prompt, event_id, metadata, *, source="cron", before_write=None):
     from hermes_runtime.adapters.state import main_gateway_origin, current_home_session_id
     from hermes_runtime.events import event_prompt
     from tools.delegate_project_recovery import publish_wakeup
@@ -92,10 +99,10 @@ def _admit_scheduled_prompt(prompt, event_id, metadata, *, source="cron"):
     origin = main_gateway_origin()
     if not origin:
         if source == "cron":
-            return enqueue(prompt, source, event_id, metadata)
+            return enqueue(prompt, source, event_id, metadata, before_write=before_write)
         from hermes_runtime.adapters.inbox import HomeInbox
 
-        identity, _ = HomeInbox().enqueue(event_prompt(prompt, source, event_id, metadata))
+        identity, _ = HomeInbox().enqueue(event_prompt(prompt, source, event_id, metadata), before_write=before_write)
         return {"message_id": identity}
     target = current_home_session_id()
     origin = {**origin, "origin_session_id": target}
@@ -103,6 +110,7 @@ def _admit_scheduled_prompt(prompt, event_id, metadata, *, source="cron"):
     publish_wakeup(
         identity, target, origin, event_prompt(prompt, source, event_id, metadata),
         goal="Run the scheduled prompt in the main conversation",
+        before_write=before_write,
     )
     return {"message_id": identity}
 
@@ -111,8 +119,6 @@ def assignment_route(aid):
     from contextlib import closing
     import sqlite3
     from hermes_constants import get_hermes_home
-    from hermes_runtime.adapters.state import resolve_home
-    from tools.assignments import ancestors
 
     path = get_hermes_home() / "state.db"
     if not path.exists():
@@ -120,14 +126,37 @@ def assignment_route(aid):
     with closing(sqlite3.connect(path)) as conn:
         if not any(r[1] == "generation" for r in conn.execute("PRAGMA table_info(assignments)")):
             return None
-        chain = list(ancestors(conn, aid))
-        if not resolve_home(chain[-1]["parent_session_id"]):
-            raise ValueError("Timer assignment is outside this conversation")
-        target = next((a for a in chain if a["executor_id"]), None)
-        if target:
-            return {"assignment_id": target["assignment_id"], "generation":target["generation"],
-                    "executor":target["executor_id"]}
-        return {"assignment_id": aid, "generation":0, "executor":None}
+        return _assignment_route(conn, aid)
+
+
+def _assignment_route(conn, aid):
+    from hermes_runtime.adapters.state import resolve_home
+    from tools.assignments import ancestors
+
+    chain = list(ancestors(conn, aid))
+    if not resolve_home(chain[-1]["parent_session_id"]):
+        raise ValueError("Timer assignment is outside this conversation")
+    target = next((a for a in chain if a["executor_id"]), None)
+    if target:
+        return {"assignment_id": target["assignment_id"], "generation": target["generation"],
+                "executor": target["executor_id"]}
+    return {"assignment_id": aid, "generation": 0, "executor": None}
+
+
+class _TimerRejected(Exception):
+    """Abort the delivery transaction without acknowledging a handoff."""
+
+
+def _check_main_timer(conn, aid, route):
+    from tools.delegate_project_store import _assignment_state
+
+    # The monitor runs outside the writer lock. Revalidate under BEGIN IMMEDIATE
+    # using the delivery connection, independent of the executor's archive flag.
+    state = _assignment_state(conn, aid)
+    if state == "paused":
+        raise _TimerRejected("assignment_paused")
+    if state != "open" or _assignment_route(conn, aid) != route:
+        raise _TimerRejected("assignment_closed")
 
 
 def _timer_mail(route, prompt, metadata):
@@ -230,13 +259,20 @@ def admit_cron(job, *, extra_prompt=None, cancel_event=None, execution_id=None):
     if monitor_context is not None:
         metadata["untrusted_monitor_observation"] = monitor_context
     prompt = "\n\n".join(p for p in (job.get("prompt"), extra_prompt) if p)
-    if (job.get("assignment_route") or {}).get("executor"):
+    # Keep the executor snapshot for generation checks even when main owns delivery.
+    if job["origin"].get("timer_target") != "main" and (job.get("assignment_route") or {}).get("executor"):
         return _timer_mail(job["assignment_route"], prompt, metadata)
-    return _admit_job_prompt(job_id, request_id, prompt, metadata)
+    return _admit_job_prompt(job_id, request_id, prompt, metadata, job.get("assignment_route"))
 
 
-def _admit_job_prompt(job_id, request_id, prompt, metadata):
-    receipt = _admit_scheduled_prompt(prompt, f"{job_id}:{request_id}", metadata)
+def _admit_job_prompt(job_id, request_id, prompt, metadata, route):
+    from functools import partial
+
+    guard = partial(_check_main_timer, aid=metadata["assignment_id"], route=route) if route else None
+    try:
+        receipt = _admit_scheduled_prompt(prompt, f"{job_id}:{request_id}", metadata, before_write=guard)
+    except _TimerRejected as exc:
+        return False, "Timer assignment is inactive or superseded", "", str(exc)
     response = f"Queued for main: {receipt['message_id']}. Timer handoff saved; see main history for task outcome."
     return True, response + "\n", response, None
 

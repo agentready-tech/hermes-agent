@@ -28,7 +28,7 @@ class HomeInbox:
             ).fetchone()
         return row[0] if row is not None else None
 
-    def enqueue(self, content, *, input_id=None):
+    def enqueue(self, content, *, input_id=None, before_write=None):
         key = None
         text = content if isinstance(content, str) else ""
         if text.startswith("[AgentReady event]\n"):
@@ -42,6 +42,8 @@ class HomeInbox:
             raise ValueError("An explicit inbox identity requires an event")
         identity = input_id or "inbox-" + uuid.uuid4().hex
         with self.transaction() as conn:
+            if before_write is not None:
+                before_write(conn)
             floor = conn.execute("SELECT COALESCE(MAX(id),0) FROM messages").fetchone()[0]
             conn.execute("INSERT OR IGNORE INTO agentready_inbox(message_id,event_key,content,accepted_at,accepted_after_row_id) VALUES (?,?,?,?,?)",
                          (identity, key, json.dumps(content, ensure_ascii=False), time.time(), floor))

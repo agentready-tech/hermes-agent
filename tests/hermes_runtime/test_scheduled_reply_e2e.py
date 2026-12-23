@@ -13,6 +13,8 @@ import pytest
 from tests.hermes_runtime.test_standalone_service_e2e import Provider
 from tests.waiting import async_wait_until
 
+pytest_plugins = ["tests.hermes_runtime.test_main_schedule_tools"]
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("main_route", ["telegram", "agentready"])
@@ -208,3 +210,159 @@ async def test_main_event_replies_through_committed_route_and_shared_history(tmp
         provider.server_close()
         from hermes_logging import _reset_queued_handlers
         _reset_queued_handlers()
+
+
+def test_main_assignment_timer_survives_executor_archive(main_home, monkeypatch):
+    from cron.jobs import create_job, get_job, list_assignment_jobs
+    from hermes_runtime.standalone.events import admit_cron, main_schedule_origin, scheduled_prompt_id
+    from tests.hermes_runtime.test_assignments import _actor, _assignment, _claim_child, _settle_report
+    from tests.hermes_runtime.test_main_schedule_tools import _tool
+    from tools.assignments import AssignmentStore
+    from tools.delegate_projects import project_action
+
+    actor = _actor(main_home[1])
+    aid = _assignment(actor, "open", title="Review")["assignment_id"]
+    _, project, claim = _claim_child(actor, aid, "review")
+    monkeypatch.setattr("hermes_runtime.adapters.state.main_gateway_origin",
+                        lambda: {"session_key": "agent:home", "origin_session_id": actor.session_id})
+    with AssignmentStore(actor) as store:
+        store.update(aid, status="waiting", blocker="Pending review", unblock="Check progress")
+    created = _tool("create", schedule="every 1h", prompt="Review progress", assignment_id=aid)
+    jid = created["job_id"]
+    _settle_report(actor, project, claim, "waiting")
+    assert _tool("update", job_id=jid, assignment_id=aid, prompt="Review again")["success"]
+    receipts = []
+    for fire in ("first", "second"):
+        if fire == "second":
+            project_action(actor, "archive", subagent_id=project["subagent_id"])
+        with AssignmentStore(actor) as store:
+            assert store.get(aid)["status"] == "waiting"
+        assert [j["id"] for j in list_assignment_jobs(aid, active_only=True)] == [jid]
+        receipt = admit_cron(get_job(jid), execution_id=fire)
+        assert admit_cron(get_job(jid), execution_id=fire) == receipt
+        receipts.append(receipt)
+
+    saved = get_job(jid)
+    expired = dict(saved, expires_at="2000-01-01T00:00:00+00:00")
+    assert admit_cron(expired, execution_id="expired")[3] == "assignment_closed"
+    addressed = create_job("Check", "every 1h", assignment_id=aid, origin=main_schedule_origin())
+    assert admit_cron(addressed, execution_id="archived")[3] == "assignment_paused"
+    with AssignmentStore(_actor(main_home[1], "unrelated")) as foreign:
+        other = foreign.open(title="Other")["assignment_id"]
+    rejected = _tool("update", job_id=jid, assignment_id=other)
+    assert "outside this conversation" in rejected["error"]
+    assert get_job(jid)["assignment_id"] == aid
+    with AssignmentStore(actor) as store:
+        store.pause(aid)
+        assert admit_cron(saved, execution_id="paused")[3] == "assignment_paused"
+        store.resume(aid)
+        store.update(aid, status="blocked", blocker="Missing input", unblock="Supply input")
+        assert admit_cron(saved, execution_id="blocked")[3] == "assignment_paused"
+        store.close(aid, outcome="cancelled")
+        assert admit_cron(saved, execution_id="closed")[3] == "assignment_closed"
+
+    with sqlite3.connect(main_home[0] / "state.db") as conn:
+        events = [json.loads(row[0]) for row in conn.execute(
+            "SELECT event_json FROM async_delegations WHERE delegation_id LIKE 'main-cron-%'")]
+        mail = conn.execute("SELECT COUNT(*) FROM delegation_mail WHERE event_key LIKE 'timer:%'").fetchone()[0]
+    assert all(r[0] for r in receipts), receipts
+    assert mail == 0
+    assert len(events) == 2
+    assert {e["delegation_id"] for e in events} == {
+        scheduled_prompt_id("cron", f"{jid}:{fire}") for fire in ("first", "second")
+    }
+    for event in events:
+        assert event["parent_session_id"] == actor.session_id
+        assert aid in event["summary"] and "Review again" in event["summary"]
+
+
+def test_assignment_timer_keeps_child_route_and_generation(main_home, monkeypatch):
+    from agent.delegation_context import delegated_child_context
+    from cron.jobs import get_job, list_assignment_jobs
+    from hermes_runtime.standalone.events import admit_cron
+    from tests.hermes_runtime.test_assignments import _actor, _assignment, _claim_child, _settle_report
+    from tests.hermes_runtime.test_main_schedule_tools import _tool
+    from tools.delegate_mail_store import MailStore
+
+    actor = _actor(main_home[1])
+    aid = _assignment(actor, "open", title="Review")["assignment_id"]
+    child, project, claim = _claim_child(actor, aid, "review")
+    monkeypatch.setattr("hermes_runtime.adapters.state.main_gateway_origin",
+                        lambda: {"session_key": "agent:home", "origin_session_id": actor.session_id})
+    with delegated_child_context(child.session_id):
+        jid = _tool("create", child.session_id, schedule="every 1h", prompt="Check", assignment_id=aid)["job_id"]
+    main_id = _tool("create", schedule="every 1h", prompt="Review", assignment_id=aid)["job_id"]
+    _settle_report(actor, project, claim, "waiting")
+    assert _tool("update", job_id=jid, assignment_id=aid, prompt="Check again")["success"]
+    receipt = admit_cron(get_job(jid), execution_id="first")
+    assert receipt[0] and admit_cron(get_job(jid), execution_id="first") == receipt
+    with MailStore(child) as mail:
+        assert [row["message_id"] for row in mail.pending()] == [receipt[2]]
+    _claim_child(actor, aid, "replacement", replace_generation=1)
+    for job_id in (main_id, jid):
+        assert not _tool("update", job_id=job_id, assignment_id=aid, prompt="New text")["success"]
+        assert admit_cron(get_job(job_id), execution_id="late")[3] == "assignment_closed"
+    assert not list_assignment_jobs(aid, active_only=True)
+
+
+@pytest.mark.parametrize("gateway", [True, False], ids=["wake", "inbox"])
+@pytest.mark.parametrize("change", ["pause", "blocked", "close", "replace", "archive", "writer_pause"])
+def test_main_assignment_timer_checks_at_commit(main_home, monkeypatch, gateway, change):
+    from contextlib import contextmanager
+
+    from cron.jobs import get_job
+    from hermes_runtime.adapters.inbox import HomeInbox
+    from hermes_runtime.standalone.events import admit_cron
+    from tests.hermes_runtime.test_assignments import _actor, _assignment, _claim_child, _settle_report
+    from tests.hermes_runtime.test_main_schedule_tools import _tool
+    from tools.assignments import AssignmentStore
+    from tools.delegate_projects import project_action
+
+    actor = _actor(main_home[1])
+    aid = _assignment(actor, "open", title="Review")["assignment_id"]
+    _, project, claim = _claim_child(actor, aid, "review")
+    _settle_report(actor, project, claim, "waiting")
+    origin = {"session_key": "agent:home", "origin_session_id": actor.session_id} if gateway else None
+    monkeypatch.setattr("hermes_runtime.adapters.state.main_gateway_origin", lambda: origin)
+    jid = _tool("create", schedule="every 1h", prompt="Review", assignment_id=aid, monitor="check.py")["job_id"]
+    assert _tool("update", job_id=jid, prompt="Follow up", assignment_id=aid)["success"]
+
+    def monitor(path):
+        if change == "writer_pause":
+            from tools import delegate_project_recovery
+
+            owner, name = (delegate_project_recovery, "_transaction") if gateway else (HomeInbox, "transaction")
+            transaction = getattr(owner, name)
+
+            @contextmanager
+            def paused_writer(*args):
+                with transaction(*args) as conn:
+                    # Only the actual writer can see this uncommitted pause.
+                    conn.execute("UPDATE assignments SET status='paused' WHERE assignment_id=?", (aid,))
+                    yield conn
+
+            monkeypatch.setattr(owner, name, paused_writer)
+        elif change == "replace":
+            _claim_child(actor, aid, "replacement", replace_generation=1)
+        elif change == "archive":
+            project_action(actor, "archive", subagent_id=project["subagent_id"])
+        else:
+            with AssignmentStore(actor) as store:
+                if change == "pause":
+                    store.pause(aid)
+                elif change == "blocked":
+                    store.update(aid, status="blocked", blocker="Missing input", unblock="Supply input")
+                else:
+                    store.close(aid, outcome="cancelled")
+        return True, "changed"
+
+    monkeypatch.setattr("hermes_runtime.standalone.schedule_monitor.run_sandbox_monitor", monitor)
+    receipt = admit_cron(get_job(jid), execution_id="check")
+    with sqlite3.connect(main_home[0] / "state.db") as db:
+        wakes = db.execute("SELECT COUNT(*) FROM async_delegations WHERE delegation_id LIKE 'main-cron-%'").fetchone()[0]
+        inbox = db.execute("SELECT COUNT(*) FROM agentready_inbox WHERE event_key LIKE ?", (f"%{jid}:check%",)).fetchone()[0]
+    if change == "archive":
+        assert receipt[0] and (wakes, inbox) == (int(gateway), int(not gateway))
+    else:
+        expected = "assignment_closed" if change in {"close", "replace"} else "assignment_paused"
+        assert (receipt[0], receipt[3], wakes, inbox) == (False, expected, 0, 0)
