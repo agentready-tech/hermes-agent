@@ -41,7 +41,14 @@ def main_schedule_options(arguments):
     if not main_scheduling_enabled():
         return {}
     validate_main_schedule(arguments)
-    return {"deliver": "local", "origin": main_schedule_origin()}
+    from agent.delegation_context import is_delegated_child_process_context
+    from hermes_runtime.adapters.state import resolve_home
+
+    origin = main_schedule_origin()
+    # Only the tool dispatch knows the creator. All managed schedules share the same platform.
+    if not is_delegated_child_process_context() and resolve_home(arguments.get("session_id")):
+        origin["timer_target"] = "main"
+    return {"deliver": "local", "origin": origin}
 
 
 def main_schedule_origin():
@@ -230,7 +237,8 @@ def admit_cron(job, *, extra_prompt=None, cancel_event=None, execution_id=None):
     if monitor_context is not None:
         metadata["untrusted_monitor_observation"] = monitor_context
     prompt = "\n\n".join(p for p in (job.get("prompt"), extra_prompt) if p)
-    if (job.get("assignment_route") or {}).get("executor"):
+    # Keep the executor snapshot for generation checks even when main owns delivery.
+    if job["origin"].get("timer_target") != "main" and (job.get("assignment_route") or {}).get("executor"):
         return _timer_mail(job["assignment_route"], prompt, metadata)
     return _admit_job_prompt(job_id, request_id, prompt, metadata)
 

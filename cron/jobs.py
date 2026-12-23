@@ -2055,7 +2055,12 @@ def _normalize_job_updates(job: dict[str, Any], updates: dict[str, Any]) -> None
             updates[key] = norm(updates[key])
     if "assignment_id" in updates:
         from hermes_runtime.standalone.events import assignment_route
-        updates["assignment_route"] = assignment_route(updates["assignment_id"]) if updates["assignment_id"] else None
+        aid = updates["assignment_id"]
+        route = assignment_route(aid) if aid else None
+        # Repeating the link on edit must never renew a superseded generation.
+        if aid == job.get("assignment_id") and job.get("assignment_route") and route != job["assignment_route"]:
+            raise ValueError("Superseded timer")
+        updates["assignment_route"] = route
     if "repeat" in updates:
         _rp = updates["repeat"]
         completed = (job.get("repeat") or {}).get("completed", 0)
