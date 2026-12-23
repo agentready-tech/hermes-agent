@@ -303,3 +303,66 @@ def test_assignment_timer_keeps_child_route_and_generation(main_home, monkeypatc
         assert not _tool("update", job_id=job_id, assignment_id=aid, prompt="New text")["success"]
         assert admit_cron(get_job(job_id), execution_id="late")[3] == "assignment_closed"
     assert not list_assignment_jobs(aid, active_only=True)
+
+
+@pytest.mark.parametrize("gateway", [True, False], ids=["wake", "inbox"])
+@pytest.mark.parametrize("change", ["pause", "blocked", "close", "replace", "archive", "writer_pause"])
+def test_main_assignment_timer_checks_at_commit(main_home, monkeypatch, gateway, change):
+    from contextlib import contextmanager
+
+    from cron.jobs import get_job
+    from hermes_runtime.adapters.inbox import HomeInbox
+    from hermes_runtime.standalone.events import admit_cron
+    from tests.hermes_runtime.test_assignments import _actor, _assignment, _claim_child, _settle_report
+    from tests.hermes_runtime.test_main_schedule_tools import _tool
+    from tools.assignments import AssignmentStore
+    from tools.delegate_projects import project_action
+
+    actor = _actor(main_home[1])
+    aid = _assignment(actor, "open", title="Review")["assignment_id"]
+    _, project, claim = _claim_child(actor, aid, "review")
+    _settle_report(actor, project, claim, "waiting")
+    origin = {"session_key": "agent:home", "origin_session_id": actor.session_id} if gateway else None
+    monkeypatch.setattr("hermes_runtime.adapters.state.main_gateway_origin", lambda: origin)
+    jid = _tool("create", schedule="every 1h", prompt="Review", assignment_id=aid, monitor="check.py")["job_id"]
+    assert _tool("update", job_id=jid, prompt="Follow up", assignment_id=aid)["success"]
+
+    def monitor(path):
+        if change == "writer_pause":
+            from tools import delegate_project_recovery
+
+            owner, name = (delegate_project_recovery, "_transaction") if gateway else (HomeInbox, "transaction")
+            transaction = getattr(owner, name)
+
+            @contextmanager
+            def paused_writer(*args):
+                with transaction(*args) as conn:
+                    # Only the actual writer can see this uncommitted pause.
+                    conn.execute("UPDATE assignments SET status='paused' WHERE assignment_id=?", (aid,))
+                    yield conn
+
+            monkeypatch.setattr(owner, name, paused_writer)
+        elif change == "replace":
+            _claim_child(actor, aid, "replacement", replace_generation=1)
+        elif change == "archive":
+            project_action(actor, "archive", subagent_id=project["subagent_id"])
+        else:
+            with AssignmentStore(actor) as store:
+                if change == "pause":
+                    store.pause(aid)
+                elif change == "blocked":
+                    store.update(aid, status="blocked", blocker="Missing input", unblock="Supply input")
+                else:
+                    store.close(aid, outcome="cancelled")
+        return True, "changed"
+
+    monkeypatch.setattr("hermes_runtime.standalone.schedule_monitor.run_sandbox_monitor", monitor)
+    receipt = admit_cron(get_job(jid), execution_id="check")
+    with sqlite3.connect(main_home[0] / "state.db") as db:
+        wakes = db.execute("SELECT COUNT(*) FROM async_delegations WHERE delegation_id LIKE 'main-cron-%'").fetchone()[0]
+        inbox = db.execute("SELECT COUNT(*) FROM agentready_inbox WHERE event_key LIKE ?", (f"%{jid}:check%",)).fetchone()[0]
+    if change == "archive":
+        assert receipt[0] and (wakes, inbox) == (int(gateway), int(not gateway))
+    else:
+        expected = "assignment_closed" if change in {"close", "replace"} else "assignment_paused"
+        assert (receipt[0], receipt[3], wakes, inbox) == (False, expected, 0, 0)
