@@ -371,7 +371,8 @@ def _prompt_frame(authority, ref, row, worker, frame):
             raise RuntimeStoreError('invalid_worker_frame')
         prompt_id = data.get('request_id')
     else:
-        if (set(frame) != {'type', 'prompt_id', 'question', 'choices', 'multi_select'}
+        if (set(frame) - {'surface'} != {'type', 'prompt_id', 'question', 'choices', 'multi_select'}
+                or ('surface' in frame and not isinstance(frame['surface'], list))
                 or not isinstance(frame['question'], str) or not isinstance(frame['choices'], list)
                 or any(not isinstance(c, str) for c in frame['choices']) or type(frame['multi_select']) is not bool):
             raise RuntimeStoreError('invalid_worker_frame')
@@ -383,7 +384,7 @@ def _prompt_frame(authority, ref, row, worker, frame):
         authority.register_approval(ref.session_id, row['generation'], live.route, data)
     else:
         entry = SimpleNamespace(clarify_id=prompt_id, question=frame['question'], choices=frame['choices'],
-                                multi_select=frame['multi_select'], event=threading.Event())
+                                multi_select=frame['multi_select'], surface=frame.get('surface'), event=threading.Event())
         authority.register_clarify(ref.session_id, row['generation'], entry)
     return True
 

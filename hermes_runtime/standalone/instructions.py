@@ -183,7 +183,8 @@ def install_main_delegation_instructions(agent):
         return False
     existing = getattr(agent, "ephemeral_system_prompt", None) or ""
     from agent.skill_utils import get_system_skill_names
-    policies = [MAIN_DELEGATION_INSTRUCTIONS]
+    from hermes_runtime.standalone.surfaces import HINT as DECISIONS
+    policies = [MAIN_DELEGATION_INSTRUCTIONS, DECISIONS]
     if "agentsee-google-browser-login" in get_system_skill_names():
         policies.append(MAIN_GOOGLE_BROWSER_LOGIN_INSTRUCTIONS)
     missing = [text for text in policies if text not in existing]

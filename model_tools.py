@@ -480,6 +480,9 @@ def _apply_dynamic_schemas(tool_defs: list[dict[str, Any]]) -> list[dict[str, An
     available = {t["function"]["name"] for t in tool_defs}
     out = []
     for td in tool_defs:
+        if td["function"]["name"] == "clarify":
+            from hermes_runtime.standalone.surfaces import clarify_schema
+            td = clarify_schema(td)
         rewrite = _DYNAMIC_SCHEMA_REWRITERS.get(td["function"]["name"])
         if rewrite is not None:
             td = rewrite(td, available)

@@ -707,6 +707,7 @@ class TelegramAdapter(TelegramSecretPromptMixin, TelegramHeldInboundMixin, BaseP
         self._choice_picker_state: dict[str, dict] = {}
         self._approval_state: dict[int, str] = {}  # message_id → session_key
         self._slash_confirm_state: dict[str, str] = {}  # confirm_id → session_key
+        self._decisions: dict[str, tuple] = {}
         self._clarify_state: dict[str, str] = {}  # clarify_id → session_key
         # "important" (default): only final responses, approvals and slash confirmations notify;
         # "all": every message notifies (display.platforms.telegram.notifications).
@@ -4253,11 +4254,24 @@ class TelegramAdapter(TelegramSecretPromptMixin, TelegramHeldInboundMixin, BaseP
         return await self._send_prompt(
             "send_slash_confirm", chat_id, metadata, build, thread_id=self._metadata_thread_id(metadata), reply_to_mode=self._reply_to_mode)
 
+    async def settle_decision(self, clarify_id: str, answer: Optional[str]) -> None:
+        from plugins.platforms.telegram.decision import settle_decision
+        await settle_decision(self, clarify_id, answer)
+
     async def send_clarify(
         self, chat_id: str, question: str, choices: Optional[list], clarify_id: str, session_key: str,
         metadata: Optional[dict[str, Any]] = None) -> SendResult:
         """Render a clarify prompt: numbered buttons per choice plus "✏️ Other (type answer)" (flips to
         text-capture mode); without choices, plain question and the gateway text-intercept captures."""
+        surface = (metadata or {}).get("decision_surface")
+        if surface:
+            from plugins.platforms.telegram.decision import send_decision
+            try:
+                message_id = await send_decision(self, chat_id, surface, clarify_id, session_key, metadata)
+                return SendResult(success=True, message_id=message_id)
+            except Exception as exc:
+                return SendResult(success=False, error=_redact_telegram_error_text(exc))
+
         def build():
             text = f"❓ {_html.escape(question)}"
             keyboard = None
@@ -4835,6 +4849,8 @@ class TelegramAdapter(TelegramSecretPromptMixin, TelegramHeldInboundMixin, BaseP
                 f"❓ {query.message.text or ''}\n\n"
                 f"<i>{_html.escape(t('platform.telegram.prompt.awaiting_typed', user=user_display))}</i>")
             return
+        # A decision is edited by the shared waiter, including when Panel answered.
+        decision = clarify_id in self._decisions
         # Numeric choice → resolve immediately with the chosen text
         try:
             idx = int(choice_token)
@@ -4849,6 +4865,9 @@ class TelegramAdapter(TelegramSecretPromptMixin, TelegramHeldInboundMixin, BaseP
                 resolved_text = entry.choices[idx]
         except Exception:
             resolved_text = None
+        if decision and resolved_text is None:
+            await query.answer(text=_toast("platform.telegram.prompt.invalid_choice"))
+            return
         if resolved_text is None:
             # Race (timeout / session reset): echo the index so the agent sees an intentional response.
             resolved_text = f"choice {idx + 1}"
@@ -4859,6 +4878,9 @@ class TelegramAdapter(TelegramSecretPromptMixin, TelegramHeldInboundMixin, BaseP
         except Exception as exc:
             logger.error("[%s] resolve_gateway_clarify failed: %s", self.name, exc)
             resolved = False
+        if decision:
+            await query.answer(text=f"✓ {resolved_text[:60]}" if resolved else _toast("platform.telegram.picker.expired"))
+            return
         if resolved:
             await query.answer(text=f"✓ {resolved_text[:60]}")
             await self._edit_html_quiet(
