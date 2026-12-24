@@ -27,7 +27,7 @@ Make three decisions separately. A single assignment can need several skills, an
 
 ### Who accepts each result?
 
-Give a branch a child assignment when it has a distinct deliverable that its immediate parent can verify, accept, or return for revision. State what would prove it is ready. Keep routine steps with the executor. Record the required outcomes for the current revision so an omitted step stays visible.
+Give a branch a child assignment when it has a distinct deliverable that its immediate parent can verify, accept, or return for revision. State what would prove it is ready. Keep routine steps with the executor. List only the results of separate child assignments as mandatory steps of the parent. Give each a stable key and use that exact key on the child in the same revision. Never remove a mandatory step. For work the executor does directly, put the deliverable and its checks in the acceptance criteria. A leaf has no mandatory child steps. The executor submits its own result to its immediate parent for review.
 
 Select a worker for the specific scope. Split a large deliverable when its parts can be verified independently. Let a worker coordinate its own children when it has meaningful local decisions and results to integrate, within its authority and depth limit. A worker can complete its own scope directly. Avoid passing the same assignment down another level unchanged.
 

@@ -144,7 +144,7 @@ def _build_child(parent, store, project, message):
         touch_assignment(child, child._assignment_id)
         with AssignmentStore(child) as assignments:
             current = assignments.get(child._assignment_id)
-            keys = ("assignment_id", "goal", "criteria", "constraints", "revision", "required_steps",
+            keys = ("assignment_id", "step_key", "goal", "criteria", "constraints", "revision", "required_steps",
                     "missing_steps", "resources", "open_children", "accepted_id", "stage", "blocker", "unblock")
             context = {k: current[k] for k in keys}
             with _transaction() as conn:
@@ -163,10 +163,15 @@ def _build_child(parent, store, project, message):
                 "ORDER BY rowid DESC LIMIT 1", (child._assignment_id, current["accepted_id"]))
             if feedback:
                 context["feedback"] = feedback[0]
-            context["instructions"] = ("Open each child assignment with its own step_key and revision. "
-                "For depends_on, prepare one named project now. It starts after acceptance without polling. "
-                "Pass its ID to spawn. Accept via close(accept_report_id,reason,evidence) or return feedback "
-                "via send(report_id). For a wait specify blocker and unblock. Report your own outcome in the final reply.")
+            context["instructions"] = (
+                "Submit your own result in the final reply. Your parent reviews and closes your assignment. "
+                "Sending a message does not submit a report. For a wait specify blocker and unblock. "
+                "Only separate mandatory child assignments belong in required_steps. Leave it empty for a leaf. "
+                "For each missing_steps key, check for a child with that exact step_key and revision. "
+                "When delegating, pass the child's assignment_id to spawn. For depends_on, prepare one named "
+                "project now. It starts after acceptance without polling. Review only a child's current non-null "
+                "report_id via close(accept_report_id,reason,evidence) or return feedback via send(report_id)."
+            )
         text += "\n[Assignment] " + json.dumps(context, ensure_ascii=False)
     child._delegate_output_schema = options.get("output_schema")
     if options.get("output_schema"):
@@ -621,8 +626,12 @@ def _project_action(parent, store, action, tasks, subagent_id, message, query, e
             "SELECT message_id,revision,result_json,decision,reason FROM delegated_project_messages "
             "WHERE subagent_id=? AND assignment_id=? AND generation IS NOT NULL AND result_json IS NOT NULL "
             "ORDER BY rowid DESC LIMIT 5", (subagent_id, project["assignment_id"]))]
+        note = "Recent conversation excerpt; use session_search with this session_id for older evidence."
+        if project["assignment_id"]:
+            note += (" This history includes intermediate states. Check assignment list for the current report_id. "
+                     "If null, nothing is ready for acceptance. Never accept a mail ID.")
         return {"reports": reports, "project": {k: v for k, v in project.items() if k != "instruction"}, "messages": [{"role": m["role"], "content": str(m.get("content") or "")[:2000]} for m in history[-12:]],
-                "note": "Recent conversation excerpt; use session_search with this session_id for older evidence."}
+                "note": note}
     origin = _dispatch_origin(parent, background)
     if action == "spawn":
         entries = _enqueue_spawn(parent, store, tasks, origin, assignment_id)

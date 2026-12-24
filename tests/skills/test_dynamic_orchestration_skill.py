@@ -14,7 +14,7 @@ def test_bootstrap_orchestration(tmp_path, monkeypatch):
         assert "dynamic-orchestration" in get_system_skill_names()
         content = json.loads(skill_view(name="dynamic-orchestration"))["content"]
         assert hashlib.sha256(content.encode()).hexdigest() == (
-            "eeb7ceac129b5491332635fdb85a4dce4589ea0f0515562ed5cfd41697c317f3"
+            "7f2485d904504897f75ffb88979be8315a457c459cc3cf0985e14013f0ce5374"
         )
     finally:
         reset_hermes_home_override(token)

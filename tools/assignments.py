@@ -776,7 +776,12 @@ class AssignmentStore:
             (mid, data["assignment_id"], data["generation"], data["revision"]),
         ).fetchone()
         if not row or mid != data["report_id"] or (row[0] and tuple(row) != ("accepted", reason, evidence)):
-            raise ValueError("Stale or conflicting report")
+            raise ValueError(
+                f"Stale or conflicting report. Current report_id={data['report_id'] or 'null'}, "
+                f"missing_steps={requirements(conn, data)['missing_steps']}. "
+                "Only review and accept the current assignment report_id (project-msg-...). "
+                "A null report_id means no report is ready. Agent mail is not a report ID."
+            )
         if not row[0]:
             remaining = requirements(conn, data)
             if remaining["open_children"] or remaining["missing_steps"]:
@@ -1079,7 +1084,13 @@ _SCHEMA_FIELDS.update({key: {"type": "string"} for key in _UPDATE | _OPEN | {"re
 _SCHEMA_FIELDS.update(resources={"type": "array", "items": {"type": "string"}},
                       depends_on={"type":"array", "items":{"type":"string"}, "uniqueItems":True,
                                  "description":"Open/update only. Replace required assignment IDs before first start."},
-                      required_steps={"type":"array", "items":{"type":"string"}},
+                      required_steps={"type": "array", "items": {"type": "string"},
+                                      "description": "Stable step_key values of mandatory direct children only. "
+                                      "Leave empty for a leaf. Put local work and checks in criteria. Keys cannot be removed."},
+                      step_key={"type": "string", "description": "Open only. Exact child key from the parent's "
+                                "required_steps for a mandatory step. Match the parent's revision."},
+                      accept_report_id={"type": "string", "description": "After review use the current report_id "
+                                        "from assignment list (project-msg-...). Null means no report. Never use an agent-mail ID."},
                       requires_human={"type":"boolean"}, human_approved={"type":"boolean"},
                       replace_generation={"type":"integer"})
 _OP_FIELDS = {
