@@ -60,7 +60,10 @@ def test_unmatched_steps_are_real_obligations_and_mail_is_not_a_report(actor):
         assert "error" in call(actor, **close)
         errors = [call(actor, **close, accept_report_id=mid)["error"] for mid in (MAIL, message["message_id"])]
         assert store.get(aid)["accepted_id"] is None
-        assert all("report_id" in error and "missing_steps" in error for error in errors)
+        assert all("report_id=null" in error and all(key in error for key in CRITERIA) for error in errors)
+        assert "Cannot remove mandatory steps" in call(
+            actor, action="assignment", op="update", assignment_id=aid, required_steps=[]
+        )["error"]
         assert "step_key" in nudge and "revision" in nudge
         assert context["step_key"] == "A"
 
@@ -89,6 +92,23 @@ def test_leaf_criteria_and_parent_keys_are_distinct(actor):
         assert context["step_key"] == "A"
         accept(actor, aid, mid, "close")
         assert store.get(parent)["missing_steps"] == []
+
+
+@pytest.mark.parametrize("change", [{"revision": "v2"}, {"required_steps": ["review"]}])
+def test_report_replay_after_plan_change_explains_why_acceptance_is_blocked(actor, change):
+    aid = plan(actor, "A", revision="v1")
+    _, project, message = _claim_child(actor, aid, "concept")
+    mid = _settle_report(actor, project, message, "v1")
+    assert mid.startswith("project-msg-")
+    assert call(actor, action="assignment", op="update", assignment_id=aid, **change)["success"]
+    error = call(actor, action="assignment", op="close", assignment_id=aid,
+                 accept_report_id=mid, reason="verified")["error"]
+    with AssignmentStore(actor) as store:
+        current = store.get(aid)
+        assert current["accepted_id"] is None and current["status"] == "active"
+        assert f"report_id={mid}" in error
+        assert f"missing_steps={current['missing_steps']}" in error
+        assert f"revision={current['revision']!r}" in error
 
 
 @pytest.mark.asyncio
@@ -197,5 +217,8 @@ async def test_two_dependents_receive_one_accepted_revision_and_main_delivers_on
                                timeout=20, what="final delivery")
         assert store.get(parent)["missing_steps"] == []
         assert store.get(parent)["status"] == "done"
+        finished_turn = live.task
+        assert await runner._deliver_async_delegation_group(events) is not False
+        assert live.task is finished_turn
         texts = [row.get("text") for row in history_page(db, HOME_SESSION_ID, home)["messages"]]
         assert texts.count(final) == 1

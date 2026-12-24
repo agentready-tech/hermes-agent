@@ -764,6 +764,12 @@ class AssignmentStore:
         conn.execute("UPDATE delegated_projects SET paused=0 WHERE subagent_id=?", (project_id,))
         return generation, data["revision"]
 
+    @staticmethod
+    def _report_context(data, remaining):
+        return (f"Assignment report_id={data['report_id'] or 'null'}, revision={data['revision']!r}, "
+                f"generation={data['generation']}, missing_steps={remaining['missing_steps']}, "
+                f"open_children={remaining['open_children']}.")
+
     def _decision(self, conn, data, fields):
         mid = fields.get("accept_report_id")
         if not mid:
@@ -776,16 +782,17 @@ class AssignmentStore:
             (mid, data["assignment_id"], data["generation"], data["revision"]),
         ).fetchone()
         if not row or mid != data["report_id"] or (row[0] and tuple(row) != ("accepted", reason, evidence)):
+            context = self._report_context(data, requirements(conn, data))
             raise ValueError(
-                f"Stale or conflicting report. Current report_id={data['report_id'] or 'null'}, "
-                f"missing_steps={requirements(conn, data)['missing_steps']}. "
-                "Only review and accept the current assignment report_id (project-msg-...). "
-                "A null report_id means no report is ready. Agent mail is not a report ID."
+                f"Stale or conflicting report. {context} "
+                "Only a completed project-msg-... matching this report_id, revision and generation can be accepted. "
+                "A null report_id means no report is ready. Never accept an agent-mail ID."
             )
         if not row[0]:
             remaining = requirements(conn, data)
             if remaining["open_children"] or remaining["missing_steps"]:
-                raise ValueError("Cannot accept a report while steps are outstanding")
+                context = self._report_context(data, remaining)
+                raise ValueError(f"Cannot accept a report while steps are outstanding. {context}")
             conn.execute(
                 "UPDATE delegated_project_messages SET decision='accepted',reason=?,evidence=? WHERE message_id=?",
                 (reason, evidence, mid),
@@ -1089,8 +1096,9 @@ _SCHEMA_FIELDS.update(resources={"type": "array", "items": {"type": "string"}},
                                       "Leave empty for a leaf. Put local work and checks in criteria. Keys cannot be removed."},
                       step_key={"type": "string", "description": "Open only. Exact child key from the parent's "
                                 "required_steps for a mandatory step. Match the parent's revision."},
-                      accept_report_id={"type": "string", "description": "After review use the current report_id "
-                                        "from assignment list (project-msg-...). Null means no report. Never use an agent-mail ID."},
+                      accept_report_id={"type": "string", "description": "Use the assignment list report_id (project-msg-...) "
+                                        "only after reviewing a completed result for this revision and generation. "
+                                        "Null means no report. Never use an agent-mail ID."},
                       requires_human={"type":"boolean"}, human_approved={"type":"boolean"},
                       replace_generation={"type":"integer"})
 _OP_FIELDS = {
