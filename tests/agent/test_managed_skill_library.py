@@ -308,6 +308,32 @@ def test_shared_read_lease_prevents_writer_gc_until_reader_finishes(home):
         fcntl.flock(writer.fileno(), fcntl.LOCK_UN)
 
 
+def test_orchestration_requires_active_system_package_even_with_skill_view(home):
+    from agent.skill_utils import get_system_skill_names, parse_frontmatter
+    from hermes_runtime.standalone.instructions import install_main_delegation_instructions
+
+    name = "dynamic-orchestration"
+    content = (Path(__file__).resolve().parents[2] / "skills/agentsee" / name / "SKILL.md").read_text()
+    metadata, _ = parse_frontmatter(content)
+    package = {"name": name, "description": metadata["description"], "kind": "system",
+               "files": [{"path": "SKILL.md", "content": content}]}
+
+    def route_count():
+        agent = SimpleNamespace(valid_tool_names={"skill_view"})
+        install_main_delegation_instructions(agent)
+        return agent.ephemeral_system_prompt.count("skill_view(name='dynamic-orchestration')")
+
+    publish(home, [skill()])
+    assert route_count() == 0
+    publish(home, [package], revision=2)
+    assert name in get_system_skill_names()
+    assert viewed(name)["content"] == content
+    assert route_count() == 1
+    publish(home, [{**package, "kind": "optional"}], [name], revision=3)
+    assert viewed(name)["content"] == content
+    assert route_count() == 0
+
+
 def test_google_main_pointer_follows_active_system_classification_only(home):
     from agent.skill_utils import get_system_skills_dir
     from hermes_runtime.standalone.instructions import (

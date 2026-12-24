@@ -60,6 +60,12 @@ MAIN_DELEGATION_INSTRUCTIONS = (
     "A pending-status yield does not mean the user task is finished."
 )
 
+MAIN_ORCHESTRATION_INSTRUCTIONS = (
+    "When planning delegation, choosing or isolating contexts, or replanning complex work, "
+    "the main coordinator must first read skill_view(name='dynamic-orchestration'). "
+    "Skip this for simple questions."
+)
+
 MAIN_GOOGLE_BROWSER_LOGIN_INSTRUCTIONS = (
     "## Google account browser sign-in\n"
     "For Google account browser sign-in, the main coordinator MUST first read skill_view(name='agentsee-google-browser-login'). "
@@ -184,7 +190,10 @@ def install_main_delegation_instructions(agent):
     existing = getattr(agent, "ephemeral_system_prompt", None) or ""
     from agent.skill_utils import get_system_skill_names
     policies = [MAIN_DELEGATION_INSTRUCTIONS]
-    if "agentsee-google-browser-login" in get_system_skill_names():
+    system_skills = get_system_skill_names()
+    if "dynamic-orchestration" in system_skills and "skill_view" in getattr(agent, "valid_tool_names", ()):
+        policies.append(MAIN_ORCHESTRATION_INSTRUCTIONS)
+    if "agentsee-google-browser-login" in system_skills:
         policies.append(MAIN_GOOGLE_BROWSER_LOGIN_INSTRUCTIONS)
     missing = [text for text in policies if text not in existing]
     if not missing:

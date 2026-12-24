@@ -10,6 +10,7 @@ import pytest
 from tests.tools.test_delegate_mail_live import _response
 
 HEADER = "## Mandatory native delegation for the main conversation"
+ORCHESTRATION_ROUTE = "skill_view(name='dynamic-orchestration')"
 GOOGLE_ROUTE = "skill_view(name='agentsee-google-browser-login')"
 
 
@@ -61,6 +62,7 @@ def test_first_request_installs_common_policy_without_managed_adapter_or_skill(r
         assert agent.ephemeral_system_prompt.count(GOOGLE_ROUTE) == 1
         agent.run_conversation("Analyse the supplier and delivery tasks independently")
         system = seen[0]["messages"][0]["content"]
+        assert ORCHESTRATION_ROUTE not in system
         assert system.count(HEADER) == 1
         assert system.count(GOOGLE_ROUTE) == 1
         assert "Google account browser sign-in, the main coordinator MUST first read" in system
@@ -83,7 +85,8 @@ def test_first_request_installs_common_policy_without_managed_adapter_or_skill(r
         agent.close()
 
 
-def test_google_login_first_request_exposes_skill_view_without_prior_catalog_or_skill_read(runtime, monkeypatch):
+@pytest.mark.parametrize("prompt", ["Sign in to my Google account in the browser", "What is 2 + 2?"])
+def test_first_request_exposes_skill_view_without_prior_catalog_or_skill_read(runtime, monkeypatch, prompt):
     _, db, seen = runtime
     legacy = "Cached main prefix with no skill catalog."
     db.create_session("skills-main", source="cli", system_prompt=legacy)
@@ -97,10 +100,13 @@ def test_google_login_first_request_exposes_skill_view_without_prior_catalog_or_
     monkeypatch.setattr("tools.skills_tool.skills_list", listing)
     agent = _agent(db, "skills-main", enabled_toolsets=["terminal", "delegation", "skills"])
     try:
+        from hermes_runtime.standalone.instructions import install_main_schedule_instructions
+        install_main_schedule_instructions(agent)
         assert not seen
         assert "skill_view" in agent.valid_tool_names
-        agent.run_conversation("Sign in to my Google account in the browser",
+        agent.run_conversation(prompt,
                                conversation_history=db.get_messages_as_conversation("skills-main"))
+        assert seen[0]["messages"][0]["content"].count(ORCHESTRATION_ROUTE) == 1
         assert seen[0]["messages"][0]["content"].count(GOOGLE_ROUTE) == 1
         assert any(tool.get("function", {}).get("name") == "skill_view" for tool in seen[0]["tools"])
         assert agent._cached_system_prompt == legacy
@@ -127,8 +133,9 @@ def test_assigned_workers_do_not_get_main_routing_policy(runtime, monkeypatch, r
         options["platform"] = role
     scope = delegated_child_context("assigned") if role == "child-context" else nullcontext()
     with scope:
-        agent = _agent(db, "assigned", **options)
+        agent = _agent(db, "assigned", enabled_toolsets=["skills", "delegation"], **options)
     try:
+        assert ORCHESTRATION_ROUTE not in (agent.ephemeral_system_prompt or "")
         assert HEADER not in (agent.ephemeral_system_prompt or "")
         assert GOOGLE_ROUTE not in (agent.ephemeral_system_prompt or "")
         assert "Existing host instructions" in agent.ephemeral_system_prompt
@@ -145,9 +152,10 @@ def test_resumed_prefix_old_rows_and_compressed_main_lineage_stay_intact(runtime
     with sqlite3.connect(home / "state.db") as conn:
         before = conn.execute("SELECT id,role,content,api_content,platform_message_id FROM messages ORDER BY id").fetchall()
     for turn in range(2):
-        agent = _agent(db, "ordinary-main")
+        agent = _agent(db, "ordinary-main", enabled_toolsets=["skills", "delegation"])
         try:
             agent.run_conversation(f"Continue {turn}", conversation_history=db.get_messages_as_conversation("ordinary-main"))
+            assert seen[-1]["messages"][0]["content"].count(ORCHESTRATION_ROUTE) == 1
             assert agent._cached_system_prompt == legacy
             assert "agentsee-google-browser-login" not in agent._cached_system_prompt
             assert seen[-1]["messages"][0]["content"].count(GOOGLE_ROUTE) == 1
@@ -162,9 +170,10 @@ def test_resumed_prefix_old_rows_and_compressed_main_lineage_stay_intact(runtime
     db.create_session("compressed-main", source="cli", parent_session_id="ordinary-main", system_prompt=legacy)
     db.append_message("compressed-main", "user", "Compressed original context")
     db.append_message("compressed-main", "assistant", "Preserved finding")
-    agent = _agent(db, "compressed-main", parent_session_id="ordinary-main")
+    agent = _agent(db, "compressed-main", parent_session_id="ordinary-main", enabled_toolsets=["skills", "delegation"])
     try:
         agent.run_conversation("Continue the preserved work", conversation_history=db.get_messages_as_conversation("compressed-main"))
+        assert seen[-1]["messages"][0]["content"].count(ORCHESTRATION_ROUTE) == 1
         assert seen[-1]["messages"][0]["content"].count(HEADER) == 1
         assert agent._cached_system_prompt == legacy
     finally:
@@ -199,11 +208,12 @@ def test_personality_reinstall_keeps_common_policy_once(runtime, monkeypatch, ma
 def test_review_fork_can_inherit_suffix_without_becoming_main(runtime):
     _, db, seen = runtime
     db.create_session("ordinary-main", source="cli")
-    parent = _agent(db, "ordinary-main")
+    parent = _agent(db, "ordinary-main", enabled_toolsets=["skills", "delegation"])
     try:
         parent.run_conversation("Give the current status")
         suffix = parent.ephemeral_system_prompt
-        fork = _agent(db, "review-fork", side_agent=True, ephemeral_system_prompt=suffix)
+        fork = _agent(db, "review-fork", side_agent=True, ephemeral_system_prompt=suffix,
+                      enabled_toolsets=["skills", "delegation"])
         try:
             fork._cached_system_prompt = parent._cached_system_prompt
             fork.run_conversation("Perform the focused assigned review")
@@ -211,6 +221,8 @@ def test_review_fork_can_inherit_suffix_without_becoming_main(runtime):
             system = seen[-1]["messages"][0]["content"]
             assert system.count(HEADER) == 1
             assert system.count(GOOGLE_ROUTE) == 1
+            assert system.count(ORCHESTRATION_ROUTE) == 1
+            assert "the main coordinator must first read " + ORCHESTRATION_ROUTE in system
             assert "govern only the user-facing main coordinator" in system
             assert "inheriting this text does not require recursively handing off" in system
         finally:
