@@ -118,6 +118,39 @@ def test_first_request_exposes_skill_view_without_prior_catalog_or_skill_read(ru
         agent.close()
 
 
+@pytest.mark.platforms("posix")
+def test_same_main_follows_orchestration_publication_and_retirement(runtime, monkeypatch):
+    import os
+
+    from hermes_runtime.sessions import HOME_SESSION_ID
+    from hermes_runtime.standalone.config import activate_home
+    from tests.agent.test_managed_skill_library import own_skill, publish, skill, viewed
+
+    home, db, seen = runtime
+    monkeypatch.setattr("agent.skill_library._CUSTODIAN_UID", os.getuid())
+    activate_home(home)
+    name = "dynamic-orchestration"
+    own_skill(home / "skills", name, "Private copy.")
+    publish(home, [])
+    agent = _agent(db, HOME_SESSION_ID, enabled_toolsets=["skills", "delegation"])
+    try:
+        def check_turn(expected, procedure):
+            assert procedure in viewed(name)["content"]
+            agent.run_conversation("Plan the independent workstreams")
+            system = seen[-1]["messages"][0]["content"]
+            assert system.count(ORCHESTRATION_ROUTE) == expected
+            assert system.count(HEADER) == 1
+            assert ORCHESTRATION_ROUTE not in db.get_session(HOME_SESSION_ID)["system_prompt"]
+
+        check_turn(0, "Private copy.")
+        publish(home, [skill(name)], revision=2)
+        check_turn(1, "Shared procedure.")
+        publish(home, [], revision=3)
+        check_turn(0, "Private copy.")
+    finally:
+        agent.close()
+
+
 @pytest.mark.parametrize("role", ["child-context", "child-process", "side", "subagent", "cron", "board"])
 def test_assigned_workers_do_not_get_main_routing_policy(runtime, monkeypatch, role):
     from agent.delegation_context import delegated_child_context

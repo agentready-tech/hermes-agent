@@ -180,25 +180,43 @@ MAIN_INTEGRATION_INSTRUCTIONS = (
 )
 
 
-def install_main_delegation_instructions(agent):
-    """Install the common coordinator policy once; keep assigned workers on their native roles."""
+def _is_main_coordinator(agent) -> bool:
     from agent.delegation_context import is_delegated_child_process_context, owned_kanban_task
 
-    if (is_delegated_child_process_context() or owned_kanban_task() or getattr(agent, "side_agent", False)
-            or getattr(agent, "platform", None) in {"cron", "subagent"}):
+    return not (is_delegated_child_process_context() or owned_kanban_task() or getattr(agent, "side_agent", False)
+                or getattr(agent, "platform", None) in {"cron", "subagent"})
+
+
+def _orchestration_prompt(agent, prompt: str, system_skills: set[str] | None = None) -> str:
+    """Keep the pointer with the delegation policy when the library changes between turns."""
+    from agent.skill_utils import get_system_skill_names
+
+    plain = MAIN_DELEGATION_INSTRUCTIONS
+    routed = plain + "\n\n" + MAIN_ORCHESTRATION_INSTRUCTIONS
+    if "skill_view" in (getattr(agent, "valid_tool_names", None) or ()):
+        if system_skills is None:
+            system_skills = get_system_skill_names()
+        if "dynamic-orchestration" in system_skills:
+            return prompt if routed in prompt else prompt.replace(plain, routed, 1)
+    return prompt.replace(routed, plain, 1)
+
+
+def install_main_delegation_instructions(agent):
+    """Install the common coordinator policy once; keep assigned workers on their native roles."""
+    if not _is_main_coordinator(agent):
         return False
     existing = getattr(agent, "ephemeral_system_prompt", None) or ""
     from agent.skill_utils import get_system_skill_names
     policies = [MAIN_DELEGATION_INSTRUCTIONS]
     system_skills = get_system_skill_names()
-    if "dynamic-orchestration" in system_skills and "skill_view" in getattr(agent, "valid_tool_names", ()):
-        policies.append(MAIN_ORCHESTRATION_INSTRUCTIONS)
     if "agentsee-google-browser-login" in system_skills:
         policies.append(MAIN_GOOGLE_BROWSER_LOGIN_INSTRUCTIONS)
     missing = [text for text in policies if text not in existing]
-    if not missing:
+    prompt = "\n\n".join(filter(None, [existing, *missing]))
+    prompt = _orchestration_prompt(agent, prompt, system_skills)
+    if prompt == existing:
         return False
-    agent.ephemeral_system_prompt = existing + ("\n\n" if existing else "") + "\n\n".join(missing)
+    agent.ephemeral_system_prompt = prompt
     return True
 
 
@@ -267,10 +285,11 @@ def install_execution_instructions(agent) -> None:
 
     owned = _owns_execution_policy(agent)
     previous = getattr(agent, "_agentsee_execution_suffix", "")
-    if not owned and not previous:
+    base = (getattr(agent, "ephemeral_system_prompt", None) or "").removesuffix(previous)
+    if MAIN_DELEGATION_INSTRUCTIONS in base and _is_main_coordinator(agent):
+        base = _orchestration_prompt(agent, base)
+    elif not owned and not previous:
         return
-
-    base = (agent.ephemeral_system_prompt or "").removesuffix(previous)
     suffix = ""
     if owned:
         suffix = ("\n\n" if base else "") + BROWSER_WORKING_TABS_INSTRUCTIONS
