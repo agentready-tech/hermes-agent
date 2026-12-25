@@ -1,25 +1,55 @@
 """Render the managed decision catalog through Telegram Bot API Rich Messages."""
 from __future__ import annotations
 
+import asyncio
+from bisect import bisect_right
 from html import escape
 from io import BytesIO
 
 
 def chart_png(chart: dict) -> BytesIO:
     from PIL import Image, ImageDraw, ImageFont
-    values = chart["values"]
-    scale = max(values) or 1
-    image = Image.new("RGB", (880, 48 + 60 * len(values)), "#f7f9fc")
+    from hermes_platform.host.facts import os_family
+
+    # The Linux runtime ships DejaVu. Pillow's built-in font lacks Cyrillic.
+    regular, bold = {
+        "darwin": ("Arial.ttf", "Arial Bold.ttf"),
+        "win32": ("arial.ttf", "arialbd.ttf"),
+    }.get(os_family(), ("DejaVuSans.ttf", "DejaVuSans-Bold.ttf"))
+    label_font = ImageFont.truetype(regular, 38)
+    value_font = ImageFont.truetype(bold, 38)
+    width, margin, line_height = 1000, 40, 48
+    track = width - 2 * margin
+    maximum = max(chart["values"]) or 1
+    rows = []
+    for label, value in zip(chart["labels"], chart["values"], strict=True):
+        number = str(int(value) if value == int(value) else value)
+        available = track - value_font.getlength(number) - 28
+        # Wrap by rendered width, including identifiers with no word breaks.
+        remaining = " ".join(label.split())
+        lines = []
+        while label_font.getlength(remaining) > available:
+            fit = bisect_right(range(1, len(remaining) + 1), available,
+                               key=lambda n: label_font.getlength(remaining[:n]))
+            space = remaining.rfind(" ", 0, fit + 1)
+            end = space if space > 0 else max(1, fit)
+            lines.append(remaining[:end])
+            remaining = remaining[end:].lstrip()
+        rows.append(([*lines, remaining], number, round(track * value / maximum)))
+
+    height = 32 + sum(line_height * len(lines) + 60 for lines, _, _ in rows)
+    image = Image.new("RGB", (width, height), "#fafbf9")
     draw = ImageDraw.Draw(image)
-    font = ImageFont.load_default(size=22)
-    for i, value in enumerate(values):
-        y = 24 + i * 60
-        # The legend lives in the message: numbering also works for non-Latin labels.
-        draw.text((22, y + 6), str(i + 1), font=font, fill="#293d56")
-        width = round(500 * value / scale)
-        if width:
-            draw.rounded_rectangle((70, y, 70 + width, y + 34), radius=7, fill="#277464")
-        draw.text((85 + width, y + 6), f"{value:.9g}", font=font, fill="#182739")
+    y = 32
+    for lines, number, length in rows:
+        draw.text((width - margin, y + 24), number, font=value_font, anchor="rm", fill="#1e211f")
+        for line in lines:
+            draw.text((margin, y + 24), line, font=label_font, anchor="lm", fill="#1e211f")
+            y += line_height
+        draw.rounded_rectangle((margin, y + 10, width - margin - 1, y + 31), radius=8, fill="#e4eaf0")
+        if length:
+            draw.rounded_rectangle((margin, y + 10, margin + length - 1, y + 31), radius=8, fill="#496a8b")
+        y += 60
     photo = BytesIO()
     image.save(photo, format="PNG")
     photo.seek(0)
@@ -35,10 +65,6 @@ def rich_html(surface: list[dict], status: str | None = None) -> str:
                 return "<tr>" + "".join(f"<{tag}>{escape(x)}</{tag}>" for x in values) + "</tr>"
             rows = row("th", c["columns"]) + "".join(row("td", cells) for cells in c["rows"])
             pieces.append(f'<table compact striped><caption>{escape(c["title"])}</caption>{rows}</table>')
-        elif kind == "BarChart":
-            legend = " · ".join(f"{i}. {escape(label)} ({value})" for i, (label, value) in
-                                enumerate(zip(c["labels"], c["values"]), 1))
-            pieces.append(f'<p><b>{escape(c["title"])}</b> {legend}</p>')
         elif kind == "Text":
             pieces.append(f'<p>{escape(c["text"])}</p>')
         elif kind == "AnswerForm":
@@ -61,7 +87,8 @@ async def send_decision(adapter, chat_id: str, surface: list[dict], clarify_id: 
     components = surface[1]["updateComponents"]["components"]
     for block in components:
         if block["component"] == "BarChart":
-            await adapter._bot.send_photo(**target, photo=chart_png(block), caption=block["title"])
+            photo = await asyncio.to_thread(chart_png, block)
+            await adapter._bot.send_photo(**target, photo=photo, caption=block["title"])
     payload = {**target, "rich_message": {"html": rich_html(surface)}}
     choices = components[-1]["choices"]
     if choices:
