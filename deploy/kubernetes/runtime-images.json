@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "defaultRuntimeVersion": "2026.12.23.1",
+  "defaultRuntimeVersion": "2026.12.25.2",
   "versions": {
     "af0266796d58-mail-replies": {
       "image": "ghcr.io/agentready-tech/agentsee-hermes-kubernetes@sha256:e2abde50c28c20919210f766546a0857f4620f077a476433ee14d558718da7ef",
@@ -5846,6 +5846,82 @@
         "productionTestsPerformed": false
       },
       "description": "Keep main-owned managed reminders in the main conversation.",
+      "sandboxImage": "ghcr.io/agentready-tech/agentsee-worker-sandbox@sha256:d2fcb117ec8673d601a01804941ce3b34974d91a12f4434129e45a48145bc6a2",
+      "publisherRecipe": "agentready-tech/AgentReady:.github/workflows/agentsee-hermes-release.yml"
+    },
+    "2026.12.25.1": {
+      "image": "ghcr.io/agentready-tech/agentsee-worker-hermes@sha256:e5c10467a2cb4278a5e5d332ecabb371a3075203c0013676673d69f2609aa47b",
+      "tag": "ghcr.io/agentready-tech/agentsee-worker-hermes:2026.12.25.1",
+      "configDigest": "sha256:092d9163cda080bc35a9f72148de28b50b5419fba5c22f379a2442f8e9146f69",
+      "platform": "linux/amd64",
+      "sourceRevision": "14594f135af3c866fe7581df69825adce0e3ee57",
+      "runtimePolicy": "shared-per-worker",
+      "distribution": {
+        "registryImage": "ghcr.io/agentready-tech/agentsee-worker-hermes@sha256:e5c10467a2cb4278a5e5d332ecabb371a3075203c0013676673d69f2609aa47b",
+        "registryTag": "ghcr.io/agentready-tech/agentsee-worker-hermes:2026.12.25.1",
+        "digest": "sha256:e5c10467a2cb4278a5e5d332ecabb371a3075203c0013676673d69f2609aa47b",
+        "configDigest": "sha256:092d9163cda080bc35a9f72148de28b50b5419fba5c22f379a2442f8e9146f69",
+        "sourceRevision": "14594f135af3c866fe7581df69825adce0e3ee57",
+        "sourceRepository": "agentready-tech/hermes-agent",
+        "packagePublisherRepository": "agentready-tech/AgentReady",
+        "private": false,
+        "packageVisibility": "public",
+        "pullVerified": true,
+        "runtimePolicy": "shared-per-worker",
+        "fullSourceBuild": true,
+        "workflowRunId": 51801566602,
+        "workflowAttempt": 1,
+        "delivery": "kubernetes-native-ghcr-pull",
+        "ordinaryRolloutReadiness": true,
+        "productionTestsPerformed": false,
+        "previousRuntimeImage": "ghcr.io/agentready-tech/agentsee-worker-hermes@sha256:20b6e3eb3f2080890ac759971d0b7a9230409fe7df5ca230ea33af6fb86f7ff6",
+        "deployRunId": 51804143224
+      },
+      "validation": {
+        "runtimeReady": true,
+        "futureDefaultConfigured": true,
+        "releaseRegressionTestsPassed": 585,
+        "productionTestsPerformed": false
+      },
+      "description": "Render managed decision cards and Telegram diagrams, and expose saved assignment outcomes.",
+      "sandboxImage": "ghcr.io/agentready-tech/agentsee-worker-sandbox@sha256:d2fcb117ec8673d601a01804941ce3b34974d91a12f4434129e45a48145bc6a2",
+      "publisherRecipe": "agentready-tech/AgentReady:.github/workflows/agentsee-hermes-release.yml"
+    },
+    "2026.12.25.2": {
+      "image": "ghcr.io/agentready-tech/agentsee-worker-hermes@sha256:1ae184714831d97a27af89608488d6a49e891f4ffa2d5668d8506adae5abcf40",
+      "tag": "ghcr.io/agentready-tech/agentsee-worker-hermes:2026.12.25.2",
+      "configDigest": "sha256:c452e7dfcc6d0d5e36be987b6376f0380fb59d96c6949edecc53cc8c138aa3eb",
+      "platform": "linux/amd64",
+      "sourceRevision": "ab737d428ad3e1fc6b6eef88aff4f7b29498bf24",
+      "runtimePolicy": "shared-per-worker",
+      "distribution": {
+        "registryImage": "ghcr.io/agentready-tech/agentsee-worker-hermes@sha256:1ae184714831d97a27af89608488d6a49e891f4ffa2d5668d8506adae5abcf40",
+        "registryTag": "ghcr.io/agentready-tech/agentsee-worker-hermes:2026.12.25.2",
+        "digest": "sha256:1ae184714831d97a27af89608488d6a49e891f4ffa2d5668d8506adae5abcf40",
+        "configDigest": "sha256:c452e7dfcc6d0d5e36be987b6376f0380fb59d96c6949edecc53cc8c138aa3eb",
+        "sourceRevision": "ab737d428ad3e1fc6b6eef88aff4f7b29498bf24",
+        "sourceRepository": "agentready-tech/hermes-agent",
+        "packagePublisherRepository": "agentready-tech/AgentReady",
+        "private": false,
+        "packageVisibility": "public",
+        "pullVerified": true,
+        "runtimePolicy": "shared-per-worker",
+        "fullSourceBuild": true,
+        "workflowRunId": 51825992496,
+        "workflowAttempt": 1,
+        "delivery": "kubernetes-native-ghcr-pull",
+        "ordinaryRolloutReadiness": true,
+        "productionTestsPerformed": false,
+        "previousRuntimeImage": "ghcr.io/agentready-tech/agentsee-worker-hermes@sha256:e5c10467a2cb4278a5e5d332ecabb371a3075203c0013676673d69f2609aa47b",
+        "deployRunId": 51829514799
+      },
+      "validation": {
+        "runtimeReady": true,
+        "futureDefaultConfigured": true,
+        "releaseRegressionTestsPassed": 598,
+        "productionTestsPerformed": false
+      },
+      "description": "Require a scheduled check for waiting assignments and wake main when monitoring ends.",
       "sandboxImage": "ghcr.io/agentready-tech/agentsee-worker-sandbox@sha256:d2fcb117ec8673d601a01804941ce3b34974d91a12f4434129e45a48145bc6a2",
       "publisherRecipe": "agentready-tech/AgentReady:.github/workflows/agentsee-hermes-release.yml"
     }

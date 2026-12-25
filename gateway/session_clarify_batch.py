@@ -10,7 +10,7 @@ answers it unchanged, and blocks until it answers, the turn is interrupted, or t
 """
 from __future__ import annotations
 
-_QUESTION_KEYS = ("qid", "question", "choices", "multi_select")
+_QUESTION_KEYS = ("qid", "question", "choices", "multi_select", "surface")
 
 
 def ask_clarify_batch(turn, questions) -> dict:

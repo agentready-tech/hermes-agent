@@ -7,6 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from hermes_runtime.standalone.surfaces import HINT as DECISIONS
 from tests.tools.test_delegate_mail_live import _response
 
 HEADER = "## Mandatory native delegation for the main conversation"
@@ -107,6 +108,7 @@ def test_first_request_exposes_skill_view_without_prior_catalog_or_skill_read(ru
         agent.run_conversation(prompt,
                                conversation_history=db.get_messages_as_conversation("skills-main"))
         assert seen[0]["messages"][0]["content"].count(ORCHESTRATION_ROUTE) == 1
+        assert seen[0]["messages"][0]["content"].count(DECISIONS) == 1
         assert seen[0]["messages"][0]["content"].count(GOOGLE_ROUTE) == 1
         assert any(tool.get("function", {}).get("name") == "skill_view" for tool in seen[0]["tools"])
         assert agent._cached_system_prompt == legacy
@@ -139,6 +141,7 @@ def test_same_main_follows_orchestration_publication_and_retirement(runtime, mon
             agent.run_conversation("Plan the independent workstreams")
             system = seen[-1]["messages"][0]["content"]
             assert system.count(ORCHESTRATION_ROUTE) == expected
+            assert system.count(DECISIONS) == 1
             assert system.count(HEADER) == 1
             assert ORCHESTRATION_ROUTE not in db.get_session(HOME_SESSION_ID)["system_prompt"]
 
@@ -169,6 +172,7 @@ def test_assigned_workers_do_not_get_main_routing_policy(runtime, monkeypatch, r
         agent = _agent(db, "assigned", enabled_toolsets=["skills", "delegation"], **options)
     try:
         assert ORCHESTRATION_ROUTE not in (agent.ephemeral_system_prompt or "")
+        assert DECISIONS not in (agent.ephemeral_system_prompt or "")
         assert HEADER not in (agent.ephemeral_system_prompt or "")
         assert GOOGLE_ROUTE not in (agent.ephemeral_system_prompt or "")
         assert "Existing host instructions" in agent.ephemeral_system_prompt

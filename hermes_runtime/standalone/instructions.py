@@ -77,6 +77,18 @@ MAIN_GOOGLE_BROWSER_LOGIN_INSTRUCTIONS = (
 )
 
 
+MAIN_DIAGRAM_INSTRUCTIONS = (
+    "## Diagrams in replies\n"
+    "Use Mermaid when a diagram explains the answer more clearly than prose, especially for "
+    "workflows, decisions, dependencies and message sequences. Use a standalone fenced markdown "
+    "block with the language mermaid in your final answer. Choose flowchart, sequenceDiagram, "
+    "stateDiagram-v2, classDiagram or erDiagram. Keep labels short and in the user's language. "
+    "Use plain nodes and edges without styling, links, images, HTML or configuration. "
+    "Panel renders the block inline and Telegram delivers a picture automatically. "
+    "Do not send the same diagram separately, invoke tools to draw it or repeat it in prose."
+)
+
+
 MAIN_SCHEDULE_INSTRUCTIONS = (
     "## Main-session scheduling policy\n"
     "Reminders, recurring checks and scheduled agent work MUST target this persistent main conversation. "
@@ -141,7 +153,9 @@ MAIN_ASSIGNMENT_INSTRUCTIONS = (
     "accept_report_id with reason and stable verified evidence, or return findings "
     "via send(report_id=...) to the same worker. Replace explicitly with replace_generation. "
     "For requires_human, confirm human_approved with the current revision only after the user agrees. "
-    "Supply your own result before closing a parent. "
+    "Supply your own result before closing a parent. For completed work save the verified user-facing "
+    "outcome in result when closing the assignment. Use Markdown tables for comparisons when useful. "
+    "Keep criteria for the definition of done. "
     "Update progress or state with op='update' (status='active'|'waiting'|'blocked'|'paused', stage=..., blocker=..., unblock=...). "
     "When awaiting a user decision, set status='blocked' with blocker and unblock and ask clearly in this conversation. "
     "Close finished or cancelled work with op='close' (outcome='done'|'cancelled'), which stops linked timers.\n"
@@ -213,7 +227,8 @@ def install_main_delegation_instructions(agent):
         return False
     existing = getattr(agent, "ephemeral_system_prompt", None) or ""
     from agent.skill_utils import get_system_skill_names
-    policies = [MAIN_DELEGATION_INSTRUCTIONS]
+    from hermes_runtime.standalone.surfaces import HINT as DECISIONS
+    policies = [MAIN_DELEGATION_INSTRUCTIONS, DECISIONS]
     system_skills = get_system_skill_names()
     if "agentsee-google-browser-login" in system_skills:
         policies.append(MAIN_GOOGLE_BROWSER_LOGIN_INSTRUCTIONS)
@@ -241,7 +256,7 @@ def install_main_schedule_instructions(agent):
     existing = getattr(agent, "ephemeral_system_prompt", None) or ""
     from hermes_runtime.standalone.main_files import HINT
     instructions = "\n\n".join((MAIN_SCHEDULE_INSTRUCTIONS, MAIN_ASSIGNMENT_INSTRUCTIONS,
-                                MAIN_TOOL_OPERATION_INSTRUCTIONS, MAIN_INTEGRATION_INSTRUCTIONS, HINT))
+                                MAIN_TOOL_OPERATION_INSTRUCTIONS, MAIN_INTEGRATION_INSTRUCTIONS, MAIN_DIAGRAM_INSTRUCTIONS, HINT))
     if instructions in existing:
         return False
     agent.ephemeral_system_prompt = existing + ("\n\n" if existing else "") + instructions

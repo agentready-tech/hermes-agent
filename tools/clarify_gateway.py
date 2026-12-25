@@ -26,6 +26,7 @@ class _ClarifyEntry:
     multi_select: bool = False
     event: threading.Event = field(default_factory=threading.Event)
     response: Optional[str] = None
+    surface: list[dict] | None = None
     awaiting_text: bool = False  # set when user picked "Other" or clarify is open-ended
 
 

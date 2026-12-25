@@ -832,3 +832,66 @@ async def test_rich_reply_records_and_recovers_text(monkeypatch, tmp_path):
     )
     assert event.reply_to_message_id == "678"
     assert event.reply_to_text == "Your morning briefing: CI is green."
+
+
+MERMAID = "```mermaid\nflowchart LR\n A[Заявка] --> B[Проверка]\n```"
+
+
+@pytest.mark.asyncio
+async def test_managed_mermaid_draft_delivers_one_photo_in_topic(monkeypatch):
+    from hermes_runtime.adapters import hermes
+    monkeypatch.setattr(hermes, "enabled", lambda: True)
+    adapter = _make_adapter()
+    bot = adapter._bot
+    bot.send_photo = AsyncMock(return_value=SimpleNamespace(message_id=126))
+    consumer = GatewayStreamConsumer(
+        adapter, "12345", StreamConsumerConfig(transport="auto", chat_type="dm", edit_interval=0.01,
+                                                buffer_threshold=1, cursor=""),
+        metadata=dict(TOPIC_METADATA), initial_reply_to_id="42")
+    task = asyncio.create_task(consumer.run())
+    consumer.on_delta(MERMAID[:-4])
+    await asyncio.sleep(0.06)
+    consumer.on_delta(MERMAID[-4:])
+    consumer.finish()
+    await task
+    bot.send_message_draft.assert_awaited()
+    assert "flowchart" not in str(bot.send_message_draft.await_args_list)
+    bot.send_photo.assert_awaited_once()
+    photo = bot.send_photo.await_args.kwargs
+    assert photo["message_thread_id"] == 20189
+    assert photo["photo"].startswith(b"\x89PNG\r\n\x1a\n")
+    bot.send_message.assert_not_awaited()
+    bot.do_api_request.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_managed_mermaid_keeps_prose_and_code_order(monkeypatch):
+    from hermes_runtime.adapters import hermes
+    monkeypatch.setattr(hermes, "enabled", lambda: True)
+    adapter = _make_adapter()
+    bot = adapter._bot
+    bot.send_photo = AsyncMock(return_value=SimpleNamespace(message_id=126))
+    result = await adapter.send("12345", f"Схема\n{MERMAID}\nИтог")
+    assert result.success
+    assert result.raw_response["message_ids"] == ["1", "126", "1"]
+    assert [c.kwargs["text"] for c in bot.send_message.await_args_list] == ["Схема", "Итог"]
+    assert adapter.prefers_fresh_final_streaming(MERMAID)
+    assert not adapter.prefers_fresh_final_streaming(f"````markdown\n{MERMAID}\n````")
+    monkeypatch.setattr(hermes, "enabled", lambda: False)
+    assert not adapter.prefers_fresh_final_streaming(MERMAID)
+
+
+@pytest.mark.asyncio
+async def test_bad_mermaid_does_not_send_code_or_drop_surrounding_reply(monkeypatch):
+    from hermes_runtime.adapters import hermes
+    monkeypatch.setattr(hermes, "enabled", lambda: True)
+    adapter = _make_adapter()
+    adapter._telegram_chat_outbound_slot_secs = 0
+    bot = adapter._bot
+    bot.send_photo = AsyncMock()
+    result = await adapter.send("12345", "Схема\n```mermaid\ninvalid\n```\nИтог")
+    assert result.success
+    bot.send_photo.assert_not_awaited()
+    texts = [c.kwargs["text"] for c in bot.send_message.await_args_list]
+    assert texts[0] == "Схема" and texts[-1] == "Итог"
+    assert "Не удалось" in texts[1] and "invalid" not in texts[1]

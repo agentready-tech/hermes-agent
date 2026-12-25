@@ -25062,6 +25062,11 @@
             "title": "Verification",
             "type": "string"
           },
+          "result": {
+            "default": "",
+            "title": "Result",
+            "type": "string"
+          },
           "constraints": {
             "title": "Constraints",
             "type": "string"

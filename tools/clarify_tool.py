@@ -62,6 +62,19 @@ def _normalize_questions(questions) -> tuple:
         text = str(item.get("question") or "").strip()
         if not text:
             return None, f"questions[{index}].question must be non-empty text."
+        if "blocks" in item:
+            from hermes_runtime.adapters.hermes import enabled
+            from hermes_runtime.standalone.surfaces import decision
+            if len(questions) != 1 or not enabled():
+                return None, "A decision card requires one managed question"
+            try:
+                surface = decision(item)
+            except ValueError as exc:
+                return None, str(exc)
+            form = surface[1]["updateComponents"]["components"][-1]
+            normalized.append({"qid": "q0", "question": text, "surface": surface,
+                               "choices": form["choices"], "choices_offered": form["choices"], "multi_select": False})
+            continue
         choices = item.get("choices")
         if choices is not None:
             if not isinstance(choices, list) or not all(isinstance(c, str) for c in choices):
@@ -101,7 +114,8 @@ def _result(normalized: list[dict], reply: dict) -> str:
     for entry in normalized:
         status, value = _response_status(entry["qid"], answers, entry["multi_select"])
         responses.append({"question": entry["question"], "choices_offered": entry["choices_offered"],
-                          "status": status, "user_response": value})
+                          "status": status, "user_response": value,
+                          **({"surface": entry["surface"]} if "surface" in entry else {})})
     result: dict[str, object] = {"responses": responses, "outcome": reply["outcome"]}
     if reply.get("notice"):
         result["notice"] = str(reply["notice"])
