@@ -71,6 +71,18 @@ MAIN_GOOGLE_BROWSER_LOGIN_INSTRUCTIONS = (
 )
 
 
+MAIN_DIAGRAM_INSTRUCTIONS = (
+    "## Diagrams in replies\n"
+    "Use Mermaid when a diagram explains the answer more clearly than prose, especially for "
+    "workflows, decisions, dependencies and message sequences. Use a standalone fenced markdown "
+    "block with the language mermaid in your final answer. Choose flowchart, sequenceDiagram, "
+    "stateDiagram-v2, classDiagram or erDiagram. Keep labels short and in the user's language. "
+    "Use plain nodes and edges without styling, links, images, HTML or configuration. "
+    "Panel renders the block inline and Telegram delivers a picture automatically. "
+    "Do not send the same diagram separately, invoke tools to draw it or repeat it in prose."
+)
+
+
 MAIN_SCHEDULE_INSTRUCTIONS = (
     "## Main-session scheduling policy\n"
     "Reminders, recurring checks and scheduled agent work MUST target this persistent main conversation. "
@@ -209,7 +221,7 @@ def install_main_schedule_instructions(agent):
     existing = getattr(agent, "ephemeral_system_prompt", None) or ""
     from hermes_runtime.standalone.main_files import HINT
     instructions = "\n\n".join((MAIN_SCHEDULE_INSTRUCTIONS, MAIN_ASSIGNMENT_INSTRUCTIONS,
-                                MAIN_TOOL_OPERATION_INSTRUCTIONS, MAIN_INTEGRATION_INSTRUCTIONS, HINT))
+                                MAIN_TOOL_OPERATION_INSTRUCTIONS, MAIN_INTEGRATION_INSTRUCTIONS, MAIN_DIAGRAM_INSTRUCTIONS, HINT))
     if instructions in existing:
         return False
     agent.ephemeral_system_prompt = existing + ("\n\n" if existing else "") + instructions

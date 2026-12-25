@@ -178,6 +178,7 @@ _MEDIA_KIND_KEYS = {
     "video file": "platform.telegram.media.kind_video"}
 
 from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
+from plugins.platforms.telegram import diagrams
 from plugins.platforms.telegram.telegram_entities import expand_link_entities
 from plugins.platforms.telegram.telegram_held_inbound import TelegramHeldInboundMixin
 from plugins.platforms.telegram.telegram_ids import normalize_telegram_chat_id
@@ -1383,6 +1384,9 @@ class TelegramAdapter(TelegramSecretPromptMixin, TelegramHeldInboundMixin, BaseP
         edit-in-place. Telegram rejects a rich edit of that plain MarkdownV2 preview, and the fallback
         formatter permanently turns pipe tables into bullet lists.
         """
+        # A text preview cannot be edited into a multipart answer with photos.
+        if diagrams.diagram_parts(content):
+            return True
         metadata = metadata or {}
         if not (metadata.get("telegram_dm_topic_reply_fallback") or self._metadata_direct_messages_topic_id(metadata)):
             return False
@@ -3646,11 +3650,13 @@ class TelegramAdapter(TelegramSecretPromptMixin, TelegramHeldInboundMixin, BaseP
         # One chat at a time (held only around the API calls, never across the reconnect wait above), so
         # two concurrent split replies to one chat cannot interleave their chunks (#114396).
         async with self._chat_send_lock(chat_id):
+            if (metadata or {}).get("expect_edits"):
+                content = diagrams.preview(content)
+            elif parts := diagrams.diagram_parts(content):
+                return await diagrams.send_diagrams(self, chat_id, parts, reply_to, metadata)
             return await self._send_text_locked(chat_id, content, reply_to, metadata)
 
-    async def _send_text_locked(
-        self, chat_id: str, content: str, reply_to: Optional[str], metadata: Optional[dict[str, Any]]) -> SendResult:
-        """``send()`` body under the per-chat lock: rich fast-path, else MarkdownV2 chunks."""
+    async def _claim_send_slot(self, chat_id: str) -> Optional[SendResult]:
         # Re-checked under the lock: a burst queued behind a refused send must not each fire once.
         cooldown = self._send_flood_cooldown_remaining(chat_id)
         if cooldown is not None:
@@ -3667,6 +3673,13 @@ class TelegramAdapter(TelegramSecretPromptMixin, TelegramHeldInboundMixin, BaseP
                 self.name, chat_id, slot_remaining)
             await asyncio.sleep(slot_remaining)
         self._hold_chat_outbound_slot(chat_id)
+        return None
+
+    async def _send_text_locked(
+        self, chat_id: str, content: str, reply_to: Optional[str], metadata: Optional[dict[str, Any]]) -> SendResult:
+        """``send()`` body under the per-chat lock: rich fast-path, else MarkdownV2 chunks."""
+        if refusal := await self._claim_send_slot(chat_id):
+            return refusal
         error_types = self._telegram_error_types()
         chunks: list[str] = []
         delivered: list[str] = []
@@ -3834,6 +3847,7 @@ class TelegramAdapter(TelegramSecretPromptMixin, TelegramHeldInboundMixin, BaseP
         continuations, and return the final chunk's id as the next edit target."""
         if not self._bot:
             return SendResult(success=False, error="Not connected")
+        content = diagrams.preview(content)
         # Shared per-chat budget (#116312): an interim (preview) edit is SKIPPED when the slot is busy —
         # the text it would show is shown by the next edit anyway, so a burst of edits can't trip flood
         # control. A final edit is never gated (the completed answer is always delivered). Sends wait for
@@ -4065,6 +4079,7 @@ class TelegramAdapter(TelegramSecretPromptMixin, TelegramHeldInboundMixin, BaseP
         ``sendMessageDraft``; reusing ``draft_id`` animates the preview. The caller sends the final text."""
         if not self._bot:
             return SendResult(success=False, error="not_connected")
+        content = diagrams.preview(content)
         # Rich draft fast-path; any failure degrades to the plain draft below. Drafts have no message_id.
         if self._should_attempt_rich_draft(content) and await self._try_send_rich_draft(chat_id, draft_id, content, metadata):
             return SendResult(success=True, message_id=None)
