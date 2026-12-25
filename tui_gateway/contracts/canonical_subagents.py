@@ -98,6 +98,7 @@ class PanelAssignment(Result):
 class PanelAssignmentDetail(PanelAssignment):
     description: str
     verification: str
+    result: str = ''
     constraints: str
     next_step: str
     blocker: str
