@@ -83,3 +83,30 @@ def test_resource_mirror_retains_managed_no_inline_execution_classification(home
     from tools.skills_tool import skill_view
     value = json.loads(skill_view('finance-ledger', preprocess=True))
     assert value['success'] and '${HERMES_SKILL_DIR} !`printf forbidden`' in value['content']
+
+
+def test_profession_resources_and_links_remain_read_only(home):
+    from agent.skill_utils import is_protected_system_skill_path
+    from tools.skills_tool import skill_view
+    from tools.skill_manager_tool import skill_manage
+    from tools.skill_usage import _relocate
+
+    name = "finance-ledger"
+    md = own_skill(home / "skills", name, "Private ledger")
+    (md.parent / "scripts").mkdir()
+    (md.parent / "scripts/catalog.py").write_text("Local script")
+    _, release = publish(home, [finance_skill()], [name], professionSkills=[name], primarySkill=name)
+    projection = Path(viewed(name)["skill_dir"])
+    for alias, directory in (("mirror", projection), ("custody", release / "optional" / name), ("local", md.parent)):
+        link = home / "skills" / alias
+        link.symlink_to(directory)
+        if alias != "local":
+            assert is_protected_system_skill_path(link / "scripts/catalog.py")
+        assert "synthetic-entry" in json.loads(skill_view(alias, "scripts/catalog.py"))["content"]
+        assert not _relocate(link, home / "elsewhere", alias, "archive")[0]
+        assert "error" in json.loads(skill_manage("remove_file", alias, file_path="scripts/catalog.py"))
+    (projection / "scripts/catalog.py").chmod(0o644)
+    assert "error" in viewed(name)
+    (release / "optional" / name / "SKILL.md").chmod(0o644)
+    assert "error" in viewed(name)
+    assert (md.parent / "scripts/catalog.py").read_text() == "Local script"

@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 import stat
 
-from agent.skill_library import current_library, library_scope, validate_library, validate_selection
+from agent.skill_library import current_library, library_scope, PROFESSION_FIELDS, validate_assignment, validate_library
 from hermes_yaml import YAMLError
 
 MAX_FILE_BYTES = 64 * 1024
@@ -164,7 +164,14 @@ def _catalog(home, *, system=False):
     from agent.skill_utils import EXCLUDED_SKILL_DIRS, SKILL_SUPPORT_DIRS, get_system_skill_names, is_visible_skill_path, parse_frontmatter
     home = Path(home).resolve()
     installed = set() if system else _installed_paths(home)
-    common_names = set() if system else get_system_skill_names()
+    protected = ()
+    common_names = set()
+    if not system:
+        state = current_library(home)
+        if state.status not in {"bootstrap", "published"}:
+            raise SkillReadError(state.reason or "INVALID_SKILLS_LIBRARY_UNAVAILABLE")
+        protected = state.profession_skills
+        common_names = get_system_skill_names()
     rows, seen, truncated, visited = [], set(), False, 0
     for root in ([home] if system else _personal_roots(home)):
         for current, dirs, files in os.walk(root, followlinks=False):
@@ -196,7 +203,7 @@ def _catalog(home, *, system=False):
             resources, resources_truncated = _resources(directory, home)
             row = {"name": name, "description": description[:1024], "version": metadata.get("version")
                    if isinstance(metadata.get("version"), str) else None, "origin": "system" if system else ("installed" if path in installed else "unknown"),
-                   "readOnly": True, "shadowed": name in common_names, "ambiguous": False,
+                   "readOnly": True, "shadowed": name in common_names or name in protected or directory.name in protected, "ambiguous": False,
                    "resources": resources, "resourcesTruncated": resources_truncated}
             rows.append({"public": row, "path": path, "content": text, "raw": raw})
         if truncated:
@@ -296,7 +303,7 @@ def system_content(name):
 def validate_control(home, request):
     """Existing protected worker control: validation only, independent from mail enrollment or credentials."""
     from hermes_runtime.standalone.config import settings
-    if (not isinstance(request, dict) or set(request) != {"operation", "environmentId", "library", "selectedOptional"}
+    if (not isinstance(request, dict) or set(request) - PROFESSION_FIELDS != {"operation", "environmentId", "library", "selectedOptional"}
             or request.get("operation") != "skills_validate"):
         raise SkillReadError("INVALID_SKILLS_OPERATION")
     environment = request["environmentId"]
@@ -308,6 +315,6 @@ def validate_control(home, request):
     if environment not in {panel.get("environment_id"), workspace.get("environment_id")}:
         raise SkillReadError("FORBIDDEN")
     library, _raw = validate_library(request["library"])
-    selected = validate_selection(library, request["selectedOptional"])
+    selected, _, _ = validate_assignment(library, request)
     return {"capability": "skills-library/v1", "valid": True, "revision": library["revision"], "digest": library["digest"],
             "skillCount": len(library["skills"]), "selectedOptional": list(selected)}

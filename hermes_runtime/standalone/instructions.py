@@ -314,7 +314,16 @@ def install_execution_instructions(agent) -> None:
     suffix = ""
     if owned:
         suffix = ("\n\n" if base else "") + BROWSER_WORKING_TABS_INSTRUCTIONS
-        if _native_workspace_enabled(managed_home()):
+        home = managed_home()
+        if getattr(agent, "_agentready_active_turn", None) is not None:
+            from agent.skill_library import library_scope
+            with library_scope(home) as state:
+                primary = state.require_readable().primary_skill
+                if primary:
+                    suffix += (f"\n\nYour primary professional skill is '{primary}'. "
+                               "Use its published instructions for relevant tasks. "
+                               "Profession-assigned skills are read-only.")
+        if _native_workspace_enabled(home):
             suffix += "\n\n" + NATIVE_WORKSPACE_INSTRUCTIONS
     agent._agentsee_execution_suffix = suffix
     agent.ephemeral_system_prompt = base + suffix

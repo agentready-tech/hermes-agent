@@ -171,7 +171,8 @@ async def test_panel_only_main_binds_each_profile_on_recovery(shared_homes, monk
 
 
 @pytest.mark.asyncio
-async def test_new_shared_employee_introduces_itself_once_before_panel_opens(shared_homes, monkeypatch):
+@pytest.mark.parametrize("cut", ["live", "lost-ack", "queued", "claimed", "answered", "terminal"])
+async def test_new_shared_employee_introduces_itself_once_before_panel_opens(shared_homes, monkeypatch, cut):
     import asyncio
     from contextlib import asynccontextmanager
     from types import SimpleNamespace
@@ -192,21 +193,35 @@ async def test_new_shared_employee_introduces_itself_once_before_panel_opens(sha
     root, homes = shared_homes
     home = homes['alpha']
     monkeypatch.setattr(hermes_state, 'DEFAULT_DB_PATH', hermes_state._IMPORT_DEFAULT_DB_PATH)
-    runner = GatewayRunner(GatewayConfig(multiplex_profiles=True, sessions_dir=root / 'sessions'))
-    runner._primary_profile_name = 'default'
-    runner.session_authorities = SessionAuthorities(root, multiplexed=True)
-    runner.session_runtime_descriptor = {'instance_id': 'shared-panel-fixture'}
-    authority = await _build_profile_authority(runner, 'alpha', home, register=False)
-    connection = AuthorityConnection(authority, SimpleNamespace(write=lambda _frame: True), {
-        'user_id': 'fixture-panel', 'provider': 'local', 'profile_id': str(home),
-        'instance_id': authority.instance_id, 'native_bootstrap': True})
+
+    async def start(instance):
+        runner = GatewayRunner(GatewayConfig(multiplex_profiles=True, sessions_dir=root / 'sessions'))
+        runner._primary_profile_name = 'default'
+        runner.session_authorities = SessionAuthorities(root, multiplexed=True)
+        runner.session_runtime_descriptor = {'instance_id': instance}
+        authority = await _build_profile_authority(runner, 'alpha', home, register=False)
+        connection = AuthorityConnection(authority, SimpleNamespace(write=lambda _frame: True), {
+            'user_id': 'fixture-panel', 'provider': 'local', 'profile_id': str(home),
+            'instance_id': authority.instance_id, 'native_bootstrap': True})
+        monkeypatch.setattr(runner, '_handle_message_with_agent', answer)
+        return runner, authority, connection
+
+    submitted = {}
+    calls = []
     endpoint = object()
     monkeypatch.setattr(gateway_runtime, 'discover_gateway_endpoint',
                         lambda _: SimpleNamespace(state='ready', endpoint=endpoint))
 
+    class ConnectionAborted(Exception):
+        """Stop the first connector after durable submit, before touch."""
+
     async def rpc(method, **params):
         response = await connection.dispatch({'id': 1, 'method': method, 'params': params})
         assert 'error' not in response, response
+        if method == 'prompt.submit':
+            submitted.update(params)
+            if cut == 'lost-ack' and authority.instance_id == 'first':
+                raise ConnectionAborted
         return response['result']
 
     @asynccontextmanager
@@ -217,6 +232,7 @@ async def test_new_shared_employee_introduces_itself_once_before_panel_opens(sha
     greeting = 'Hello, I can help you get started.'
 
     async def answer(event, _source, _route, _generation):
+        calls.append(event.text)
         assert get_hermes_home() == home
         assert 'your first turn' in event.text
         authority.db.append_message(HOME_SESSION_ID, 'user', event.text, display_kind=display_kind_for_event(event))
@@ -224,20 +240,67 @@ async def test_new_shared_employee_introduces_itself_once_before_panel_opens(sha
         return greeting
 
     monkeypatch.setattr(gateway_client, 'connect_gateway', connect)
-    monkeypatch.setattr(runner, '_handle_message_with_agent', answer)
+    runner, authority, connection = await start('first')
     panel = {'environment_id': 'env_fixture', 'introduction_locale': 'en'}
     try:
         with _profile_runtime_scope(home):
+            from hermes_state_runtime import claim_session_input, settle_session_input
+
+            marker = home / 'panel-introduction-admitted'
+            if cut == 'live':
+                await introduce_employee(home, panel)
+                await asyncio.wait_for(authority.sessions[HOME_SESSION_ID].task, timeout=5)
+                marker.unlink()
+            else:
+                # Quiesce before claim, then advance only to the desired durable boundary.
+                monkeypatch.setattr(authority, '_schedule', lambda ref: None)
+                if cut == 'lost-ack':
+                    with pytest.raises(ConnectionAborted):
+                        await introduce_employee(home, panel)
+                    assert not marker.exists()
+                else:
+                    await introduce_employee(home, panel)
+                    assert marker.exists()
+                pending = await MainChat(SimpleNamespace(rpc=rpc)).snapshot()
+                assert not pending["messages"]
+                assert len(pending["pending"]) == 1
+                if cut in ('claimed', 'answered', 'terminal'):
+                    row = claim_session_input(authority.db, epoch=authority.epoch, session_id=HOME_SESSION_ID)
+                    authority.db.append_message(HOME_SESSION_ID, 'user', submitted['text'], display_kind='hidden')
+                    if cut != 'claimed':
+                        authority.db.append_message(HOME_SESSION_ID, 'assistant', greeting)
+                    if cut == 'terminal':
+                        settle_session_input(authority.db, epoch=authority.epoch, admission_id=row['admission_id'],
+                                             generation=row['generation'], outcome='completed')
+                epoch = authority.epoch
+                await connection.close()
+                runner.session_store.close_all_db_handles()
+                runner, authority, connection = await start('second')
+                assert authority.epoch > epoch
+                live = authority.sessions[HOME_SESSION_ID]
+                verdict = await authority.recover_native_sessions([(HOME_SESSION_ID, live.source, None)])
+                unknown = cut in ('claimed', 'answered')
+                assert verdict[HOME_SESSION_ID] == ('unknown_execution' if unknown else 'ready')
+                if live.task:
+                    await asyncio.wait_for(live.task, timeout=5)
+
             await introduce_employee(home, panel)
-            await asyncio.wait_for(authority.sessions[HOME_SESSION_ID].task, timeout=5)
-            # Replay the same admission after losing the connector's local receipt.
-            (home / 'panel-introduction-admitted').unlink()
-            await introduce_employee(home, panel)
+            await rpc('session.resume', session_id=HOME_SESSION_ID)
+            await rpc('prompt.submit', **submitted)
+            if task := authority.sessions[HOME_SESSION_ID].task:
+                await asyncio.wait_for(task, timeout=5)
+            conflict = await connection.dispatch({'id': 2, 'method': 'prompt.submit',
+                                                  'params': {**submitted, 'text': 'Changed greeting'}})
+            assert 'admission_conflict' in str(conflict['error'])
             rows = list_session_admissions(authority.db, session_id=HOME_SESSION_ID, pending_only=False)
-            assert [(row['request_id'], row['outcome']) for row in rows] == [
-                ('agentsee-introduction:env_fixture', 'completed')]
+            assert len(rows) == 1 and rows[0]['request_id'] == 'agentsee-introduction:env_fixture'
+            assert rows[0]['status'] == ('unknown' if cut in ('claimed', 'answered') else 'terminal')
+            if rows[0]['status'] == 'terminal':
+                assert rows[0]['outcome'] == 'completed'
+            assert len(calls) == int(cut in ('live', 'queued', 'lost-ack'))
             snapshot = await MainChat(SimpleNamespace(rpc=rpc)).snapshot()
-            assert [(row['role'], row['text']) for row in snapshot['messages']] == [('assistant', greeting)]
+            expected = [] if cut == 'claimed' else [('assistant', greeting)]
+            assert [(row['role'], row['text']) for row in snapshot['messages']] == expected
     finally:
         await connection.close()
         runner.session_store.close_all_db_handles()

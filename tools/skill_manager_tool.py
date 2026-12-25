@@ -22,7 +22,9 @@ import hermes_yaml as yaml
 from hermes_constants import get_hermes_home
 from utils import atomic_write_text, is_truthy_value
 from hermes_cli.config import cfg_get
+from agent.skill_library import pin_library
 from agent.skill_utils import (
+    profession_write_error,
     extract_skill_description,
     is_skill_description_truncated_for_prompt,
     parse_frontmatter as _parse_frontmatter,
@@ -381,12 +383,20 @@ def _resolve_supporting_file(skill_dir: Path, file_path: str):
     return (None, _err(err)) if err else (target, None)
 
 
-def _system_skill_write_error(name: str, path: Optional[Path] = None):
+def _system_skill_write_error(name: str, path: Optional[Path] = None, *, content=None, recursive=False, file=False):
     """Reject before batch snapshots/rollback as well as every direct write handler."""
     from agent.skill_utils import get_system_skill_names, is_protected_system_skill_path
+    if isinstance(name, str) and (error := profession_write_error(name, content=content)):
+        return _err(error)
     if name in get_system_skill_names() or (path is not None and is_protected_system_skill_path(path)):
         return _err(f"Skill '{name}' is an centrally managed AgentSee skill and is read-only.")
     existing = _find_skill(name) if isinstance(name, str) else None
+    directories = [existing["path"]] if existing else []
+    if path is not None and (not file or path.name == "SKILL.md"):
+        directories.append(path.parent if file else path)
+    if isinstance(name, str) and (error := profession_write_error(
+            name, *directories, recursive=recursive, target=path if file else None)):
+        return _err(error)
     if existing and is_protected_system_skill_path(existing["path"]):
         return _err(f"Skill '{name}' is an centrally managed AgentSee skill and is read-only.")
     return None
@@ -399,7 +409,7 @@ def _locate_for_write(name: str, action: str, not_found_suffix: str = ""):
     if not existing:
         return None, _err(_skill_not_found_error(name, not_found_suffix))
     skill_dir = existing["path"]
-    if guard := _system_skill_write_error(name, skill_dir):
+    if guard := _system_skill_write_error(name, skill_dir, recursive=action == "delete"):
         return None, guard
     guard = _background_review_delete_guard(name, skill_dir) if action == "delete" else None
     return (None, guard) if guard else (skill_dir, None)
@@ -409,7 +419,7 @@ def _guarded_write(name: str, skill_dir: Path, target: Path, action: str, label:
                    content: str) -> Optional[dict[str, Any]]:
     """Read-before-write guard (existing targets only), atomic write, then the security scan;
     a blocked scan restores the original (or unlinks a new file). Error dict or None."""
-    if guard := _system_skill_write_error(name, target):
+    if guard := _system_skill_write_error(name, target, file=True, content=content if target.name == "SKILL.md" else None):
         return guard
     original = None
     if target.exists():
@@ -659,6 +669,8 @@ def _remove_file(name: str, file_path: str) -> dict[str, Any]:
         return _err(f"File '{file_path}' not found in skill '{name}'.", available_files=available or None)
     if read_guard := _background_review_read_before_write_guard(name, target, "remove_file", file_path):
         return read_guard
+    if guard := _system_skill_write_error(name, target, file=True):
+        return guard
     target.unlink()
     _rmdir_if_empty(target.parent, skill_dir)
     return {"success": True, "message": f"File '{file_path}' removed from skill '{name}'."}
@@ -782,6 +794,7 @@ def _record_success(action, name, result, *, file_path, absorbed_into, task_id,
             forget(name)
 
 
+@pin_library
 def skill_manage(
     action: str, name: str, content: str | None = None, category: str | None = None, file_path: str | None = None,
     file_content: str | None = None, old_string: str | None = None, new_string: str | None = None,
@@ -789,15 +802,19 @@ def skill_manage(
     session_id: str | None = None, operations=None) -> str:
     """Dispatch to the action handler -> JSON string. ``operations`` (atomic batch shape,
     see _skill_manage_batch) overrides the flat fields."""
-    targets = [(name, action, category)] if operations is None else [
-        (op.get("name") or name, op.get("action"), op.get("category"))
+    targets = [(name, action, category, content)] if operations is None else [
+        (op.get("name") or name, op.get("action"), op.get("category"), op.get("content"))
         for op in operations if isinstance(op, dict)] if isinstance(operations, list) else []
-    for target, target_action, target_category in targets:
+    for target, target_action, target_category, proposed in targets:
         if not isinstance(target, str):
             continue
+        if target_action == "create" and (invalid := _validate_name(target)):
+            return json.dumps(_err(invalid), ensure_ascii=False)
         destination = (_resolve_skill_dir(target, target_category)
                        if target_action == "create" and isinstance(target_category, (str, type(None))) else None)
-        if guard := _system_skill_write_error(target, destination):
+        # Batch rollback replaces the whole directory, including nested packages.
+        recursive = operations is not None or target_action == "delete"
+        if guard := _system_skill_write_error(target, destination, content=proposed, recursive=recursive):
             return json.dumps(guard, ensure_ascii=False)
     if operations is not None:
         return _skill_manage_batch(

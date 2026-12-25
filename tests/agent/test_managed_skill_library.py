@@ -26,7 +26,7 @@ def packet(skills, revision=1):
     return {"schema": 2, "revision": revision, "digest": hashlib.sha256(raw).hexdigest(), "skills": skills}
 
 
-def publish(home, skills, selected=(), revision=1):
+def publish(home, skills, selected=(), revision=1, **assignment):
     value = packet(skills, revision)
     _payload, raw = library.canonical_snapshot(skills)
     root = library.custody_root(home)
@@ -50,7 +50,7 @@ def publish(home, skills, selected=(), revision=1):
             Path(current).chmod(0o555)
     temporary = root / "next.json"
     temporary.write_text(json.dumps({"schema": 2, "revision": revision, "digest": value["digest"],
-                                     "selectedOptional": list(selected)}))
+                                     "selectedOptional": list(selected), **assignment}))
     temporary.chmod(0o444)
     temporary.replace(root / "current.json")
     # Worker transport mirror shares the existing personal-skills mount without joining its index.
@@ -223,7 +223,8 @@ def test_corrupt_current_never_falls_back_to_image_or_claims_empty(home):
     current.chmod(0o644)
     current.write_text("{}")
     current.chmod(0o444)
-    assert get_system_skill_names() == set()
+    with pytest.raises(library.SkillLibraryError):
+        get_system_skill_names()
     assert library.load_library(home).status == "invalid"
     with pytest.raises(SkillReadError):
         system_inventory()
@@ -265,6 +266,12 @@ def test_settings_validator_uses_panel_environment_without_mail_store(home, monk
     request = {"operation": "skills_validate", "environmentId": "env_" + "1" * 32,
                "library": packet([skill()]), "selectedOptional": []}
     assert response(home, request)["value"]["valid"] is True
+    request.update(library=packet([skill("aux", "optional"), skill("lead", "optional")]),
+                   selectedOptional=["aux", "lead"], **profession("lead"))
+    assert response(home, request)["value"]["selectedOptional"] == ["aux", "lead"]
+    assert response(home, {**request, "primarySkill": "aux"}) == {"ok": False, "error": "INVALID_SKILLS_ASSIGNMENT"}
+    assert response(home, {k: v for k, v in request.items() if k != "primarySkill"}) == {
+        "ok": False, "error": "INVALID_SKILLS_ASSIGNMENT"}
     request["environmentId"] = "env_" + "2" * 32
     assert response(home, request) == {"ok": False, "error": "FORBIDDEN"}
 
@@ -414,3 +421,281 @@ def test_unknown_legacy_manifest_is_not_proof_of_bundled_ownership(home):
     (home / "skills" / ".bundled_manifest").write_text("legacy-example\n")
     publish(home, [])
     assert "Preserved unknown" in viewed("legacy-example")["content"]
+
+
+def profession(*names):
+    return {"professionSkills": sorted(names), "primarySkill": names[0]}
+
+
+@pytest.mark.parametrize("fields", [
+    {"primarySkill": "lead"}, {"professionSkills": ["lead"]}, profession("lead", "lead"),
+    {"primarySkill": None, "professionSkills": ["lead"]}, profession("other"),
+    {"primarySkill": "lead", "professionSkills": None}, profession("lead", "other"),
+    {"primarySkill": "lead", "professionSkills": ["lead", "extra"]},
+    {"primarySkill": "lead", "professionSkills": ["extra"]}, profession("Lead"),
+    {**profession("lead"), "extra": 1}, profession("required-example"),
+])
+def test_bad_assignment_freezes_skill_operations(home, fields):
+    from agent.prompt_builder import build_skills_system_prompt
+    from agent.skill_commands import get_skill_commands, build_preloaded_skills_prompt
+    from tools.skills_tool import skills_list
+    from tools.skill_manager_tool import skill_manage
+    from tools.skill_usage import archive_skill
+
+    path = own_skill(home / "skills", "mine", "Local.")
+    publish(home, [skill(), *(skill(n, "optional") for n in ("lead", "extra", "other"))],
+            ["extra", "lead"], **fields)
+    assert library.load_library().status == "invalid"
+    for result in (viewed("mine"), json.loads(skills_list()), json.loads(skill_manage("delete", "mine"))):
+        assert "INVALID_SKILLS" in result["error"]
+    for operation in (build_skills_system_prompt, get_skill_commands, lambda: build_preloaded_skills_prompt(["mine"])):
+        with pytest.raises(library.SkillLibraryError):
+            operation()
+    assert not archive_skill("mine")[0] and path.exists()
+
+
+def test_profession_turnover_across_all_loaders(home, tmp_path):
+    from agent.prompt_builder import build_skills_system_prompt
+    from cron.scheduler_prompt import _load_cron_skill_parts
+    from agent.skill_commands import (get_skill_commands, build_skill_invocation_message,
+                                      build_preloaded_skills_prompt, build_auto_load_prompt)
+    from hermes_runtime.skill_inventory import personal_inventory
+    from tools.skills_tool import skills_list, skill_view
+    from tools.skill_manager_tool import apply_skill_pending
+
+    names = ["aux-one", "aux-two", "lead-one", "lead-two", "personal"]
+    rows = [skill(n, "optional", "Published " + n) for n in names]
+    for row in rows:
+        row["files"].append({"path": "references/info.md", "content": "Published resource"})
+    local = {}
+
+    def add(name):
+        md = own_skill(home / "skills", name, "Local " + name)
+        md.write_text(md.read_text().replace("Use the shared procedure.", "Local description " + name))
+        (md.parent / "references").mkdir()
+        (md.parent / "references/info.md").write_text("Local resource")
+        local[md] = md.read_bytes()
+
+    def check(name):
+        assert "Local description " + name not in build_skills_system_prompt()
+        assert name in build_skills_system_prompt()
+        matches = [s for s in json.loads(skills_list())["skills"] if s["name"] == name]
+        assert len(matches) == 1 and matches[0]["description"] == "Use the shared procedure."
+        assert get_skill_commands()["/" + name]["description"] == "Use the shared procedure."
+        for text in ("\n".join(_load_cron_skill_parts({}, [name])), viewed(name)["content"], build_skill_invocation_message("/" + name),
+                     build_preloaded_skills_prompt([name])[0],
+                     build_auto_load_prompt(user_config={"skills": {"auto_load": [name]}})[0]):
+            assert "Published " + name in text and "Local " + name not in text
+        assert json.loads(skill_view(name, file_path="references/info.md"))["content"] == "Published resource"
+        assert next(s for s in personal_inventory(home)["skills"] if s["name"] == name)["shadowed"]
+
+    for name in ("lead-one", "aux-one", "personal"):
+        add(name)
+    assert "Local description" in get_skill_commands()["/lead-one"]["description"]
+    publish(home, rows, names, **profession("lead-one", "aux-one"))
+    check("lead-one")
+    check("aux-one")
+    assert "Local personal" in viewed("personal")["content"]
+    for name in ("lead-two", "aux-two"):
+        add(name)
+    publish(home, rows, names, 2, **profession("lead-two", "aux-two", "personal"))
+    for name in ("lead-two", "aux-two", "personal"):
+        check(name)
+    assert "Local lead-one" in build_skill_invocation_message("/lead-one")
+    other = tmp_path / "neighbor"
+    other.mkdir()
+    own_skill(other / "skills", "lead-two", "Neighbor text")
+    publish(other, rows, names)
+    token = set_hermes_home_override(other)
+    try:
+        assert "Neighbor text" in build_skill_invocation_message("/lead-two")
+    finally:
+        reset_hermes_home_override(token)
+    publish(home, rows, names, 3, **profession("lead-two", "aux-two"))
+    assert "Local personal" in build_skill_invocation_message("/personal")
+    publish(home, rows, names[2:], 4, **profession("lead-two"))
+    assert "Local aux-two" in viewed("aux-two")["content"]
+    assert all(md.read_bytes() == original for md, original in local.items())
+    assert json.loads(apply_skill_pending(dict(action="delete", name="aux-two")))["success"]
+
+
+@pytest.mark.parametrize("source", ["project", "external", "create_dir", "local"])
+def test_protected_aliases_and_disabled(home, monkeypatch, source):
+    from agent import skill_utils, skill_commands
+    from tools.skills_tool import skill_view
+    root = home / ("skills" if source == "local" else source)
+    if source != "local":
+        getter = {"project": "get_project_skills_dirs", "external": "get_external_skills_dirs",
+                  "create_dir": "get_skill_create_dir"}[source]
+        monkeypatch.setattr(skill_utils, getter, lambda: root if source == "create_dir" else [root])
+    monkeypatch.setattr(skill_utils, "_skills_cfg", lambda: {"disabled": ["required-example", "alias"]})
+    row = skill("required-example", "optional", "Official")
+    row["files"].append({"path": "references/help.md", "content": "Official help"})
+    md = own_skill(root / "cat", "required-example", "Hidden")
+    md.parent.rename(root / "cat/alias")
+    (root / "shortcut").symlink_to(root / "cat/alias")
+    (root / "flat.md").write_text((root / "cat/alias/SKILL.md").read_text())
+    publish(home, [row], ["required-example"], **profession("required-example"))
+    for name in ("required-example", "cat/alias", "alias", "shortcut", "flat"):
+        assert "Official" in viewed(name)["content"]
+        assert json.loads(skill_view(name, "references/help.md"))["content"] == "Official help"
+        assert "Official" in skill_commands.build_preloaded_skills_prompt([name])[0]
+    assert "/required-example" in skill_commands.get_skill_commands()
+    publish(home, [row], [], 2)
+    assert "disabled" in viewed("required-example")["error"]
+
+
+def test_system_rank_and_duplicate_rejection(home):
+    from agent.skill_utils import pick_skill_candidate, TIER_PROFESSION, TIER_SYSTEM
+    assert pick_skill_candidate([(TIER_PROFESSION, "p", (), ""), (TIER_SYSTEM, "s", (), "")])[0] == 1
+    with pytest.raises(library.SkillLibraryError):
+        packet([skill(), skill("required-example", "optional")])
+
+
+def test_mutations_include_aliases_and_replay_under_current_assignment(home):
+    from tools.skill_manager_tool import skill_manage, apply_skill_pending
+    from tools.skill_usage import archive_skill, restore_skill, _relocate
+
+    root = home / "skills"
+    path = own_skill(root / "area", "alias", "Original")
+    path.write_text(path.read_text().replace("name: alias", "name: protected"))
+    (path.parent / "references").mkdir()
+    (path.parent / "references/info.md").write_text("Local")
+    rows = [skill("protected", "optional"), skill("second", "optional")]
+    publish(home, rows, ["protected", "second"], **profession("second"))
+    pending = dict(action="patch", name="alias", old_string="Original", new_string="Edited")
+    _, release = publish(home, rows, ["protected", "second"], 2, **profession("protected", "second"))
+
+    def hashes():
+        return {p: hashlib.sha256(p.read_bytes()).digest() for base in (release, path.parent)
+                for p in base.rglob("*") if p.is_file()}
+
+    before = hashes()
+    refusal = "назначен профессией"
+    for name in ("protected", "second", "alias", "area/alias"):
+        for action in ("create", "edit", "patch", "delete", "write_file", "remove_file"):
+            if action == "create" and "/" in name:
+                continue  # create takes a bare name, category is a separate argument
+            result = json.loads(skill_manage(action, name, file_path="references/info.md", file_content="changed"))
+            assert refusal in result["error"]
+    assert refusal in json.loads(apply_skill_pending(pending))["error"]
+    assert refusal in archive_skill("alias")[1]
+    assert refusal in restore_skill("protected")[1]
+    assert refusal in _relocate(path.parent, root / "new", "alias", "archive")[1]
+    assert refusal in _relocate(path.parent, root / "new", "alias", "restore")[1]
+    assert refusal in _relocate(root / "area", root / "moved", "area", "archive")[1]
+    assert hashes() == before
+
+    def mutate(action, **args):
+        return json.loads(apply_skill_pending(dict(action=action, name="mine", **args)))
+
+    text = skill("mine", body="My notes")["files"][0]["content"]
+    assert refusal in mutate("create", content=path.read_text())["error"]
+    assert mutate("create", content=text)["success"]
+    assert mutate("edit", content=text + "Edited")["success"]
+    assert refusal in mutate("edit", content=path.read_text())["error"]
+    assert refusal in mutate("write_file", file_path="SKILL.md", file_content=path.read_text())["error"]
+    assert refusal in mutate("patch", old_string="name: mine", new_string="name: protected")["error"]
+    batch = [dict(action="patch", name="mine", content=text), pending]
+    assert refusal in mutate("batch", operations=batch)["error"]
+    assert (root / "mine/SKILL.md").read_text().endswith("Edited")
+    assert hashes() == before
+    publish(home, rows, ["protected", "second"], 3)
+    assert json.loads(apply_skill_pending(pending))["success"]
+    assert "Edited" in path.read_text()
+
+
+def test_loaded_tool_result_refreshes_without_history_write(home):
+    from hermes_runtime.adapters.turn_instructions import snapshot_loaded_skills, refreshed_skill_content
+    own_skill(home / "skills", "future", "Old copy")
+    original = json.dumps(viewed("future"))
+    messages = [{"role": "assistant", "tool_calls": [{"id": "call", "function": {
+        "name": "skill_view", "arguments": json.dumps({"name": "future"})}}]},
+        {"role": "tool", "tool_call_id": "call", "content": original}]
+    publish(home, [skill("future", "optional", "New copy")], ["future"], **profession("future"))
+    assert not snapshot_loaded_skills(SimpleNamespace(), messages, "task")
+    updates = snapshot_loaded_skills(SimpleNamespace(_agentready_active_turn=object()), messages, "task")
+    assert "New copy" in refreshed_skill_content(updates, messages[-1])
+    assert messages[-1]["content"] == original and "Old copy" in original
+
+
+def test_unavailable_snapshot_cannot_serve_cached_commands_or_mutate(home):
+    from agent.skill_commands import get_skill_commands
+    from tools.skill_manager_tool import skill_manage
+
+    path = own_skill(home / "skills", "mine", "Original")
+    publish(home, [skill("mine", "optional")], ["mine"], **profession("mine"))
+    assert "/mine" in get_skill_commands()
+    (library.custody_root() / "current.json").unlink()
+    assert library.load_library().status == "unavailable"
+    with pytest.raises(library.SkillLibraryError):
+        get_skill_commands()
+    assert "UNAVAILABLE" in viewed("mine")["error"]
+    assert "UNAVAILABLE" in json.loads(skill_manage("delete", "mine"))["error"]
+    assert path.exists()
+
+
+def test_user_edit_remains_available_for_shadowed_own(home):
+    from hermes_runtime.skill_inventory import personal_content
+    from hermes_runtime.skill_edit import personal_update
+
+    path = own_skill(home / "skills", "mine", "Original")
+    publish(home, [skill("mine", "optional")], ["mine"], **profession("mine"))
+    original = personal_content(home, "mine")
+    personal_update(home, {"name": "mine", "content": original["content"].replace("Original", "User edit"),
+                           "expectedSha256": original["sha256"]})
+    assert "User edit" in path.read_text()
+    assert "Shared procedure" in viewed("mine")["content"]
+
+
+@pytest.mark.parametrize("action", ["write_file", "patch", "remove_file"])
+def test_hidden_package_resource_cannot_be_changed_through_parent(home, action):
+    from tools.skill_manager_tool import apply_skill_pending
+    from tools.skills_tool import skill_view
+
+    parent = own_skill(home / "skills", "mine", "My procedure").parent
+    hidden = own_skill(parent / "area", "assigned", "Local procedure").parent
+    (hidden / "references").mkdir()
+    resource = hidden / "references/info.md"
+    resource.write_text("Original")
+    (parent / "references").symlink_to(hidden / "references")
+    publish(home, [skill("assigned", "optional")], ["assigned"], **profession("assigned"))
+    path = "references/info.md"
+    assert "error" in json.loads(skill_view("mine", path))
+    change = {"write_file": {"file_content": "Changed"}, "remove_file": {},
+              "patch": {"old_string": "Original", "new_string": "Changed"}}[action]
+    result = json.loads(apply_skill_pending(dict(action=action, name="mine", file_path=path, **change)))
+    assert "назначен профессией" in result.get("error", "")
+    assert resource.read_text() == "Original"
+
+
+@pytest.mark.parametrize("variant", ["cr", "bom"])
+def test_resulting_frontmatter_matches_on_disk_reader(home, variant):
+    from tools.skill_manager_tool import apply_skill_pending
+
+    md = own_skill(home / "skills", "mine", "My procedure")
+    original = md.read_bytes()
+    publish(home, [skill("assigned", "optional")], ["assigned"], **profession("assigned"))
+    content = skill("assigned")["files"][0]["content"]
+    payload = content.replace("\n", "\r") if variant == "cr" else "\ufeff\ufeff" + content
+    result = json.loads(apply_skill_pending(dict(action="write_file", name="mine", file_path="SKILL.md",
+                                                file_content=payload)))
+    assert "назначен профессией" in result.get("error", "")
+    assert md.read_bytes() == original
+
+
+def test_batch_rollback_never_replaces_a_nested_assigned_copy(home):
+    from tools.skill_manager_tool import apply_skill_pending
+
+    parent = own_skill(home / "skills", "mine", "My procedure").parent
+    hidden = own_skill(parent / "area", "assigned", "Local procedure")
+    resource = hidden.parent / "notes.md"
+    resource.symlink_to("SKILL.md")
+    publish(home, [skill("assigned", "optional")], ["assigned"], **profession("assigned"))
+    result = json.loads(apply_skill_pending(dict(action="batch", name="mine", operations=[
+        dict(action="patch", old_string="My procedure", new_string="Changed"),
+        dict(action="patch", old_string="name: mine", new_string="name: assigned"),
+    ])))
+    assert "назначен профессией" in result["error"]
+    assert resource.is_symlink()
+    assert "My procedure" in (parent / "SKILL.md").read_text()

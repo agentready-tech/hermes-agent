@@ -21,6 +21,7 @@ def _fresh_cache(monkeypatch, tmp_path):
     """Isolate every test: clear the module cache and point the scan at
     an empty external-dirs list + a tmp skills root."""
     st._SKILLS_CACHE.clear()
+    monkeypatch.setattr("agent.skill_utils.get_system_skills_dir", lambda: tmp_path / "empty-bootstrap")
     monkeypatch.setattr(st, "_skills_dir", lambda: tmp_path / "skills")
     monkeypatch.setattr(
         "agent.skill_utils.get_external_skills_dirs", list

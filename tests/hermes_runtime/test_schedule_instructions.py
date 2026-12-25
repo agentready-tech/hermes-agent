@@ -182,3 +182,60 @@ def test_main_browser_and_workspace_policy_with_an_existing_prompt(runtime):
             assert db.get_session(HOME_SESSION_ID)["system_prompt"] == saved
     finally:
         agent.close()
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("restart", [False, True])
+def test_primary_and_index_refresh_at_main_admission(runtime, monkeypatch, restart):
+    import os
+    from agent import skill_library
+    from hermes_runtime.sessions import HOME_SESSION_ID
+    from tests.agent.test_managed_skill_library import own_skill, profession, publish, skill
+    from tests.hermes_runtime.test_delegation_instructions import _agent as make_agent
+
+    home, db, seen = runtime
+    monkeypatch.setattr(skill_library, "_CUSTODIAN_UID", os.getuid())
+    (home / "config.yaml").write_text((home / "config.yaml").read_text() + "skills:\n  auto_load: [future]\n")
+    soul = home / "SOUL.md"
+    soul.write_text("Preserved identity")
+    md = own_skill(home / "skills", "future", "Private procedure")
+    md.write_text(md.read_text().replace("Use the shared procedure.", "Private description"))
+    names = ["current", "future"]
+    rows = [skill(n, "optional", "Published " + n) for n in names]
+    publish(home, rows, names, **profession("current"))
+
+    def start(sid):
+        return make_agent(db, sid, enabled_toolsets=["terminal", "skills"], skip_context_files=False)
+
+    agent = start(HOME_SESSION_ID)
+    try:
+        isolated = start("isolated-session")
+        try:
+            isolated.run_conversation("Independent task")
+            assert "primary professional skill" not in seen[-1]["messages"][0]["content"]
+        finally:
+            isolated.close()
+        agent.run_conversation("Introduce yourself")
+        first = seen[-1]["messages"][0]["content"]
+        assert "primary professional skill is 'current'" in first
+        assert "Private description" in first and "Private procedure" in first
+        assert "primary professional skill" not in db.get_session(HOME_SESSION_ID)["system_prompt"]
+        if restart:
+            agent.close()
+            agent = start(HOME_SESSION_ID)
+        for turn, (primary, other) in enumerate((("future", "current"), ("current", "future")), 2):
+            publish(home, rows, names, turn, **profession(primary, other))
+            agent.run_conversation("Next task", conversation_history=db.get_messages_as_conversation(HOME_SESSION_ID))
+            prompt = seen[-1]["messages"][0]["content"]
+            assert prompt.count("primary professional skill") == 1
+            assert f"primary professional skill is '{primary}'" in prompt
+            assert "Private description" not in prompt and "Private procedure" not in prompt
+            assert "Published future" in prompt
+        publish(home, rows, names, 4)
+        agent.run_conversation("Continue")
+        assert "primary professional skill" not in seen[-1]["messages"][0]["content"]
+        assert soul.read_text() == "Preserved identity"
+    finally:
+        agent.close()
+        for directory, _, _ in os.walk(home):
+            os.chmod(directory, 0o755)
