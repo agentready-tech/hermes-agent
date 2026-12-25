@@ -392,13 +392,10 @@ def _system_skill_write_error(name: str, path: Optional[Path] = None, *, content
         return _err(f"Skill '{name}' is an centrally managed AgentSee skill and is read-only.")
     existing = _find_skill(name) if isinstance(name, str) else None
     directories = [existing["path"]] if existing else []
-    if path is not None:
-        if file:
-            directories.extend(p.parent for p in (path, path.resolve())
-                               if p.name == "SKILL.md" or (p.parent / "SKILL.md").is_file())
-        else:
-            directories.append(path)
-    if isinstance(name, str) and (error := profession_write_error(name, *directories, recursive=recursive)):
+    if path is not None and (not file or path.name == "SKILL.md"):
+        directories.append(path.parent if file else path)
+    if isinstance(name, str) and (error := profession_write_error(
+            name, *directories, recursive=recursive, target=path if file else None)):
         return _err(error)
     if existing and is_protected_system_skill_path(existing["path"]):
         return _err(f"Skill '{name}' is an centrally managed AgentSee skill and is read-only.")
@@ -815,7 +812,9 @@ def skill_manage(
             return json.dumps(_err(invalid), ensure_ascii=False)
         destination = (_resolve_skill_dir(target, target_category)
                        if target_action == "create" and isinstance(target_category, (str, type(None))) else None)
-        if guard := _system_skill_write_error(target, destination, content=proposed, recursive=target_action == "delete"):
+        # Batch rollback replaces the whole directory, including nested packages.
+        recursive = operations is not None or target_action == "delete"
+        if guard := _system_skill_write_error(target, destination, content=proposed, recursive=recursive):
             return json.dumps(guard, ensure_ascii=False)
     if operations is not None:
         return _skill_manage_batch(

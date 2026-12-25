@@ -548,7 +548,7 @@ def profession_identity(path: Path, protected: tuple[str, ...], *, flat: bool = 
 
 
 def profession_write_error(name: str, *directories: Path, content: str | None = None,
-                           recursive: bool = False) -> str | None:
+                           recursive: bool = False, target: Path | None = None) -> str | None:
     """Called under the mutation's read lease, including approval replay."""
     state = current_library()
     if state.status in {"invalid", "unavailable"}:
@@ -559,9 +559,14 @@ def profession_write_error(name: str, *directories: Path, content: str | None = 
     refusal = "Навык назначен профессией, доступен только для чтения"
     if Path(name).name in protected:
         return refusal
-    if isinstance(content, str) and parse_frontmatter(content)[0].get("name") in protected:
-        return refusal
+    if isinstance(content, str):
+        # Match read_text(encoding="utf-8-sig") and universal newlines before parsing.
+        text = content.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+        if parse_frontmatter(text)[0].get("name") in protected:
+            return refusal
     try:
+        if target is not None and profession_identity(target, protected, flat=False):
+            return refusal
         for directory in directories:
             if (directory.name in protected or directory.resolve().name in protected
                     or profession_identity(directory / "SKILL.md", protected)):

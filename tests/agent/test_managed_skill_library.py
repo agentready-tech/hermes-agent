@@ -266,6 +266,12 @@ def test_settings_validator_uses_panel_environment_without_mail_store(home, monk
     request = {"operation": "skills_validate", "environmentId": "env_" + "1" * 32,
                "library": packet([skill()]), "selectedOptional": []}
     assert response(home, request)["value"]["valid"] is True
+    request.update(library=packet([skill("aux", "optional"), skill("lead", "optional")]),
+                   selectedOptional=["aux", "lead"], **profession("lead"))
+    assert response(home, request)["value"]["selectedOptional"] == ["aux", "lead"]
+    assert response(home, {**request, "primarySkill": "aux"}) == {"ok": False, "error": "INVALID_SKILLS_ASSIGNMENT"}
+    assert response(home, {k: v for k, v in request.items() if k != "primarySkill"}) == {
+        "ok": False, "error": "INVALID_SKILLS_ASSIGNMENT"}
     request["environmentId"] = "env_" + "2" * 32
     assert response(home, request) == {"ok": False, "error": "FORBIDDEN"}
 
@@ -614,3 +620,56 @@ def test_user_edit_remains_available_for_shadowed_own(home):
                            "expectedSha256": original["sha256"]})
     assert "User edit" in path.read_text()
     assert "Shared procedure" in viewed("mine")["content"]
+
+
+@pytest.mark.parametrize("action", ["write_file", "patch", "remove_file"])
+def test_hidden_package_resource_cannot_be_changed_through_parent(home, action):
+    from tools.skill_manager_tool import apply_skill_pending
+    from tools.skills_tool import skill_view
+
+    parent = own_skill(home / "skills", "mine", "My procedure").parent
+    hidden = own_skill(parent / "area", "assigned", "Local procedure").parent
+    (hidden / "references").mkdir()
+    resource = hidden / "references/info.md"
+    resource.write_text("Original")
+    (parent / "references").symlink_to(hidden / "references")
+    publish(home, [skill("assigned", "optional")], ["assigned"], **profession("assigned"))
+    path = "references/info.md"
+    assert "error" in json.loads(skill_view("mine", path))
+    change = {"write_file": {"file_content": "Changed"}, "remove_file": {},
+              "patch": {"old_string": "Original", "new_string": "Changed"}}[action]
+    result = json.loads(apply_skill_pending(dict(action=action, name="mine", file_path=path, **change)))
+    assert "назначен профессией" in result.get("error", "")
+    assert resource.read_text() == "Original"
+
+
+@pytest.mark.parametrize("variant", ["cr", "bom"])
+def test_resulting_frontmatter_matches_on_disk_reader(home, variant):
+    from tools.skill_manager_tool import apply_skill_pending
+
+    md = own_skill(home / "skills", "mine", "My procedure")
+    original = md.read_bytes()
+    publish(home, [skill("assigned", "optional")], ["assigned"], **profession("assigned"))
+    content = skill("assigned")["files"][0]["content"]
+    payload = content.replace("\n", "\r") if variant == "cr" else "\ufeff\ufeff" + content
+    result = json.loads(apply_skill_pending(dict(action="write_file", name="mine", file_path="SKILL.md",
+                                                file_content=payload)))
+    assert "назначен профессией" in result.get("error", "")
+    assert md.read_bytes() == original
+
+
+def test_batch_rollback_never_replaces_a_nested_assigned_copy(home):
+    from tools.skill_manager_tool import apply_skill_pending
+
+    parent = own_skill(home / "skills", "mine", "My procedure").parent
+    hidden = own_skill(parent / "area", "assigned", "Local procedure")
+    resource = hidden.parent / "notes.md"
+    resource.symlink_to("SKILL.md")
+    publish(home, [skill("assigned", "optional")], ["assigned"], **profession("assigned"))
+    result = json.loads(apply_skill_pending(dict(action="batch", name="mine", operations=[
+        dict(action="patch", old_string="My procedure", new_string="Changed"),
+        dict(action="patch", old_string="name: mine", new_string="name: assigned"),
+    ])))
+    assert "назначен профессией" in result["error"]
+    assert resource.is_symlink()
+    assert "My procedure" in (parent / "SKILL.md").read_text()
