@@ -55,6 +55,8 @@ def hermes_home(monkeypatch):
 
     monkeypatch.setattr(_st, "HERMES_HOME", home, raising=False)
     monkeypatch.setattr(_st, "SKILLS_DIR", home / "skills", raising=False)
+    # Count only fixture skills, independent of the image bootstrap set.
+    monkeypatch.setattr("agent.skill_utils.get_system_skills_dir", lambda: home / "empty-bootstrap")
     # Reset the in-process slash-command cache so each test starts from zero.
     monkeypatch.setattr(_sc, "_skill_commands_by_key", {}, raising=False)
 

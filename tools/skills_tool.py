@@ -13,7 +13,7 @@ from contextlib import contextmanager, suppress
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Dict, List, Optional, Tuple
 
-from agent.skill_library import package_metadata, pin_library
+from agent.skill_library import current_library, package_metadata, pin_library
 from hermes_constants import get_hermes_home
 from tools.registry import registry, tool_error
 from hermes_cli.config import cfg_get
@@ -61,9 +61,8 @@ def _skills_scan_signature(dirs_to_scan, disabled) -> tuple:
                     if entry.is_dir(follow_symlinks=False):
                         m = max(m, entry.stat(follow_symlinks=False).st_mtime)
         sig.append((str(d), m))
-    from agent.skill_library import current_library
     state = current_library()
-    managed = (state.revision, state.digest, tuple(str(p) for root in dirs_to_scan
+    managed = (state.assignment, tuple(str(p) for root in dirs_to_scan
                for p in _skill_utils.iter_skill_index_files(root, "SKILL.md"))) if state.status == "published" else None
     return (tuple(sig), frozenset(disabled), platform, managed)
 
@@ -209,6 +208,7 @@ def _skill_search_dirs() -> tuple[list[tuple[int, Path]], Path]:
     return roots, active_skills_dir
 
 
+@pin_library
 def _skill_catalog(*, skip_disabled: bool = False, include_hidden: bool = False) -> list[dict[str, Any]]:
     """Every scanned skill resolved by ``agent.skill_utils.resolve_skill_catalog`` (status /
     load_name / tier / path), visible ones only unless *include_hidden*; cached per session.
@@ -233,7 +233,7 @@ def _skill_catalog(*, skip_disabled: bool = False, include_hidden: bool = False)
             if any(part in _EXCLUDED_SKILL_DIRS for part in skill_md.parts):
                 continue
             try:
-                frontmatter, body = _parse_frontmatter(_read_skill_text(skill_md)[:4000])
+                frontmatter, body = _parse_frontmatter(_read_skill_text(skill_md))
                 description = frontmatter.get("description", "")
                 if not description:  # first non-heading body line (a null value stays null)
                     description = next((ln for ln in map(str.strip, body.strip().split("\n"))
@@ -541,6 +541,14 @@ def _locate_skill(name: str, local_category_name: Optional[str], roots):
             hint="Pass the exact relative path instead of the bare name, or rename one of the "
             "colliding skills so each name is unique."), None, None
     skill_dir, skill_md = candidates[0] if candidates else (None, None)
+    from agent.skill_utils import TIER_SYSTEM, profession_identity
+    state = current_library().require_readable()
+    if state.profession_skills and (skill_md is None or tier_of.get(_owning_search_dir(skill_md, all_dirs)) != TIER_SYSTEM):
+        assigned = name if name in state.profession_skills else (
+            profession_identity(skill_md, state.profession_skills) if skill_md else None)
+        if assigned:
+            directory = state.root / "optional" / assigned
+            return None, directory, directory / "SKILL.md"
     # Quarantine gate: a project-tier skill with a dangerous scan verdict must not
     # load even by explicit name (same chokepoint the index and skills_list use).
     if skill_md is not None and tier_of.get(_owning_search_dir(skill_md, all_dirs)) == TIER_PROJECT:
@@ -592,6 +600,7 @@ def skill_view(
     skills. ``preprocess`` applies the configured SKILL.md template / inline shell rendering;
     slash/preload callers render the message themselves."""
     try:
+        state = current_library().require_readable()
         # Validate before the ':' dispatch so a Windows drive path (C:\skills\foo) can't be
         # reinterpreted as a plugin namespace.
         if lookup_error := _skill_lookup_path_error(name):
@@ -623,10 +632,16 @@ def skill_view(
         # duplicate's row) — whatever alias reached it; an unrelated copy at that path elsewhere is not.
         rel = _owned_relative(skill_dir, skill_md, all_dirs)
         from agent.skill_utils import is_system_skill_path
-        if not is_system_skill_path(skill_md) and _is_skill_disabled(resolved_name, rel) and (_is_skill_disabled(resolved_name) or any(
+        if resolved_name not in state.profession_skills and not is_system_skill_path(skill_md) and _is_skill_disabled(resolved_name, rel) and (_is_skill_disabled(resolved_name) or any(
                 e["path"] == skill_md and e["load_name"] == rel for e in _skill_catalog(skip_disabled=True, include_hidden=True))):
             return _fail(f"Skill '{resolved_name}' is disabled. Enable it with `hermes skills` or inspect the files directly on disk.")
         if file_path and skill_dir:
+            if state.profession_skills and resolved_name not in state.profession_skills:
+                from agent.skill_utils import profession_identity
+                from tools.path_security import validate_within_dir
+                target = skill_dir / file_path
+                if not validate_within_dir(target, skill_dir) and profession_identity(target, state.profession_skills, flat=False):
+                    return _fail("Open the profession skill directly to read its published resources.")
             return _serve_skill_file(
                 skill_dir, file_path, name, list_available=True, mark_read=not read_only,
                 hint="Use a relative path within the skill directory")

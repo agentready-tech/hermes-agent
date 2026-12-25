@@ -5,7 +5,7 @@ FROM docker:28.5.1-dind@sha256:ea9d20492ca1caaaba78e68453433895d256173c79281756e
 FROM ${HERMES_SOURCE_IMAGE}
 ARG HERMES_GIT_SHA
 ARG AGENTSEE_RELEASE_VERSION
-ARG AGENTSEE_RUNTIME_CAPABILITIES=auxiliary-gateway-v1,workspace-inbox-v1,subscriptions-v1,agent-sandbox-v1
+ARG AGENTSEE_RUNTIME_CAPABILITIES=auxiliary-gateway-v1,workspace-inbox-v1,subscriptions-v1,agent-sandbox-v1,profession-primary-v1
 USER root
 WORKDIR /opt/hermes
 RUN /opt/hermes/.venv/bin/python deploy/kubernetes/release_source.py verify /opt/hermes

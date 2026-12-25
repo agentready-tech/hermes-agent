@@ -278,7 +278,7 @@ def get_disabled_skill_names(platform: str | None = None) -> set[str]:
     platform_disabled = (skills_cfg.get("platform_disabled") or {}).get(resolved_platform) if resolved_platform else None
     if platform_disabled is not None:
         disabled |= _normalize_string_set(platform_disabled)
-    return disabled - ESSENTIAL_SKILLS - get_system_skill_names()
+    return disabled.difference(ESSENTIAL_SKILLS, get_system_skill_names(), current_library().profession_skills)
 
 
 def parse_config_string_list(value) -> list[str]:
@@ -386,10 +386,11 @@ def display_skill_create_dir() -> str:
     return create_dir.as_posix() + "/"
 
 
-# Cross-directory precedence, lowest tier wins: image-owned AgentSee > trusted project > local profile > skills.create_dir >
-# skills.external_dirs. Inside ONE tier two different skills sharing a name stay ambiguous — refused,
+# Lowest tier wins: system > profession > project > local > create_dir > external > optional > builtin.
+# Inside ONE tier two different skills sharing a name stay ambiguous — refused,
 # never guessed (59da8ec4e) — while identical copies under one root resolve to the shallowest.
-TIER_SYSTEM = -1
+TIER_SYSTEM = -2
+TIER_PROFESSION = -1
 TIER_OPTIONAL = 4
 TIER_BUILTIN = 5
 TIER_PROJECT, TIER_LOCAL, TIER_CREATE_DIR, TIER_EXTERNAL = range(4)
@@ -407,7 +408,7 @@ def get_system_skills_dir() -> Path:
 
 def get_system_skill_roots() -> list[Path]:
     """Backend set is complete; the image asset only bootstraps an unprojected profile."""
-    state = current_library()
+    state = current_library().require_readable()
     return [get_system_skills_dir()] if state.status == "bootstrap" else state.system_roots()
 
 
@@ -447,14 +448,17 @@ def get_skill_search_roots(local: Optional[Path] = None, *, include_project: boo
     """``(tier, dir)`` for every skill root in precedence order — the ONE ordering the skills list,
     prompt index, slash commands, skill_view, preload and cron share. *local* overrides the profile
     skills dir (skills_tool passes its live root); that entry is kept even when missing."""
+    state = current_library().require_readable()
+    optional = state.optional_roots()
     roots = [(TIER_SYSTEM, root) for root in get_system_skill_roots() if root.is_dir()]
+    roots += [(TIER_PROFESSION, root) for root in optional if root.name in state.profession_skills]
     roots += [(TIER_PROJECT, d) for d in get_project_skills_dirs()] if include_project else []
     roots.append((TIER_LOCAL, Path(local) if local is not None else get_skills_dir()))
     create_dir = get_skill_create_dir()
     if create_dir is not None and create_dir.is_dir():
         roots.append((TIER_CREATE_DIR, create_dir))
     roots += [(TIER_EXTERNAL, d) for d in get_external_skills_dirs()]
-    roots += [(TIER_OPTIONAL, root) for root in current_library().optional_roots()]
+    roots += [(TIER_OPTIONAL, root) for root in optional if root.name not in state.profession_skills]
     from agent.builtin_skills import selected_roots
     roots += [(TIER_BUILTIN, root) for root in selected_roots()]
     seen: set[Path] = set()
@@ -521,11 +525,59 @@ def pick_skill_candidate(candidates) -> tuple[Optional[int], list[int]]:
     return (contenders[0] if len(contenders) == 1 else None), contenders
 
 
+def profession_identity(path: Path, protected: tuple[str, ...], *, flat: bool = True) -> str | None:
+    """Match both the alias and its target, including resources beneath a package."""
+    if not protected:
+        return None
+    for target in dict.fromkeys((path, path.resolve())):
+        if flat and target.suffix == ".md" and target.name != "SKILL.md" and target.is_file():
+            if target.stem in protected:
+                return target.stem
+            declared = parse_frontmatter(target.read_text(encoding="utf-8-sig", errors="replace"))[0].get("name")
+            if declared in protected:
+                return declared
+        for directory in target.parents:
+            md = directory / "SKILL.md"
+            if md.is_file():
+                if directory.name in protected:
+                    return directory.name
+                declared = parse_frontmatter(md.read_text(encoding="utf-8-sig", errors="replace"))[0].get("name")
+                if declared in protected:
+                    return declared
+    return None
+
+
+def profession_write_error(name: str, *directories: Path, content: str | None = None,
+                           recursive: bool = False) -> str | None:
+    """Called under the mutation's read lease, including approval replay."""
+    state = current_library()
+    if state.status in {"invalid", "unavailable"}:
+        return state.reason
+    protected = state.profession_skills
+    if not protected:
+        return None
+    refusal = "Навык назначен профессией, доступен только для чтения"
+    if Path(name).name in protected:
+        return refusal
+    if isinstance(content, str) and parse_frontmatter(content)[0].get("name") in protected:
+        return refusal
+    try:
+        for directory in directories:
+            if (directory.name in protected or directory.resolve().name in protected
+                    or profession_identity(directory / "SKILL.md", protected)):
+                return refusal
+            if recursive and any(profession_identity(md, protected) for md in directory.rglob("SKILL.md")):
+                return refusal
+    except (OSError, RuntimeError, ValueError):
+        return "Cannot verify skill ownership"
+    return None
+
+
 def is_disabled_entry(entry: dict[str, Any], disabled: set[str]) -> bool:
     """``skills.disabled`` matches a resolved catalog entry by its declared name OR its ``load_name`` —
     the exact path a same-tier duplicate's list/config/web row shows (``a/one``) and saves. A unique
     copy elsewhere that merely sits at the same relative path is not matched."""
-    return entry.get("tier") != TIER_SYSTEM and not disabled.isdisjoint(
+    return entry.get("tier") not in (TIER_SYSTEM, TIER_PROFESSION) and not disabled.isdisjoint(
         {str(entry["name"]), entry.get("load_name")} - {None})
 
 
@@ -535,6 +587,7 @@ def resolve_skill_catalog(entries: list[dict[str, Any]]) -> list[dict[str, Any]]
     relative to the root) and :func:`pick_skill_candidate`. Adds ``relative_path`` and ``status``:
     ``unique`` (``load_name`` = name), ``ambiguous`` (``load_name`` = the exact relative path, or None
     when even that is shared) or ``shadowed`` (a higher tier owns the name: hidden, warned once)."""
+    protected = current_library().require_readable().profession_skills
     out = [dict(e) for e in entries]
     owners: dict[str, list[int]] = {}
     for i, e in enumerate(out):
@@ -551,7 +604,9 @@ def resolve_skill_catalog(entries: list[dict[str, Any]]) -> list[dict[str, Any]]
     for i, e in enumerate(out):
         name, rel = str(e["name"]), e["relative_path"]
         higher = [j for j in owners[name] if out[j]["tier"] < e["tier"]]
-        if higher or winner[name] not in (None, i):  # lower tier, or an identical same-root copy
+        hidden = e["tier"] > TIER_PROFESSION and (
+            name in protected or profession_identity(Path(e["path"]), protected))
+        if hidden or higher or winner[name] not in (None, i):  # lower tier, or an identical same-root copy
             e.update(status="shadowed", load_name=None)
             # A symlink view or byte-identical copy of the winner hides nothing worth a warning.
             key = (str(e["path"]), *sorted(str(out[j]["path"]) for j in higher))

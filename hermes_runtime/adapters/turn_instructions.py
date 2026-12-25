@@ -1,6 +1,7 @@
 """Refresh instructions at admission of managed main and persistent project turns."""
 
 import json
+from contextlib import nullcontext
 from dataclasses import dataclass
 from hashlib import sha256
 from typing import Any
@@ -12,21 +13,22 @@ SkillUpdates = dict[tuple[str, str], str]
 class SoulSnapshot:
     parts: tuple[str, ...]
     loaded: bool
+    assignment: str = ""
 
     @property
     def stamp(self) -> str:
-        digest = sha256("\n\n".join(self.parts).encode("utf-8")).hexdigest()
+        digest = sha256(("\n\n".join(self.parts) + self.assignment).encode("utf-8")).hexdigest()
         return f"[AgentSee SOUL revision: {digest}]"
 
 
-def snapshot_soul(agent):
+def snapshot_soul(agent, assignment=""):
     turn = getattr(agent, "_agentready_active_turn", None)
     if turn is None:
         return
     from agent.system_prompt import _context_window, _identity_parts
 
     parts, loaded = _identity_parts(agent, _context_window(agent))
-    turn.soul = SoulSnapshot(tuple(parts), loaded)
+    turn.soul = SoulSnapshot(tuple(parts), loaded, assignment)
 
 
 def turn_soul(agent) -> SoulSnapshot | None:
@@ -40,12 +42,22 @@ def stale_soul(agent, prompt: str | None) -> bool:
 
 
 def prepare_turn_prompt(agent, system_message, history, restore_or_build) -> None:
+    from agent.skill_library import library_scope
+    from hermes_runtime.adapters.hermes import enabled, managed_home
     from hermes_runtime.standalone.instructions import install_execution_instructions
 
-    install_execution_instructions(agent)
-    snapshot_soul(agent)
-    if agent._cached_system_prompt is None or stale_soul(agent, agent._cached_system_prompt):
-        restore_or_build(agent, system_message, history)
+    main = getattr(agent, "_agentready_active_turn", None) is not None
+    home = managed_home() if main and enabled() and not getattr(agent, "_persist_disabled", False) else None
+    # Pin admission only. A later publication must not interrupt an executing turn.
+    with library_scope(home) if home else nullcontext() as state:
+        install_execution_instructions(agent)
+        assignment = repr((str(home), state.assignment)) if state and state.status == "published" else ""
+        if assignment != getattr(agent, "_agentsee_skill_assignment", ""):
+            agent._auto_load_skills_resolved = False
+            agent._agentsee_skill_assignment = assignment
+        snapshot_soul(agent, assignment)
+        if agent._cached_system_prompt is None or stale_soul(agent, agent._cached_system_prompt):
+            restore_or_build(agent, system_message, history)
 
 
 def _skill_result(content: str) -> dict[str, Any]:

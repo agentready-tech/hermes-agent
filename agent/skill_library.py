@@ -193,8 +193,10 @@ def _read(path, root, limit):
 
 @contextmanager
 def _read_lease(root):
-    if not root.exists() and not root.is_symlink():
-        yield
+    try:
+        root.lstat()
+    except FileNotFoundError:
+        yield False
         return
     if fcntl is None:
         raise SkillLibraryError("INVALID_SKILLS_LIBRARY_LOCK_UNAVAILABLE")
@@ -210,7 +212,7 @@ def _read_lease(root):
             raise SkillLibraryError("INVALID_SKILLS_UNTRUSTED_CUSTODY")
         fcntl.flock(stream.fileno(), fcntl.LOCK_SH)
         try:
-            yield
+            yield True
         finally:
             fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
 
@@ -254,6 +256,17 @@ class LibraryState:
     packages: tuple = ()
     selected_optional: tuple = ()
     reason: str | None = None
+    profession_skills: tuple[str, ...] = ()
+    primary_skill: str | None = None
+
+    def require_readable(self):
+        if self.status not in {"bootstrap", "published"}:
+            raise SkillLibraryError(self.reason or "INVALID_SKILLS_LIBRARY_UNAVAILABLE")
+        return self
+
+    @property
+    def assignment(self):
+        return self.revision, self.digest, self.selected_optional, self.profession_skills, self.primary_skill
 
     def public(self):
         return {"status": self.status, "revision": self.revision, "digest": self.digest,
@@ -276,15 +289,27 @@ def validate_selection(library, selected):
     return tuple(selected)
 
 
+PROFESSION_FIELDS = {"professionSkills", "primarySkill"}
+
+
+def validate_assignment(library, row):
+    selected = validate_selection(library, row["selectedOptional"])
+    if not PROFESSION_FIELDS.intersection(row):
+        return selected, (), None
+    protected = validate_selection(library, row.get("professionSkills"))
+    primary = row.get("primarySkill")
+    if primary not in protected or not set(protected).issubset(selected):
+        raise SkillLibraryError("INVALID_SKILLS_ASSIGNMENT", "primarySkill")
+    return selected, protected, primary
+
+
 def _load_current(root):
-    if not root.exists() and not root.is_symlink():
-        return LibraryState("bootstrap")
     try:
         # A sandbox user must not be able to rename a root-custodied tree's writable ancestor.
         _custodied(root.parent.parent, directory=True, parent=True)
         _custodied(root.parent, directory=True, parent=True)
         current = json.loads(_read(root / "current.json", root, 16 * 1024), object_pairs_hook=_object_pairs)
-        if (not isinstance(current, dict) or set(current) != {"schema", "revision", "digest", "selectedOptional"}
+        if (not isinstance(current, dict) or set(current) - PROFESSION_FIELDS != {"schema", "revision", "digest", "selectedOptional"}
                 or type(current.get("schema")) is not int or current["schema"] != 2):
             raise SkillLibraryError("INVALID_SKILLS_CURRENT")
         digest = current["digest"]
@@ -298,7 +323,7 @@ def _load_current(root):
             raise SkillLibraryError("INVALID_SKILLS_SNAPSHOT")
         library, canonical = validate_library({"schema": 2, "revision": current["revision"],
                                               "digest": digest, "skills": snapshot["skills"]})
-        selected = validate_selection(library, current["selectedOptional"])
+        selected, protected, primary = validate_assignment(library, current)
         if raw != canonical:
             raise SkillLibraryError("INVALID_SKILLS_CURRENT")
         _verify_tree(release, library["skills"])
@@ -308,10 +333,10 @@ def _load_current(root):
                 if _read(path, root, MAX_FILE_BYTES) != entry["content"].encode("utf-8"):
                     raise SkillLibraryError("INVALID_SKILLS_RESOURCE_HASH_MISMATCH")
         return LibraryState("published", current["revision"], digest, release,
-                            tuple(library["skills"]), selected)
+                            tuple(library["skills"]), selected, profession_skills=protected, primary_skill=primary)
     except SkillLibraryError as error:
         return LibraryState("invalid", reason=str(error))
-    except (ValueError, UnicodeError, TypeError, KeyError):
+    except (ValueError, UnicodeError, TypeError, KeyError, RecursionError):
         return LibraryState("invalid", reason="INVALID_SKILLS_SNAPSHOT")
     except OSError:
         return LibraryState("unavailable", reason="INVALID_SKILLS_LIBRARY_UNAVAILABLE")
@@ -388,8 +413,8 @@ def library_scope(home=None):
         return
     with ExitStack() as stack:
         try:
-            stack.enter_context(_read_lease(root))
-            state = _load_current(root)
+            leased = stack.enter_context(_read_lease(root))
+            state = _load_current(root) if leased else LibraryState("bootstrap")
         except SkillLibraryError as error:
             state = LibraryState("invalid", reason=str(error))
         except OSError:
