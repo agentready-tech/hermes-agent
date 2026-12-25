@@ -178,6 +178,7 @@ _MEDIA_KIND_KEYS = {
     "video file": "platform.telegram.media.kind_video"}
 
 from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
+from plugins.platforms.telegram import diagrams
 from plugins.platforms.telegram.telegram_entities import expand_link_entities
 from plugins.platforms.telegram.telegram_held_inbound import TelegramHeldInboundMixin
 from plugins.platforms.telegram.telegram_ids import normalize_telegram_chat_id
@@ -707,6 +708,7 @@ class TelegramAdapter(TelegramSecretPromptMixin, TelegramHeldInboundMixin, BaseP
         self._choice_picker_state: dict[str, dict] = {}
         self._approval_state: dict[int, str] = {}  # message_id → session_key
         self._slash_confirm_state: dict[str, str] = {}  # confirm_id → session_key
+        self._decisions: dict[str, tuple] = {}
         self._clarify_state: dict[str, str] = {}  # clarify_id → session_key
         # "important" (default): only final responses, approvals and slash confirmations notify;
         # "all": every message notifies (display.platforms.telegram.notifications).
@@ -1382,6 +1384,9 @@ class TelegramAdapter(TelegramSecretPromptMixin, TelegramHeldInboundMixin, BaseP
         edit-in-place. Telegram rejects a rich edit of that plain MarkdownV2 preview, and the fallback
         formatter permanently turns pipe tables into bullet lists.
         """
+        # A text preview cannot be edited into a multipart answer with photos.
+        if diagrams.diagram_parts(content):
+            return True
         metadata = metadata or {}
         if not (metadata.get("telegram_dm_topic_reply_fallback") or self._metadata_direct_messages_topic_id(metadata)):
             return False
@@ -3645,11 +3650,13 @@ class TelegramAdapter(TelegramSecretPromptMixin, TelegramHeldInboundMixin, BaseP
         # One chat at a time (held only around the API calls, never across the reconnect wait above), so
         # two concurrent split replies to one chat cannot interleave their chunks (#114396).
         async with self._chat_send_lock(chat_id):
+            if (metadata or {}).get("expect_edits"):
+                content = diagrams.preview(content)
+            elif parts := diagrams.diagram_parts(content):
+                return await diagrams.send_diagrams(self, chat_id, parts, reply_to, metadata)
             return await self._send_text_locked(chat_id, content, reply_to, metadata)
 
-    async def _send_text_locked(
-        self, chat_id: str, content: str, reply_to: Optional[str], metadata: Optional[dict[str, Any]]) -> SendResult:
-        """``send()`` body under the per-chat lock: rich fast-path, else MarkdownV2 chunks."""
+    async def _claim_send_slot(self, chat_id: str) -> Optional[SendResult]:
         # Re-checked under the lock: a burst queued behind a refused send must not each fire once.
         cooldown = self._send_flood_cooldown_remaining(chat_id)
         if cooldown is not None:
@@ -3666,6 +3673,13 @@ class TelegramAdapter(TelegramSecretPromptMixin, TelegramHeldInboundMixin, BaseP
                 self.name, chat_id, slot_remaining)
             await asyncio.sleep(slot_remaining)
         self._hold_chat_outbound_slot(chat_id)
+        return None
+
+    async def _send_text_locked(
+        self, chat_id: str, content: str, reply_to: Optional[str], metadata: Optional[dict[str, Any]]) -> SendResult:
+        """``send()`` body under the per-chat lock: rich fast-path, else MarkdownV2 chunks."""
+        if refusal := await self._claim_send_slot(chat_id):
+            return refusal
         error_types = self._telegram_error_types()
         chunks: list[str] = []
         delivered: list[str] = []
@@ -3833,6 +3847,7 @@ class TelegramAdapter(TelegramSecretPromptMixin, TelegramHeldInboundMixin, BaseP
         continuations, and return the final chunk's id as the next edit target."""
         if not self._bot:
             return SendResult(success=False, error="Not connected")
+        content = diagrams.preview(content)
         # Shared per-chat budget (#116312): an interim (preview) edit is SKIPPED when the slot is busy —
         # the text it would show is shown by the next edit anyway, so a burst of edits can't trip flood
         # control. A final edit is never gated (the completed answer is always delivered). Sends wait for
@@ -4064,6 +4079,7 @@ class TelegramAdapter(TelegramSecretPromptMixin, TelegramHeldInboundMixin, BaseP
         ``sendMessageDraft``; reusing ``draft_id`` animates the preview. The caller sends the final text."""
         if not self._bot:
             return SendResult(success=False, error="not_connected")
+        content = diagrams.preview(content)
         # Rich draft fast-path; any failure degrades to the plain draft below. Drafts have no message_id.
         if self._should_attempt_rich_draft(content) and await self._try_send_rich_draft(chat_id, draft_id, content, metadata):
             return SendResult(success=True, message_id=None)
@@ -4253,11 +4269,24 @@ class TelegramAdapter(TelegramSecretPromptMixin, TelegramHeldInboundMixin, BaseP
         return await self._send_prompt(
             "send_slash_confirm", chat_id, metadata, build, thread_id=self._metadata_thread_id(metadata), reply_to_mode=self._reply_to_mode)
 
+    async def settle_decision(self, clarify_id: str, answer: Optional[str]) -> None:
+        from plugins.platforms.telegram.decision import settle_decision
+        await settle_decision(self, clarify_id, answer)
+
     async def send_clarify(
         self, chat_id: str, question: str, choices: Optional[list], clarify_id: str, session_key: str,
         metadata: Optional[dict[str, Any]] = None) -> SendResult:
         """Render a clarify prompt: numbered buttons per choice plus "✏️ Other (type answer)" (flips to
         text-capture mode); without choices, plain question and the gateway text-intercept captures."""
+        surface = (metadata or {}).get("decision_surface")
+        if surface:
+            from plugins.platforms.telegram.decision import send_decision
+            try:
+                message_id = await send_decision(self, chat_id, surface, clarify_id, session_key, metadata)
+                return SendResult(success=True, message_id=message_id)
+            except Exception as exc:
+                return SendResult(success=False, error=_redact_telegram_error_text(exc))
+
         def build():
             text = f"❓ {_html.escape(question)}"
             keyboard = None
@@ -4835,6 +4864,8 @@ class TelegramAdapter(TelegramSecretPromptMixin, TelegramHeldInboundMixin, BaseP
                 f"❓ {query.message.text or ''}\n\n"
                 f"<i>{_html.escape(t('platform.telegram.prompt.awaiting_typed', user=user_display))}</i>")
             return
+        # A decision is edited by the shared waiter, including when Panel answered.
+        decision = clarify_id in self._decisions
         # Numeric choice → resolve immediately with the chosen text
         try:
             idx = int(choice_token)
@@ -4849,6 +4880,9 @@ class TelegramAdapter(TelegramSecretPromptMixin, TelegramHeldInboundMixin, BaseP
                 resolved_text = entry.choices[idx]
         except Exception:
             resolved_text = None
+        if decision and resolved_text is None:
+            await query.answer(text=_toast("platform.telegram.prompt.invalid_choice"))
+            return
         if resolved_text is None:
             # Race (timeout / session reset): echo the index so the agent sees an intentional response.
             resolved_text = f"choice {idx + 1}"
@@ -4859,6 +4893,9 @@ class TelegramAdapter(TelegramSecretPromptMixin, TelegramHeldInboundMixin, BaseP
         except Exception as exc:
             logger.error("[%s] resolve_gateway_clarify failed: %s", self.name, exc)
             resolved = False
+        if decision:
+            await query.answer(text=f"✓ {resolved_text[:60]}" if resolved else _toast("platform.telegram.picker.expired"))
+            return
         if resolved:
             await query.answer(text=f"✓ {resolved_text[:60]}")
             await self._edit_html_quiet(

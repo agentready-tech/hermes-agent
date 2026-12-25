@@ -74,7 +74,8 @@ class MainChat:
             params.update({key: prompt[key] for key in ('command', 'description', 'choices') if key in prompt})
         else:
             params['questions'] = [{'qid': prompt['prompt_id'], 'question': prompt.get('question', ''),
-                                    'choices': prompt.get('choices', []), 'multi_select': prompt.get('multi_select', False)}]
+                                    'choices': prompt.get('choices', []), 'multi_select': prompt.get('multi_select', False),
+                                    **({'surface': prompt['surface']} if 'surface' in prompt else {})}]
         return {'jsonrpc': '2.0', 'id': identity, 'method': kind, 'params': params}
 
     async def snapshot(self, *, history_native=False):
