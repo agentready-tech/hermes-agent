@@ -70,14 +70,18 @@ def _goal_card(store, row, *, detail=False, astore=None):
     raw_status = row['status']
     status = raw_status
     act = None
-    if raw_status == 'active' or (detail and raw_status == 'waiting'):
+    if raw_status in ('active', 'waiting'):
         if astore is not None:
             act = astore.activity(aid)
         else:
             with _astore(store) as owned_store:
                 act = owned_store.activity(aid)
-        if raw_status == 'active':
-            status = 'running' if act['running_workers'] else ('waiting' if act['active_timers'] else 'active')
+        if act['running_workers']:
+            status = 'running'
+        elif act['next_check_at']:
+            status = 'waiting'
+        elif raw_status == 'waiting':
+            status = 'blocked' if row['blocker'] and row['unblock'] else 'ready'
     card = {
         'project_id': aid,
         'title': display_text(row['title'], 300),

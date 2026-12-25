@@ -420,3 +420,138 @@ async def test_selected_root_pages_through_child_assignment_ids(main_home, monke
         connection, "timeline", project_id=root, node_ids=[{"id": item["id"], "parent_id": item["parent_id"]}]
     )
     assert [event["id"] for event in events["events"]] == ["open:" + root, "dispatch:" + message["message_id"]]
+
+
+def _schedule_review(aid, schedule='every 5m'):
+    from tests.hermes_runtime.test_main_schedule_tools import _tool
+
+    created = _tool('create', assignment_id=aid, schedule=schedule, prompt='Original task: run deployment')
+    assert created['success'], created
+    return created['job_id']
+
+
+@pytest.mark.asyncio
+async def test_waiting_card_requires_next_run(main_home, monkeypatch):
+    from cron.jobs import get_job, remove_job
+    home, db = main_home
+    actor = _actor(db)
+    aid = _open(actor, 'Track pipeline')
+    with AssignmentStore(actor) as store:
+        store.update(aid, status='waiting')
+    _, connection = runtime(home, db, monkeypatch)
+    await resume(connection)
+
+    async def check(status, next_run=None):
+        listing = await _call_panel(connection, 'assignments')
+        detail = (await _call_panel(connection, 'graph', project_id=aid))['goal']
+        assert listing['goals'][0]['status'] == detail['status'] == status
+        assert detail['next_check_at'] == next_run
+
+    await check('ready')
+    jid = _schedule_review(aid)
+    await check('waiting', get_job(jid)['next_run_at'])
+    assert remove_job(jid)
+    await check('ready')
+    with AssignmentStore(actor) as store:
+        store.update(aid, status='waiting', blocker='Needs approval', unblock='Confirm in main')
+    await check('blocked')
+
+
+@pytest.mark.parametrize('ending', ['expire', 'remove', 'no_change'])
+def test_last_timer_requests_one_review(main_home, monkeypatch, ending):
+    from datetime import timedelta
+    from cron import jobs
+    from hermes_runtime.adapters.inbox import HomeInbox
+
+    actor = _actor(main_home[1])
+    aid = _open(actor, 'Track pipeline')
+    with AssignmentStore(actor) as store:
+        store.update(aid, status='waiting')
+    first = _schedule_review(aid)
+    last = _schedule_review(aid)
+    inbox = HomeInbox()
+    assert jobs.remove_job(first)
+    assert not inbox.pending()
+    if ending == 'expire':
+        now = jobs._hermes_now()
+        jobs.update_job(last, {'expires_at': (now + timedelta(minutes=8)).isoformat()})
+        monkeypatch.setattr(jobs, '_hermes_now', lambda: now + timedelta(minutes=9))
+    elif ending == 'remove':
+        assert jobs.remove_job(last)
+    else:
+        jobs.update_job(last, {'repeat': 1})
+        assert jobs.mark_job_run(last, True, status='no_change')
+    jobs.get_due_jobs()
+    jobs.get_due_jobs()
+    [(identity, content)] = inbox.pending()
+    assert aid in content and last in content
+    assert 'Original task' not in content
+
+
+def test_expiry_retries_after_inbox_failure(main_home, monkeypatch):
+    import sqlite3
+    from datetime import timedelta
+    from cron import jobs
+    from hermes_runtime.adapters.inbox import HomeInbox
+
+    aid = _open(_actor(main_home[1]), 'Review retry')
+    jid = _schedule_review(aid)
+    now = jobs._hermes_now()
+    jobs.update_job(jid, {'expires_at': (now + timedelta(minutes=8)).isoformat()})
+    monkeypatch.setattr(jobs, '_hermes_now', lambda: now + timedelta(minutes=9))
+
+    def fail(*args, **kwargs):
+        raise sqlite3.OperationalError('database is locked')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(HomeInbox, 'enqueue', fail)
+        assert jobs.get_due_jobs() == []
+    jobs.get_due_jobs()
+    jobs.get_due_jobs()
+    assert len(HomeInbox().pending()) == 1
+
+
+def test_last_timer_expiry_uses_shared_wake_once(main_home, monkeypatch):
+    from datetime import timedelta
+    from cron import jobs
+    from hermes_runtime.adapters.inbox import HomeInbox
+
+    actor = _actor(main_home[1])
+    aid = _open(actor, 'Watch for supplier reply')
+    now = jobs._hermes_now()
+    for _ in range(2):
+        jid = _schedule_review(aid)
+        jobs.update_job(jid, {'expires_at': (now + timedelta(minutes=10)).isoformat()})
+    monkeypatch.setattr(jobs, '_hermes_now', lambda: now + timedelta(minutes=11))
+    monkeypatch.setattr('hermes_runtime.adapters.state.main_gateway_origin',
+                        lambda: {'session_key': 'agent:home', 'origin_session_id': HOME_SESSION_ID})
+    jobs.get_due_jobs()
+    jobs.get_due_jobs()
+    inbox = HomeInbox()
+    assert not inbox.pending()
+    with inbox.transaction() as conn:
+        [(sid, event)] = conn.execute('SELECT parent_session_id,event_json FROM async_delegations')
+    assert sid == HOME_SESSION_ID
+    assert aid in json.loads(event)['summary']
+    assert 'Original task' not in event
+
+
+@pytest.mark.parametrize('action', ['done', 'cancelled', 'blocked', 'paused', 'admitted'])
+def test_end_timer_does_not_duplicate_or_reopen_work(main_home, action):
+    from cron import jobs
+    from hermes_runtime.adapters.inbox import HomeInbox
+
+    actor = _actor(main_home[1])
+    aid = _open(actor, 'Finish review')
+    jid = _schedule_review(aid)
+    if action == 'admitted':
+        jobs.update_job(jid, {'repeat': 1})
+        assert jobs.mark_job_run(jid, True, status='admitted')
+    else:
+        with AssignmentStore(actor) as store:
+            if action in ('done', 'cancelled'):
+                store.close(aid, outcome=action, result='Reviewed')
+            else:
+                store.update(aid, status=action, blocker='Missing input', unblock='Reply needed')
+                assert jobs.remove_job(jid)
+    assert not HomeInbox().pending()

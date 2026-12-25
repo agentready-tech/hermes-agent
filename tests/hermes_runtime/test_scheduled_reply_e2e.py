@@ -18,7 +18,7 @@ pytest_plugins = ["tests.hermes_runtime.test_main_schedule_tools"]
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("main_route", ["telegram", "agentready"])
-@pytest.mark.parametrize("producer", ["timer", "timer-autonomous", "timer-autonomous-busy", "mail", "mail-busy", "panel-queue"])
+@pytest.mark.parametrize("producer", ["timer", "timer-expiry", "timer-autonomous", "timer-autonomous-busy", "mail", "mail-busy", "panel-queue"])
 async def test_main_event_replies_through_committed_route_and_shared_history(tmp_path, monkeypatch, producer, main_route):
     from gateway.config import Platform, PlatformConfig
     from gateway.platforms.base import BasePlatformAdapter, SendResult
@@ -134,6 +134,26 @@ async def test_main_event_replies_through_committed_route_and_shared_history(tmp
             monkeypatch.setattr(authority, '_schedule', scheduled)
             from gateway.session_contract import SessionRef
             scheduled(SessionRef(str(home), HOME_SESSION_ID))
+        elif producer == 'timer-expiry':
+            from datetime import timedelta
+            from types import SimpleNamespace
+            from cron import jobs
+            from hermes_state import SessionDB
+            from tests.hermes_runtime.test_main_schedule_tools import _tool
+            from tools.assignments import AssignmentStore
+
+            with SessionDB() as state:
+                actor = SimpleNamespace(session_id=HOME_SESSION_ID, _session_db=state)
+                with AssignmentStore(actor) as store:
+                    aid = store.open(title='SCHEDULED_MAIN_ROUTE_PROOF')['assignment_id']
+                    store.update(aid, status='waiting', blocker='Awaiting reply', unblock='Supplier replies')
+            end = jobs._hermes_now() + timedelta(minutes=10)
+            timer = _tool('create', assignment_id=aid, schedule='every 5m', expires_at=end.isoformat(),
+                          prompt='Original action must not run again')
+            assert timer['success'], timer
+            monkeypatch.setattr(jobs, '_hermes_now', lambda: end)
+            assert jobs.get_due_jobs() == []
+            assert jobs.get_due_jobs() == []
         elif producer.startswith('timer'):
             import tools.cronjob_tools
             from tools.registry import registry
