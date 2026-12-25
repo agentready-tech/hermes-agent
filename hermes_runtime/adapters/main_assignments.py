@@ -89,6 +89,7 @@ def _goal_card(store, row, *, detail=False, astore=None):
         card.update(
             description=display_text(row['goal'], 3000),
             verification=display_text(row['criteria'], 2000),
+            result=display_text(row['result'], 12000),
             constraints=display_text(row['constraints'], 2000),
             next_step='',
             blocker=display_text(row['blocker'], 1500),

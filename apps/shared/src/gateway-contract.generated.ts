@@ -5383,6 +5383,7 @@ export interface PanelAssignmentDetail {
   created_at: number
   description: string
   verification: string
+  result?: string
   constraints: string
   next_step: string
   blocker: string

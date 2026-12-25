@@ -61,6 +61,7 @@ def test_scheduling_policy_is_mandatory_only_for_the_main_owner(runtime, monkeyp
         assert (MAIN_SCHEDULE_INSTRUCTIONS in text) == (kind == "main")
         assert "Existing host instructions" in text
         for rule in (
+            "Use Mermaid when a diagram explains the answer more clearly than prose",
             "execution_scope=main",
             "linked with assignment_id",
             "expires_at deadline",

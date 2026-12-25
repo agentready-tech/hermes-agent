@@ -2390,6 +2390,8 @@ messaging = [
     { name = "aiohttp" },
     { name = "brotlicffi" },
     { name = "discord-py", extra = ["voice"] },
+    { name = "markdown-it-py" },
+    { name = "mmdr" },
     { name = "python-telegram-bot", extra = ["webhooks"] },
     { name = "qrcode" },
     { name = "slack-bolt" },
@@ -2430,6 +2432,8 @@ teams = [
     { name = "microsoft-teams-apps" },
 ]
 telegram = [
+    { name = "markdown-it-py" },
+    { name = "mmdr" },
     { name = "python-telegram-bot", extra = ["webhooks"] },
 ]
 termux = [
@@ -2526,6 +2530,8 @@ dev = [
 test = [
     { name = "anthropic" },
     { name = "distlib", marker = "sys_platform == 'win32'" },
+    { name = "markdown-it-py" },
+    { name = "mmdr" },
 ]
 
 [package.metadata]
@@ -2585,6 +2591,7 @@ requires-dist = [
     { name = "hermes-agent", extras = ["pty"], marker = "extra == 'termux-all'" },
     { name = "hermes-agent", extras = ["sms"], marker = "extra == 'all'" },
     { name = "hermes-agent", extras = ["sms"], marker = "extra == 'termux-all'" },
+    { name = "hermes-agent", extras = ["telegram"], marker = "extra == 'messaging'" },
     { name = "hermes-agent", extras = ["termux"], marker = "extra == 'termux-all'" },
     { name = "hermes-agent", extras = ["uvloop"], marker = "extra == 'all'" },
     { name = "hermes-agent", extras = ["web"], marker = "extra == 'all'" },
@@ -2601,12 +2608,14 @@ requires-dist = [
     { name = "kittentts", marker = "(platform_machine != 'x86_64' and sys_platform == 'darwin' and extra == 'kittentts') or (platform_machine != 'ARM64' and sys_platform == 'win32' and extra == 'kittentts') or (sys_platform != 'darwin' and sys_platform != 'win32' and extra == 'kittentts')", url = "https://github.com/KittenML/KittenTTS/releases/download/0.8.1/kittentts-0.8.1-py3-none-any.whl" },
     { name = "lark-oapi", marker = "extra == 'feishu'", specifier = "==1.6.8" },
     { name = "markdown", marker = "python_full_version >= '3.14'", specifier = "==3.10.2" },
+    { name = "markdown-it-py", marker = "extra == 'telegram'", specifier = "==4.2.0" },
     { name = "mautrix", extras = ["encryption"], marker = "sys_platform == 'linux' and extra == 'matrix'", specifier = "==0.21.1" },
     { name = "mcp", marker = "extra == 'computer-use'", specifier = "==2.0.0" },
     { name = "mcp", marker = "extra == 'mcp'", specifier = "==2.0.0" },
     { name = "microsoft-teams-apps", marker = "extra == 'teams'", specifier = "==2.0.13.4" },
     { name = "misaki", extras = ["en"], marker = "(platform_machine != 'x86_64' and sys_platform == 'darwin' and extra == 'kittentts') or (platform_machine != 'ARM64' and sys_platform == 'win32' and extra == 'kittentts') or (sys_platform != 'darwin' and sys_platform != 'win32' and extra == 'kittentts')", git = "https://github.com/NousResearch/misaki.git?rev=f03fd2be7346952a83d3d4845c217fc7667f322d" },
     { name = "mistralai", marker = "extra == 'mistral'", specifier = "==2.4.8" },
+    { name = "mmdr", marker = "extra == 'telegram'", specifier = "==0.4.2" },
     { name = "modal", marker = "extra == 'modal'", specifier = "==1.5.5" },
     { name = "nemo-relay", marker = "(python_full_version >= '3.14' and platform_machine == 'aarch64' and 'android' not in platform_release and sys_platform == 'linux') or (python_full_version >= '3.14' and platform_machine == 'x86_64' and 'android' not in platform_release and sys_platform == 'linux') or (python_full_version >= '3.14' and platform_machine == 'arm64' and sys_platform == 'darwin') or (python_full_version >= '3.14' and platform_machine == 'AMD64' and sys_platform == 'win32') or (python_full_version >= '3.14' and platform_machine == 'ARM64' and sys_platform == 'win32')", specifier = ">=0.10,<0.11" },
     { name = "neutts", extras = ["all"], marker = "python_full_version < '3.14' and extra == 'neutts'", specifier = "==1.4.1" },
@@ -2640,7 +2649,6 @@ requires-dist = [
     { name = "python-dotenv", marker = "python_full_version >= '3.14'", specifier = "==1.2.2" },
     { name = "python-multipart", marker = "python_full_version >= '3.14'", specifier = ">=0.0.9,<1" },
     { name = "python-multipart", marker = "extra == 'web'", specifier = "==0.0.32" },
-    { name = "python-telegram-bot", extras = ["webhooks"], marker = "extra == 'messaging'", specifier = "==22.8" },
     { name = "python-telegram-bot", extras = ["webhooks"], marker = "extra == 'telegram'", specifier = "==22.8" },
     { name = "python-telegram-bot", extras = ["webhooks"], marker = "extra == 'termux'", specifier = "==22.8" },
     { name = "pywin32", marker = "python_full_version >= '3.14' and sys_platform == 'win32'", specifier = ">=306,<312" },
@@ -2705,6 +2713,8 @@ dev = [
 test = [
     { name = "anthropic", specifier = "==0.87.0" },
     { name = "distlib", marker = "sys_platform == 'win32'", specifier = "==0.4.3" },
+    { name = "markdown-it-py", specifier = "==4.2.0" },
+    { name = "mmdr", specifier = "==0.4.2" },
 ]
 
 [[package]]
@@ -3525,6 +3535,22 @@ wheels = [
 ]
 
 [[package]]
+name = "mmdr"
+version = "0.4.2"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "novasvg" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/e8/77/c7cd1bd47576a6d28c1c4b9d337e3b9da79000697ed0d3bfbacbb6a2aa18/mmdr-0.4.2.tar.gz", hash = "sha256:1b1f7e1b0a462092b1e19e8179f4fb7905921e88d866841487b13d504bb24fa9", size = 42311, upload-time = "2026-12-04T19:10:27.19Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/0a/cf/fccbd0f6eb3e89edabee0cb353515ffef5a928b6def2474dd826e12e4fb8/mmdr-0.4.2-cp39-abi3-macosx_10_12_x86_64.whl", hash = "sha256:339a976649b1450af585ddc3385d2003acbdbfccbeeeca2ad6c4f960814aeda6", size = 11966074, upload-time = "2026-12-04T19:10:17.873Z" },
+    { url = "https://files.pythonhosted.org/packages/19/10/8bf3a517ef4bb970873be073dd0bc54814b94713bb6b97c23cb824137db1/mmdr-0.4.2-cp39-abi3-macosx_11_0_arm64.whl", hash = "sha256:0c8948b4b28b45d7c01c0d5e385781760fab647ad49ce62bcbb5cd1f41001d6e", size = 10686202, upload-time = "2026-12-04T19:10:20.064Z" },
+    { url = "https://files.pythonhosted.org/packages/71/e2/22f84b70e9edaf933c0124575bab4d93b05e0c8d4bb181261cf09ddaec38/mmdr-0.4.2-cp39-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:a9bb97188f02f50760e5a9d83ab4b82dfbaba453cd1c32f65c0ed905a1c1741f", size = 11352103, upload-time = "2026-12-04T19:10:21.627Z" },
+    { url = "https://files.pythonhosted.org/packages/3f/ea/2cd4b034943026b6fe862783f36d760fd5ec97f29994fff22cafea01e8e8/mmdr-0.4.2-cp39-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:015a598516e1aa290d11426a30c9ba8fbb32dfe5c0b336df9ae71bb62791723e", size = 12550321, upload-time = "2026-12-04T19:10:23.534Z" },
+    { url = "https://files.pythonhosted.org/packages/04/dc/8ffa1f4a6457d9c730ba9ba116a18645b0c04a425e099c25fe487df49c34/mmdr-0.4.2-cp39-abi3-win_amd64.whl", hash = "sha256:ab059f9e453db5f90658bbfab41b15545826ca44ee3d8c59dbc32959971d0fab", size = 12025512, upload-time = "2026-12-04T19:10:25.512Z" },
+]
+
+[[package]]
 name = "modal"
 version = "1.5.5"
 source = { registry = "https://pypi.org/simple" }
@@ -3850,6 +3876,28 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/6a/51/63fe664f3908c97be9d2e4f1158eb633317598cfa6e1fc14af5383f17512/networkx-3.6.1.tar.gz", hash = "sha256:26b7c357accc0c8cde558ad486283728b65b6a95d85ee1cd66bafab4c8168509", size = 2517025, upload-time = "2025-12-08T17:02:39.908Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/9e/c9/b2622292ea83fbb4ec318f5b9ab867d0a28ab43c5717bb85b0a5f6b3b0a4/networkx-3.6.1-py3-none-any.whl", hash = "sha256:d47fbf302e7d9cbbb9e2555a0d267983d2aa476bac30e90dfbe5669bd57f3762", size = 2068504, upload-time = "2025-12-08T17:02:38.159Z" },
+]
+
+[[package]]
+name = "novasvg"
+version = "0.11.6"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/b0/d1/e39dc8dd423c463a6b1d9ab330a1eadadcd21c6b55b8480b2b319075a131/novasvg-0.11.6.tar.gz", hash = "sha256:ebd7bbb1ab2c8020a77a9fbf85fb7d6aa4afc9bcd872e11d57cfb8bc09164054", size = 8947499, upload-time = "2026-11-23T10:07:22.427Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/15/11/c0f7212ff8a779f606836eb6afb2a50a59277adff1fcfe3c0999bdca8bc1/novasvg-0.11.6-cp311-cp311-macosx_10_15_universal2.whl", hash = "sha256:c81989a1a5bd33924888d441aae37696bae918213d6f59ad31f575d805763d6f", size = 2010764, upload-time = "2026-11-23T10:06:58.231Z" },
+    { url = "https://files.pythonhosted.org/packages/ee/51/ac0a5e62eebd98912204b5d0f8930cfe64490b2f6036983830b1cfa5a950/novasvg-0.11.6-cp311-cp311-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:4ccbe69dc1cdce2e417df3da1efa5ad34a1d0cbbf846bd6b9d649ea19b0e5988", size = 1186060, upload-time = "2026-11-23T10:06:59.219Z" },
+    { url = "https://files.pythonhosted.org/packages/2b/aa/49c1c5cf82ca1fe50b5c240d019ac65ead41665f17b64ea7f3f458f3983c/novasvg-0.11.6-cp311-cp311-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:4bb27404da7ad355a5502fae61990b4f3dea7f0e9325e62f62254ab176c42ff5", size = 1309177, upload-time = "2026-11-23T10:07:00.541Z" },
+    { url = "https://files.pythonhosted.org/packages/84/62/6627d89ed7a0505775f86f4ceb3829526b7f622c0199d4bbcda688799f20/novasvg-0.11.6-cp311-cp311-musllinux_1_2_aarch64.whl", hash = "sha256:a0833fb9baf72a6380861fa71c4bccde67bf6fdf03e91dd5b5575a57deaa2d74", size = 2600598, upload-time = "2026-11-23T10:07:01.543Z" },
+    { url = "https://files.pythonhosted.org/packages/eb/da/c3e90dfe04595ea3b30e83940ce0d99a6ecd5700b655bf0ddd74189ae19a/novasvg-0.11.6-cp311-cp311-musllinux_1_2_x86_64.whl", hash = "sha256:f51ec70a089c7036d1ce52d78546fe64858a7470ef15a1606311d4be540ca7ca", size = 2781391, upload-time = "2026-11-23T10:07:02.56Z" },
+    { url = "https://files.pythonhosted.org/packages/54/4f/784c71dd456b7bcd71c2eecb89ff7b4616e13cb5131b3f2cbdf097d8fdf1/novasvg-0.11.6-cp311-cp311-win32.whl", hash = "sha256:2ef03a8c5ef3242b211b61f42c068146c1f930549932b936aa70d0bada4fc4cd", size = 1022895, upload-time = "2026-11-23T10:07:03.662Z" },
+    { url = "https://files.pythonhosted.org/packages/0a/e3/0cb93dab0cb2cfe77b52f349cd9f14f179ffb1857ac8de8c0da2c7a0355b/novasvg-0.11.6-cp311-cp311-win_amd64.whl", hash = "sha256:3ef0a4d701d905ad67d41443683059f3edbaceae835131d10489038c3fb20c46", size = 1120038, upload-time = "2026-11-23T10:07:04.684Z" },
+    { url = "https://files.pythonhosted.org/packages/44/0e/ec16923b3d1c5b2ea512636d577a97e1d5c31064bd28801f3922050d3cb4/novasvg-0.11.6-cp312-abi3-macosx_10_15_universal2.whl", hash = "sha256:169d47d25f89832b139eefe4c08dadc7677e7ff883f9b8d1bdfeb0895c91a6f0", size = 2009090, upload-time = "2026-11-23T10:07:05.646Z" },
+    { url = "https://files.pythonhosted.org/packages/2c/72/a7b519648eaf5c564d798dd4d1af21c8a1e52b5b31ee7b3b5cb3600007b0/novasvg-0.11.6-cp312-abi3-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:017d8d709e4ac75ed5b4b5ccfcc7a9014cb8d04f218e3d3c376093adef9638e7", size = 1180301, upload-time = "2026-11-23T10:07:06.799Z" },
+    { url = "https://files.pythonhosted.org/packages/bd/d5/e6e1aefd4174ef21e47f5fe7c490c6a2a9e0fdd07d02219f70671ed6ebe1/novasvg-0.11.6-cp312-abi3-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:27fe47938a98f5e85f1807b8a78de991ba00858354f97651ef2c137178b8d040", size = 1302299, upload-time = "2026-11-23T10:07:07.832Z" },
+    { url = "https://files.pythonhosted.org/packages/81/17/4f288a691adc8c2dcfad9aeb9c36e1db73c169c1721a4f63a1636a428cf0/novasvg-0.11.6-cp312-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:1478d9c09ab287d515f23dc7e4dcba0416cfdbd9da348d9326f05a156da5b33e", size = 2594925, upload-time = "2026-11-23T10:07:08.973Z" },
+    { url = "https://files.pythonhosted.org/packages/ba/5f/05aa0d78f23313d6bb432d958ca836e407358de3aaafb9075a125004e557/novasvg-0.11.6-cp312-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:060fbfb0515459d293939be0762bb7737c03f830de11bd63e96b9954b58b915f", size = 2775540, upload-time = "2026-11-23T10:07:09.952Z" },
+    { url = "https://files.pythonhosted.org/packages/10/e5/4ee3016c6326518fb4457edaa57da670566450b9f3a57a291e9ef8051284/novasvg-0.11.6-cp312-abi3-win32.whl", hash = "sha256:b89cde320e010007630ba0910d184638149d9cbda0e8ffbb7a236fed42f5af9a", size = 1022186, upload-time = "2026-11-23T10:07:11.001Z" },
+    { url = "https://files.pythonhosted.org/packages/7a/e7/73ec3b46de3706a6508242ed843d038cc18fa4fb34279289e5023562bd12/novasvg-0.11.6-cp312-abi3-win_amd64.whl", hash = "sha256:2be923a9ec3750d18624a9de38503e99b1b4ce1942bd1477cce3b99b7393726a", size = 1118671, upload-time = "2026-11-23T10:07:12.337Z" },
 ]
 
 [[package]]

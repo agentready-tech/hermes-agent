@@ -51,6 +51,22 @@ async def _call_panel(connection, operation, **payload):
 
 
 @pytest.mark.asyncio
+async def test_assignment_result_is_separate_from_criteria_and_only_in_details(main_home, monkeypatch):
+    home, db = main_home
+    actor = _actor(db)
+    aid = _open(actor, 'Check prices', criteria='Compare all five')
+    with AssignmentStore(actor) as store:
+        store.close(aid, result='<think>private</think>Total 580')
+    _, connection = runtime(home, db, monkeypatch)
+    assert 'error' not in await resume(connection)
+    listing = await _call_panel(connection, 'assignments')
+    assert 'result' not in listing['goals'][0]
+    detail = (await _call_panel(connection, 'graph', project_id=aid))['goal']
+    assert detail['verification'] == 'Compare all five'
+    assert detail['result'] == 'Total 580'
+
+
+@pytest.mark.asyncio
 async def test_graph_surfaces_blocked_assignment_and_worker_status(main_home, monkeypatch):
     home, db = main_home
     main = _actor(db)

@@ -221,7 +221,7 @@ class WorkerControls:
         answers = {}
         reply = {'answers': answers, 'outcome': 'submitted'}
         for entry in questions:
-            answer = self._ask(entry['question'], entry['choices'], entry['multi_select'])
+            answer = self._ask(entry['question'], entry['choices'], entry['multi_select'], entry.get('surface'))
             if answer is _INTERRUPTED:
                 reply['outcome'] = 'cancelled'
                 break
@@ -231,7 +231,7 @@ class WorkerControls:
             answers[entry['qid']] = answer.strip() or None
         return reply
 
-    def _ask(self, question, choices, multi_select):
+    def _ask(self, question, choices, multi_select, surface=None):
         import uuid
         from tools.clarify_gateway import get_clarify_timeout
         timeout = get_clarify_timeout()  # the frozen worker config; <= 0 is unlimited, as on every surface
@@ -243,7 +243,8 @@ class WorkerControls:
             self.clarifications[prompt_id] = state
         try:
             self.channel.send('clarify', prompt_id=prompt_id, question=question,
-                              choices=list(choices or []), multi_select=bool(multi_select))
+                              choices=list(choices or []), multi_select=bool(multi_select),
+                              **({'surface': surface} if surface else {}))
             state['event'].wait(timeout if timeout > 0 else None)
             return state['answer']
         finally:
