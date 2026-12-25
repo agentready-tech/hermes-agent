@@ -103,9 +103,9 @@ def record_wake_assignments(agent: Any, prompt: str, kwargs: dict[str, Any]) -> 
                 ]
                 if data["criteria"]:
                     lines.append(f"Criteria: {data['criteria']}")
-                lines.append(f"Revision: {data['revision']}, generation: {data['generation']}, "
-                             f"missing: {data['missing_steps']}, open: {data['open_children']}, "
-                             f"report: {data['report_id']}, accepted: {data['accepted_id']}")
+                lines.append(f"step_key={data['step_key']!r}, revision={data['revision']!r}, generation={data['generation']}, "
+                             f"missing_steps={data['missing_steps']}, open_children={data['open_children']}, "
+                             f"report_id={data['report_id'] or 'null'}, accepted_id={data['accepted_id'] or 'null'}")
                 if data.get("pending_reason"):
                     lines.append(data["message"])
                 if "dependency_state" in data:
@@ -208,10 +208,16 @@ def review_open_assignments(agent: Any, final_response: Any = None) -> str | Non
         agent._assignment_reply = final_response
     agent._assignment_nudges = getattr(agent, "_assignment_nudges", 0) + 1
     agent._assignment_stalled = [item["assignment_id"] for item in stalled]
-    items = ", ".join(f"{item['assignment_id']} ({item['title']}), missing={item['missing_steps']}, "
-                      f"open={item['open_children']}, report={item['report_id']}" for item in stalled)
+    items = ", ".join(f"{item['assignment_id']} ({item['title']}), step_key={item['step_key']!r}, "
+                      f"revision={item['revision']!r}, missing_steps={item['missing_steps']}, "
+                      f"open_children={item['open_children']}, report_id={item['report_id'] or 'null'}"
+                      for item in stalled)
+    if any(item["missing_steps"] for item in stalled):
+        items += (". Only done children with matching step_key and revision satisfy missing_steps. "
+                  "If local criteria were recorded as child keys, flag the planning error instead of inventing child work")
     if assigned:
-        return f"[Assignment check] {items}. Complete missing steps and review child results or explain the blocker."
+        return (f"[Assignment check] {items}. Review your children's reports or explain the blocker. "
+                "Submit your own result in the final reply. Your parent handles acceptance and closure.")
     return (
         f"[Assignment check] Active assignment(s) have no running subagent and no scheduled timer: {items}. "
         "Continue with the next step, delegate to a subagent with assignment_id, schedule a follow-up timer "

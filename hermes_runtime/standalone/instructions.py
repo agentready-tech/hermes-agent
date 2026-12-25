@@ -60,6 +60,12 @@ MAIN_DELEGATION_INSTRUCTIONS = (
     "A pending-status yield does not mean the user task is finished."
 )
 
+MAIN_ORCHESTRATION_INSTRUCTIONS = (
+    "When planning delegation, choosing or isolating contexts, or replanning complex work, "
+    "the main coordinator must first read skill_view(name='dynamic-orchestration'). "
+    "Skip this for simple questions."
+)
+
 MAIN_GOOGLE_BROWSER_LOGIN_INSTRUCTIONS = (
     "## Google account browser sign-in\n"
     "For Google account browser sign-in, the main coordinator MUST first read skill_view(name='agentsee-google-browser-login'). "
@@ -137,8 +143,14 @@ MAIN_ASSIGNMENT_INSTRUCTIONS = (
     "Assignment IDs (asgn-...) and worker IDs (project-...) are separate: never pass an assignment_id as subagent_id.\n"
     "Use depends_on on open/update for required assignment IDs. Prepare one named persistent project "
     "with explicit assignment_id now. It starts automatically after all results are accepted. Do not poll. "
-    "Record required_steps and revision. Open child assignments with step_key and parent_assignment_id. "
-    "Accept a completed report with accept_report_id, reason and stable verified evidence, or return findings "
+    "Use required_steps only for stable keys of mandatory direct child assignments (e.g. ['A', 'B', 'C']). "
+    "Open each child with parent_assignment_id, the exact step_key and the parent's revision. "
+    "Keep a leaf's required_steps empty. Put its deliverable and checks in criteria. "
+    "Only done children at that revision clear missing_steps. Never remove mandatory steps. "
+    "As immediate parent, check assignment list for the current report_id. If null, no report is ready. "
+    "Never accept an agent-mail-... ID. Review the completed report for the current revision and generation. "
+    "Use its project-msg-... ID as "
+    "accept_report_id with reason and stable verified evidence, or return findings "
     "via send(report_id=...) to the same worker. Replace explicitly with replace_generation. "
     "For requires_human, confirm human_approved with the current revision only after the user agrees. "
     "Supply your own result before closing a parent. For completed work save the verified user-facing "
@@ -188,23 +200,44 @@ MAIN_INTEGRATION_INSTRUCTIONS = (
 )
 
 
-def install_main_delegation_instructions(agent):
-    """Install the common coordinator policy once; keep assigned workers on their native roles."""
+def _is_main_coordinator(agent) -> bool:
     from agent.delegation_context import is_delegated_child_process_context, owned_kanban_task
 
-    if (is_delegated_child_process_context() or owned_kanban_task() or getattr(agent, "side_agent", False)
-            or getattr(agent, "platform", None) in {"cron", "subagent"}):
+    return not (is_delegated_child_process_context() or owned_kanban_task() or getattr(agent, "side_agent", False)
+                or getattr(agent, "platform", None) in {"cron", "subagent"})
+
+
+def _orchestration_prompt(agent, prompt: str, system_skills: set[str] | None = None) -> str:
+    """Keep the pointer with the delegation policy when the library changes between turns."""
+    from agent.skill_utils import get_system_skill_names
+
+    plain = MAIN_DELEGATION_INSTRUCTIONS
+    routed = plain + "\n\n" + MAIN_ORCHESTRATION_INSTRUCTIONS
+    if "skill_view" in (getattr(agent, "valid_tool_names", None) or ()):
+        if system_skills is None:
+            system_skills = get_system_skill_names()
+        if "dynamic-orchestration" in system_skills:
+            return prompt if routed in prompt else prompt.replace(plain, routed, 1)
+    return prompt.replace(routed, plain, 1)
+
+
+def install_main_delegation_instructions(agent):
+    """Install the common coordinator policy once; keep assigned workers on their native roles."""
+    if not _is_main_coordinator(agent):
         return False
     existing = getattr(agent, "ephemeral_system_prompt", None) or ""
     from agent.skill_utils import get_system_skill_names
     from hermes_runtime.standalone.surfaces import HINT as DECISIONS
     policies = [MAIN_DELEGATION_INSTRUCTIONS, DECISIONS]
-    if "agentsee-google-browser-login" in get_system_skill_names():
+    system_skills = get_system_skill_names()
+    if "agentsee-google-browser-login" in system_skills:
         policies.append(MAIN_GOOGLE_BROWSER_LOGIN_INSTRUCTIONS)
     missing = [text for text in policies if text not in existing]
-    if not missing:
+    prompt = "\n\n".join(filter(None, [existing, *missing]))
+    prompt = _orchestration_prompt(agent, prompt, system_skills)
+    if prompt == existing:
         return False
-    agent.ephemeral_system_prompt = existing + ("\n\n" if existing else "") + "\n\n".join(missing)
+    agent.ephemeral_system_prompt = prompt
     return True
 
 
@@ -273,10 +306,11 @@ def install_execution_instructions(agent) -> None:
 
     owned = _owns_execution_policy(agent)
     previous = getattr(agent, "_agentsee_execution_suffix", "")
-    if not owned and not previous:
+    base = (getattr(agent, "ephemeral_system_prompt", None) or "").removesuffix(previous)
+    if MAIN_DELEGATION_INSTRUCTIONS in base and _is_main_coordinator(agent):
+        base = _orchestration_prompt(agent, base)
+    elif not owned and not previous:
         return
-
-    base = (agent.ephemeral_system_prompt or "").removesuffix(previous)
     suffix = ""
     if owned:
         suffix = ("\n\n" if base else "") + BROWSER_WORKING_TABS_INSTRUCTIONS

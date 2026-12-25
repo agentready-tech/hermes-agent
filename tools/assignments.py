@@ -764,6 +764,12 @@ class AssignmentStore:
         conn.execute("UPDATE delegated_projects SET paused=0 WHERE subagent_id=?", (project_id,))
         return generation, data["revision"]
 
+    @staticmethod
+    def _report_context(data, remaining):
+        return (f"Assignment report_id={data['report_id'] or 'null'}, revision={data['revision']!r}, "
+                f"generation={data['generation']}, missing_steps={remaining['missing_steps']}, "
+                f"open_children={remaining['open_children']}.")
+
     def _decision(self, conn, data, fields):
         mid = fields.get("accept_report_id")
         if not mid:
@@ -776,11 +782,17 @@ class AssignmentStore:
             (mid, data["assignment_id"], data["generation"], data["revision"]),
         ).fetchone()
         if not row or mid != data["report_id"] or (row[0] and tuple(row) != ("accepted", reason, evidence)):
-            raise ValueError("Stale or conflicting report")
+            context = self._report_context(data, requirements(conn, data))
+            raise ValueError(
+                f"Stale or conflicting report. {context} "
+                "Only a completed project-msg-... matching this report_id, revision and generation can be accepted. "
+                "A null report_id means no report is ready. Never accept an agent-mail ID."
+            )
         if not row[0]:
             remaining = requirements(conn, data)
             if remaining["open_children"] or remaining["missing_steps"]:
-                raise ValueError("Cannot accept a report while steps are outstanding")
+                context = self._report_context(data, remaining)
+                raise ValueError(f"Cannot accept a report while steps are outstanding. {context}")
             conn.execute(
                 "UPDATE delegated_project_messages SET decision='accepted',reason=?,evidence=? WHERE message_id=?",
                 (reason, evidence, mid),
@@ -1079,7 +1091,14 @@ _SCHEMA_FIELDS.update({key: {"type": "string"} for key in _UPDATE | _OPEN | {"re
 _SCHEMA_FIELDS.update(resources={"type": "array", "items": {"type": "string"}},
                       depends_on={"type":"array", "items":{"type":"string"}, "uniqueItems":True,
                                  "description":"Open/update only. Replace required assignment IDs before first start."},
-                      required_steps={"type":"array", "items":{"type":"string"}},
+                      required_steps={"type": "array", "items": {"type": "string"},
+                                      "description": "Stable step_key values of mandatory direct children only. "
+                                      "Leave empty for a leaf. Put local work and checks in criteria. Keys cannot be removed."},
+                      step_key={"type": "string", "description": "Open only. Exact child key from the parent's "
+                                "required_steps for a mandatory step. Match the parent's revision."},
+                      accept_report_id={"type": "string", "description": "Use the assignment list report_id (project-msg-...) "
+                                        "only after reviewing a completed result for this revision and generation. "
+                                        "Null means no report. Never use an agent-mail ID."},
                       requires_human={"type":"boolean"}, human_approved={"type":"boolean"},
                       replace_generation={"type":"integer"})
 _OP_FIELDS = {
