@@ -110,6 +110,7 @@ def test_new_employee_admits_one_hidden_introduction_without_a_viewer(monkeypatc
     asyncio.run(introduce_employee(tmp_path, panel))
     resume, submit, retry_resume, retry_submit = client.rpc.await_args_list
     assert (retry_resume, retry_submit) == (resume, submit)
+    assert (tmp_path / "panel-introduction-admitted").is_file()
     assert resume.args == ("session.resume",)
     assert submit.args == ("prompt.submit",)
     assert submit.kwargs["session_id"] == resume.kwargs["session_id"] == "agentready_home"

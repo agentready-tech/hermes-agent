@@ -11,6 +11,7 @@ from typing import Any, Dict, Mapping, Optional
 from hermes_constants import display_hermes_home
 from agent.prompt_cache_boundary import register_stable_prefix
 from agent.skill_preprocessing import load_skills_config as _load_skills_config, preprocess_skill_content
+from agent.skill_library import current_library, pin_library
 from agent.skill_utils import AMBIGUOUS_SKILL_PREFIX
 
 logger = logging.getLogger(__name__)
@@ -246,12 +247,14 @@ def _resolve_skill_commands_project() -> Optional[str]:
     return str(root) if root is not None else None
 
 
+@pin_library
 def _load_skill_payload(skill_identifier: str, task_id: str | None = None) -> tuple[dict[str, Any], Path | None, str] | None:
     """Load a skill by name/path and return (loaded_payload, skill_dir, display_name)."""
     from agent.safe_worker_policy import safe_worker_enabled
 
     if safe_worker_enabled():
         return None
+    current_library().require_readable()
     raw_identifier = (skill_identifier or "").strip()
     if not raw_identifier:
         return None
@@ -509,6 +512,13 @@ def _scan_skill_md(skill_md: Path, disabled: set, seen_names: set, commands: dic
                          "skill_md_path": str(skill_md), "skill_dir": str(skill_md.parent)}
 
 
+def _command_identity() -> tuple:
+    identity = (_resolve_skill_commands_platform(), _resolve_skill_commands_home(), _resolve_skill_commands_project())
+    state = current_library().require_readable()
+    return (*identity, state.assignment) if state.status == "published" else identity
+
+
+@pin_library
 def scan_skill_commands() -> dict[str, dict[str, Any]]:
     """Scan skill dirs and return {"/skill-name": {name, description, skill_md_path, skill_dir}}.
     Builds a local map and publishes once at the end: writing straight into the
@@ -518,7 +528,7 @@ def scan_skill_commands() -> dict[str, dict[str, Any]]:
 
     if safe_worker_enabled():
         return {}
-    key = (_resolve_skill_commands_platform(), _resolve_skill_commands_home(), _resolve_skill_commands_project())
+    key = _command_identity()
     # Build into a local map and publish once, at the end. Writing straight into the global made a scan's
     # partial results visible to everything else in the process: a second, overlapping scan deduped against
     # its own (empty) ``seen_names`` but collided against the first scan's already- published slugs, logging
@@ -551,6 +561,7 @@ def scan_skill_commands() -> dict[str, dict[str, Any]]:
     return commands
 
 
+@pin_library
 def get_skill_commands() -> dict[str, dict[str, Any]]:
     """Return the current skill commands mapping (scan first if empty). Rescans
     when the platform scope (one gateway serving Telegram and Discord) or the
@@ -563,7 +574,7 @@ def get_skill_commands() -> dict[str, dict[str, Any]]:
 
     if safe_worker_enabled():
         return {}
-    key = (_resolve_skill_commands_platform(), _resolve_skill_commands_home(), _resolve_skill_commands_project())
+    key = _command_identity()
     with _publish_lock:
         cached = _skill_commands_by_key.get(key)
     if cached is not None:
@@ -671,10 +682,11 @@ def _merge_interactive_skill_commands(
     return commands
 
 
+@pin_library
 def get_interactive_skill_commands() -> dict[str, dict[str, Any]]:
     """Filesystem skills plus profile-scoped plugin skills; never use for
     messaging/native command menus (plugin skills are CLI/TUI/desktop only)."""
-    identity = (_resolve_skill_commands_platform(), _resolve_skill_commands_home(), _resolve_skill_commands_project())
+    identity = _command_identity()
     commands = _merge_interactive_skill_commands(get_skill_commands(), get_plugin_skill_commands())
     with _publish_lock:
         _last_interactive_skill_commands_by_key[identity] = dict(commands)
@@ -704,7 +716,7 @@ def reload_skills() -> dict[str, Any]:
     skills are called by name, so ``/reload-skills`` costs no cache reset. The
     plugin projection is rebuilt too, so a plugin enabled/disabled/installed
     since the last scan shows up without a restart."""
-    key = (_resolve_skill_commands_platform(), _resolve_skill_commands_home(), _resolve_skill_commands_project())
+    key = _command_identity()
     with _publish_lock:
         before_commands = _last_interactive_skill_commands_by_key.get(key)
     if before_commands is None:
@@ -825,6 +837,7 @@ def _disabled_skill_names(platform: str | None = None) -> set:
         return set()
 
 
+@pin_library
 def _load_skill_blocks(
     identifiers: list[str], load, activation_note, task_id: str | None, *,
     missing_label=lambda ident: ident, disabled_names: set | None = None, disabled_as_missing: bool = False,
@@ -836,6 +849,7 @@ def _load_skill_blocks(
     disabled go to ``disabled`` (or ``missing`` when *disabled_as_missing*).
     Canonical names in *already_loaded* (e.g. skills.auto_load) count as resolved
     but render no block, so one skill never lands in the prompt twice."""
+    protected = current_library().require_readable().profession_skills
     loaded_names: list[str] = []
     missing: list[str] = []
     disabled: list[str] = []
@@ -850,7 +864,7 @@ def _load_skill_blocks(
             missing.append(missing_label(identifier))
             continue
         skill_name = loaded[2]
-        if disabled_names and (skill_name in disabled_names or identifier in disabled_names
+        if disabled_names and skill_name not in protected and (skill_name in disabled_names or identifier in disabled_names
                                or (":" in skill_name and skill_name.split(":", 1)[1] in disabled_names)):
             if disabled_as_missing:
                 missing.append(identifier)

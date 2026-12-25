@@ -17,7 +17,8 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
 from hermes_constants import get_hermes_home
-from agent.skill_utils import is_excluded_skill_path, is_external_skill_path, is_protected_system_skill_path
+from agent.skill_library import current_library, pin_library
+from agent.skill_utils import profession_write_error, is_excluded_skill_path, is_external_skill_path, is_protected_system_skill_path
 from utils import atomic_write_text
 
 logger = logging.getLogger(__name__)
@@ -586,9 +587,12 @@ def forget(skill_name: str) -> None:
 
 
 # --- Archive / restore ---
+@pin_library
 def _relocate(src: Path, dest: Path, skill_name: str, action: str, **capture_kwargs: Any) -> tuple[bool, str]:
     """Move *src* to *dest* for *action* ("archive" | "restore") inside a best-effort audit-ledger entry, then apply
     suppression + state side effects; rename falls back to shutil.move across devices."""
+    if error := profession_write_error(skill_name, src, dest, recursive=True):
+        return False, error
     if is_protected_builtin(skill_name) or any(is_protected_system_skill_path(p) for p in (src, dest)):
         return False, "Image-owned skills are read-only to the curator"
     try:
@@ -619,10 +623,18 @@ def _relocate(src: Path, dest: Path, skill_name: str, action: str, **capture_kwa
     return True, f"{action}d to {dest}"
 
 
+@pin_library
 def archive_skill(skill_name: str) -> tuple[bool, str]:
     """Move a curator-eligible skill dir to ``.archive/`` (flattened; timestamp suffix on collision). Never hub;
     bundled built-ins only with ``curator.prune_builtins`` (and then suppressed from re-seeding)."""
+    if error := profession_write_error(skill_name):
+        return False, error
     skill_dir = _find_skill_dir(skill_name)
+    if skill_dir is None and current_library().profession_skills:
+        from tools.skill_manager_tool import _find_skill
+        alias = _find_skill(skill_name)
+        if alias and (error := profession_write_error(skill_name, alias["path"])):
+            return False, error
     if skill_dir is None and _find_external_skill_dir(skill_name) is not None:
         return False, _external_read_only_message(skill_name)
     if not is_curation_eligible(skill_name, skill_dir):
@@ -649,9 +661,12 @@ def archive_skill(skill_name: str) -> tuple[bool, str]:
     return _relocate(skill_dir, dest, skill_name, "archive", complete_package=True, skill=skill_name)
 
 
+@pin_library
 def restore_skill(skill_name: str) -> tuple[bool, str]:
     """Move an archived skill back to the flat layout (nesting NOT reconstructed). Refuses a name now colliding with
     a hub skill, or a bundled built-in unless ``curator.prune_builtins`` is on (restoring lifts a prune)."""
+    if error := profession_write_error(skill_name):
+        return False, error
     if is_hub_installed(skill_name):
         return False, f"skill '{skill_name}' is now hub-installed; restore would shadow the upstream version"
     if is_bundled(skill_name) and not _prune_builtins_enabled():

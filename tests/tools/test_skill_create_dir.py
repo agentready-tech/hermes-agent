@@ -115,8 +115,10 @@ class TestDiscovery:
         brain.mkdir()
         _write_config(isolated_home, f"skills:\n  create_dir: {brain}\n")
         dirs = [d.resolve() for d in get_all_skills_dirs()]
-        assert dirs[0] == (isolated_home / "skills").resolve()
-        assert brain.resolve() in dirs
+        from agent.skill_utils import get_system_skill_roots
+        expected = [root.resolve() for root in get_system_skill_roots() if root.is_dir()]
+        expected.extend([(isolated_home / "skills").resolve(), brain.resolve()])
+        assert dirs[:len(expected)] == expected
 
     def test_missing_create_dir_not_scanned(self, isolated_home, tmp_path):
         from agent.skill_utils import get_all_skills_dirs
