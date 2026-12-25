@@ -265,6 +265,32 @@ def admit_cron(job, *, extra_prompt=None, cancel_event=None, execution_id=None):
     return _admit_job_prompt(job_id, request_id, prompt, metadata, job.get("assignment_route"))
 
 
+def review_ended_timer(job):
+    """Ask main to settle an open assignment without replaying the timer's instructions."""
+    from cron.jobs import list_assignment_jobs
+
+    aid = job["assignment_id"]
+    route = job.get("assignment_route")
+    if not route:
+        return False
+
+    def check(conn):
+        _check_main_timer(conn, aid, route)
+        if list_assignment_jobs(aid, active_only=True):
+            raise _TimerRejected("another_timer")
+
+    jid = job["id"]
+    prompt = (f"The last scheduled check for assignment {aid} has ended. Review the saved results. "
+              "Do not repeat the scheduled action. Close completed work or record the outstanding "
+              "blocker and next step. Report the outcome to the user.")
+    try:
+        _admit_scheduled_prompt(prompt, f"{jid}:ended", {"assignment_id": aid, "job_id": jid},
+                                before_write=check)
+    except _TimerRejected:
+        return False
+    return True
+
+
 def _admit_job_prompt(job_id, request_id, prompt, metadata, route):
     from functools import partial
 

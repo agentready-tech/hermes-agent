@@ -2320,10 +2320,10 @@ def remove_job(job_id: str) -> bool:
     canonical_id = job["id"]
     with _jobs_lock():
         jobs = load_jobs()
-        original_len = len(jobs)
-        jobs = [j for j in jobs if j["id"] != canonical_id]
-        if len(jobs) == original_len:
+        removed = next((j for j in jobs if j["id"] == canonical_id), None)
+        if removed is None:
             return False
+        jobs = [j for j in jobs if j["id"] != canonical_id]
         # Resolve BEFORE saving so a legacy unsafe ID fails closed without a half-applied removal.
         job_output_dir = _job_output_dir(canonical_id)
         save_jobs(jobs, removed_ids={canonical_id})
@@ -2341,7 +2341,9 @@ def remove_job(job_id: str) -> bool:
         _fence_key = f"{_current_cron_store().cron_dir.resolve()}::{canonical_id}"
         with _fire_fence_locks_guard:
             _fire_fence_locks.pop(_fence_key, None)
-        return True
+    if is_job_runnable(removed) and not is_terminal_job(removed):
+        _review_ended_timers([removed])
+    return True
 
 
 def _set_alert_flag(job_id: str, field: str, value: bool) -> bool:
@@ -2512,6 +2514,8 @@ def mark_job_run(
     consumed fire when the provider reopens; manual runs retain the natural schedule
     (cron/quota_hold.py, #89376).
     """
+    ended = []
+
     def apply(jobs, _i, job):
         if execution_id is not None and execution_id in job.get("canonical_completions", []):
             return True
@@ -2527,7 +2531,11 @@ def mark_job_run(
         if execution_id is not None:  # retire ids recovery can no longer replay; latest stays last
             from cron.scheduler_authority import replayable_completions as live
             job["canonical_completions"] = [*live(job_id, job.get("canonical_completions")), execution_id]
+        was_running = is_job_runnable(job) and not is_terminal_job(job)
         _advance_after_run(job, now, ladder_rung=ladder_rung)
+        # A normal final admission already wakes its owner. A quiet monitor does not.
+        if was_running and job.get("state") == "completed" and job["last_status"] != "admitted":
+            ended.append(job)
         from cron import quota_hold
         from cron.unreachable_retry import clear_state, plan_retry
 
@@ -2550,7 +2558,10 @@ def mark_job_run(
             return False
         return found
 
-    return _under_fire_fence(job_id, locked)
+    marked = _under_fire_fence(job_id, locked)
+    if ended:
+        _review_ended_timers(ended)
+    return marked
 
 
 def _write_oneshot_diagnostic(job: dict[str, Any], text: str, what: str) -> bool:
@@ -2997,6 +3008,10 @@ def list_assignment_jobs(assignment_id: str, *, active_only: bool = False) -> li
             continue
         if active_only:
             from hermes_runtime.standalone.events import assignment_route
+            next_run = _parse_aware(norm.get("next_run_at"))
+            expires = _parse_aware(norm.get("expires_at"))
+            if not next_run or (expires and not _instant_before(next_run, expires)):
+                continue
             if _assignment_gate_action(norm, False, {}, _hermes_now()) != "allow":
                 continue
             if norm.get("assignment_route") and norm["assignment_route"] != assignment_route(cid):
@@ -3036,6 +3051,19 @@ def set_assignment_jobs_paused(assignment_id: str, paused: bool) -> int:
     return changed
 
 
+def _review_ended_timers(ended):
+    """Request one decision per assignment, outside the scheduler's file locks."""
+    from hermes_runtime.standalone.events import is_main_schedule, review_ended_timer
+
+    reviewed = set()
+    for job in ended:
+        aid = job.get("assignment_id")
+        if not aid or aid in reviewed or not is_main_schedule(job):
+            continue
+        if review_ended_timer(job):
+            reviewed.add(aid)
+
+
 def _filter_expired_and_assignment_jobs(
     due: list[dict[str, Any]], snapshot: list[dict[str, Any]], now: datetime
 ) -> list[dict[str, Any]]:
@@ -3049,11 +3077,25 @@ def _filter_expired_and_assignment_jobs(
         and _assignment_gate_action(job, has_table, statuses, now) == "disable"
     }
     if disable_ids:
+        # Expired jobs are already excluded from active timers. Commit the wake
+        # first so an unavailable inbox leaves the same job for the next scan.
+        import sqlite3
+        ended = [job for job in snapshot if job.get("id") in disable_ids
+                 and is_job_runnable(job) and job.get("assignment_id")
+                 and (expiry := _parse_aware(job.get("expires_at")))
+                 and _instant_at_or_before(expiry, now)]
+        if ended:
+            try:
+                _review_ended_timers(ended)
+            except sqlite3.OperationalError:
+                logger.warning("Deferring expired timer reviews until next scan", exc_info=True)
+                disable_ids.difference_update(job["id"] for job in ended)
         with _jobs_lock():
             raw_jobs = load_jobs()
             changed = False
             for rj in raw_jobs:
-                if rj.get("id") in disable_ids and not is_terminal_job(rj):
+                if (rj.get("id") in disable_ids and not is_terminal_job(rj)
+                        and _assignment_gate_action(rj, has_table, statuses, now) == "disable"):
                     _complete_job_record(rj)
                     changed = True
             if changed:
