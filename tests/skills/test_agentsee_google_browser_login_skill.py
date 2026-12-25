@@ -117,14 +117,21 @@ def test_suppression_optout_and_disabled_only_leave_platform_skill_required(libr
 
 
 def test_unrelated_precedence_stays_project_local_create_external(library, monkeypatch):
-    home, _bundle, _system = library
+    home, bundle, _system = library
     roots = [home / 'project', home / 'skills', home / 'create', home / 'external']
     for idx, root in enumerate(roots):
         write_skill(root, 'ordinary', f'Layer {idx}.')
     monkeypatch.setattr(su, 'get_project_skills_dirs', lambda: [roots[0]])
     monkeypatch.setattr(su, 'get_skill_create_dir', lambda: roots[2])
     monkeypatch.setattr(su, 'get_external_skills_dirs', lambda: [roots[3]])
-    assert [tier for tier, root in su.get_skill_search_roots()] == [-1, 0, 1, 2, 3]
+    assert su.TIER_SYSTEM < su.TIER_PROFESSION < su.TIER_PROJECT
+    assert su.get_skill_search_roots() == [
+        (su.TIER_SYSTEM, bundle / "agentsee"),
+        (su.TIER_PROJECT, roots[0]),
+        (su.TIER_LOCAL, roots[1]),
+        (su.TIER_CREATE_DIR, roots[2]),
+        (su.TIER_EXTERNAL, roots[3]),
+    ]
     for idx, root in enumerate(roots):
         assert f'Layer {idx}.' in json.loads(st.skill_view('ordinary', preprocess=False))['content']
         shutil.rmtree(root / 'ordinary')
