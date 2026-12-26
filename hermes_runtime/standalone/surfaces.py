@@ -9,10 +9,14 @@ from uuid import uuid4
 CATALOG = "https://agent-see.ai/catalogs/decisions/v1"
 HINT = (
     "For an interactive decision (especially comparing options), use clarify with one question, "
-    "choices and blocks. Compose Text, Table and BarChart in reading order. Prefer actual data, "
+    "choices and blocks. Compose Text, Metric, Progress, Steps, Table and BarChart in reading order. Prefer actual data, "
     "label units, and keep the question short. Example blocks: "
     '[{"component":"Table","title":"Offers","columns":["Name","Price"],"rows":[["A","12"],["B","9"]]},'
     '{"component":"BarChart","title":"Price, EUR","labels":["A","B"],"values":[12,9]}]. '
+    "For a live work card call clarify with questions=[{display_only:true,blocks:[...]}] without a question. "
+    "This returns immediately. To update it in this turn, include the returned surface_id and ALL current blocks. "
+    "Show meaningful milestones only. Keep an existing chart present. To finish with a choice use the same "
+    "surface_id with question and choices instead of display_only. "
     "Ask only if input is needed. Use a new card for a revised decision. Never ask for secrets or "
     "use a decision as a privileged action approval."
 )
@@ -23,10 +27,15 @@ def clarify_schema(definition: dict) -> dict:
     if not enabled():
         return definition
     result = deepcopy(definition)
-    item = result["function"]["parameters"]["properties"]["questions"]["items"]["properties"]
+    entry = result["function"]["parameters"]["properties"]["questions"]["items"]
+    entry.pop("required", None)
+    item = entry["properties"]
+    item["display_only"] = {"type": "boolean", "description": "True for a nonblocking card with blocks only, no question or choices."}
+    item["surface_id"] = {"type": "string", "description": "Update a live card from this turn using its returned id."}
     result["function"]["description"] += (
         " For a decision card with blocks, offer up to 8 distinct choices in a single question. "
-        "These choices are shown verbatim without automatic recommendations."
+        "These choices are shown verbatim without automatic recommendations. "
+        "For a nonblocking display_only card, omit question and choices and include blocks."
     )
     item["choices"]["maxItems"] = 8
     strings = {"type": "array", "items": {"type": "string"}}
@@ -34,8 +43,12 @@ def clarify_schema(definition: dict) -> dict:
         "type": "array", "minItems": 1, "maxItems": 6,
         "description": "Optional A2UI decision card. One question, single selection or free text.",
         "items": {"type": "object", "required": ["component"], "properties": {
-            "component": {"type": "string", "enum": ["Text", "Table", "BarChart"]},
+            "component": {"type": "string", "enum": ["Text", "Table", "BarChart", "Metric", "Progress", "Steps"]},
             "text": {"type": "string"}, "title": {"type": "string"},
+            "value": {"type": "string", "description": "Metric value with units"},
+            "completed": {"type": "integer", "minimum": 0, "description": "Finished count for Progress or Steps"},
+            "total": {"type": "integer", "minimum": 1, "description": "Total count for Progress"},
+            "steps": {**strings, "description": "Ordered labels for Steps, up to 12"},
             "columns": strings, "rows": {"type": "array", "items": strings},
             "labels": strings, "values": {"type": "array", "items": {"type": "number"}},
         }},
@@ -62,6 +75,16 @@ def _block(raw: dict) -> dict:
     if kind == "Text":
         return {"component": kind, "text": _text(raw.get("text"), 600)}
     title = _text(raw.get("title"))
+    if kind == "Metric":
+        return {"component": kind, "title": title, "value": _text(raw.get("value"), 48)}
+    if kind in {"Progress", "Steps"}:
+        steps = _strings(raw.get("steps"), 12) if kind == "Steps" else None
+        total = len(steps) if steps else raw.get("total")
+        done = raw.get("completed")
+        if type(total) is not int or type(done) is not int or not 0 <= done <= total or not 1 <= total <= 10**9:
+            raise ValueError("Expected a completed count between zero and a positive total")
+        return {"component": kind, "title": title, "completed": done,
+                **({"steps": steps} if steps else {"total": total})}
     if kind == "Table":
         columns = _strings(raw.get("columns"), 6)
         rows = raw.get("rows")
@@ -79,7 +102,7 @@ def _block(raw: dict) -> dict:
         ):
             raise ValueError("Expected a non-negative number for each chart label")
         return {"component": kind, "title": title, "labels": labels, "values": values}
-    raise ValueError("Allowed A2UI blocks: Text, Table, BarChart")
+    raise ValueError("Allowed A2UI blocks: Text, Table, BarChart, Metric, Progress, Steps")
 
 
 def decision(item: dict) -> list[dict]:
@@ -89,11 +112,15 @@ def decision(item: dict) -> list[dict]:
     components = [{"id": f"b{i}", **_block(raw)} for i, raw in enumerate(blocks)]
     if sum(c["component"] == "BarChart" for c in components) > 1:
         raise ValueError("Only one chart per decision")
-    choices = _strings(item["choices"], 8) if item.get("choices") else []
-    if len(set(choices)) != len(choices):
-        raise ValueError("Use unique choices")
-    components.append({"id": "answer", "component": "AnswerForm", "label": _text(item["question"], 500),
-                       "choices": choices, "action": {"event": {"name": "answer"}}})
+    if item.get("display_only") is True:
+        if "choices" in item or "question" in item:
+            raise ValueError("A display card cannot ask for input")
+    else:
+        choices = _strings(item["choices"], 8) if item.get("choices") else []
+        if len(set(choices)) != len(choices):
+            raise ValueError("Use unique choices")
+        components.append({"id": "answer", "component": "AnswerForm", "label": _text(item.get("question"), 500),
+                           "choices": choices, "action": {"event": {"name": "answer"}}})
     root = {"component": "Card", "id": "root", "children": [c["id"] for c in components]}
     surface = uuid4().hex
     messages = [

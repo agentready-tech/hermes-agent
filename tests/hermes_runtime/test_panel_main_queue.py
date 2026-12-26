@@ -365,3 +365,40 @@ async def test_catalog_oauth_uses_the_originating_chats_secret_prompt(main_home,
     assert 'connect_url' not in target
     assert code not in json.dumps([frames, prompts, result])
     assert not (main_home[0] / '.env').exists()
+
+
+@pytest.mark.asyncio
+async def test_panel_work_card_stays_in_panel_on_telegram_owned_main(main_chat):
+    from gateway.config import Platform
+    from gateway.run_turn_runner import TurnRunner
+    from gateway.session_cli_turn import cli_turn_scope
+    from gateway.session_events import SessionEvents
+    from gateway.session_sudo_prompt import resolve
+    from tools.clarify_tool import clarify_tool
+    from tests.waiting import async_wait_until
+
+    events, frames = SessionEvents(), []
+    events.fanout.attach(SimpleNamespace(write=lambda frame: frames.append(frame) or True))
+    authority = SimpleNamespace(sessions={"agentready_home": SimpleNamespace(event_stream=events)},
+                                publish_execution=lambda sid, gen, kind, data: events.publish(sid, data, event_type=kind))
+    turn = TurnRunner.__new__(TurnRunner)
+    turn._approval_owner = (authority, "agentready_home", 1)
+    turn._work_cards = {}
+    turn._ctx = SimpleNamespace(source=SimpleNamespace(platform=Platform.TELEGRAM),
+                                inbound_message_id="panel-admission", _run_still_current=lambda: True)
+    blocks = [{"component": "Metric", "title": "Цена", "value": "95 ₽"}]
+    with cli_turn_scope("panel-admission", {"clarify_batch": True}):
+        initial = json.loads(clarify_tool([{"display_only": True, "blocks": blocks}], turn._clarify_callback_sync))
+        sid = initial["surface_id"]
+        await async_wait_until(lambda: bool(frames), timeout=5, what="work card update")
+        assert frames[-1]["params"]["type"] == "surface.update"
+        item = {"question": "Кто?", "choices": ["A", "B"], "blocks": blocks, "surface_id": sid}
+        task = asyncio.create_task(asyncio.to_thread(clarify_tool, [item], turn._clarify_callback_sync))
+        await async_wait_until(lambda: task.done() or frames[-1].get("method") == "clarify",
+                               timeout=5, what="work card question")
+        request = frames[-1]
+        assert resolve({"jsonrpc": "2.0", "id": request["id"], "result": {"answers": {"q0": "B"}}})
+        assert json.loads(await task)["responses"][0]["user_response"] == "B"
+        assert request["params"]["questions"][0]["surface"][0]["createSurface"]["surfaceId"] == sid
+        await async_wait_until(lambda: frames[-1].get("method") == "event", timeout=5, what="settled card")
+        assert frames[-1]["params"]["payload"]["answer"] == "B"

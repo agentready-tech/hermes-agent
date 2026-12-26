@@ -182,3 +182,26 @@ def test_panel_turn_runner_silence_buffer_and_interim_filter():
     assert published == []
     tr._finish_stream_consumer({'final_response': 'No', 'messages': []}, [], None)
     assert published == [('message.delta', {'text': 'No'})]
+
+
+@pytest.mark.asyncio
+async def test_resume_in_flight_card_before_turn_commit_preserves_archive_cursor(main_home, monkeypatch):
+    from hermes_runtime.standalone.surfaces import decision
+    from tui_gateway.contracts.canonical_sessions import CanonicalSnapshot
+
+    home, db = main_home
+    authority, connection = runtime(home, db, monkeypatch)
+    request = {"id": 1, "method": "session.resume", "params": {"session_id": MAIN, "history_native": True}}
+    first = (await connection.dispatch(request))["result"]
+    generation = first["execution_generation"]
+    authority.executing[MAIN] = generation
+    surface = decision({"blocks": [{"component": "Text", "text": "In progress"}], "display_only": True})
+    for revision in (1, 2):
+        surface[1]["updateComponents"]["revision"] = revision
+        authority.publish_execution(MAIN, generation, "surface.update", {"surface": json.loads(json.dumps(surface))})
+    authority.publish_execution(MAIN, generation + 1, "surface.update", {"surface": []})
+    result = (await connection.dispatch(request))["result"]
+    assert result["history"] == first["history"]
+    typed = CanonicalSnapshot.model_validate(result)
+    assert len(typed.messages) == len(first["messages"]) + 1
+    assert typed.messages[-1].content["responses"][0]["surface"] == surface

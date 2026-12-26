@@ -60,8 +60,11 @@ def _normalize_questions(questions) -> tuple:
         if not isinstance(item, dict):
             return None, f"questions[{index}] must be an object. {_SHAPE}"
         text = str(item.get("question") or "").strip()
-        if not text:
+        display = item.get("display_only") is True
+        if not text and not display:
             return None, f"questions[{index}].question must be non-empty text."
+        if ("surface_id" in item or display) and "blocks" not in item:
+            return None, "A live card needs blocks."
         if "blocks" in item:
             from hermes_runtime.adapters.hermes import enabled
             from hermes_runtime.standalone.surfaces import decision
@@ -71,8 +74,13 @@ def _normalize_questions(questions) -> tuple:
                 surface = decision(item)
             except ValueError as exc:
                 return None, str(exc)
+            if "surface_id" in item and (not isinstance(item["surface_id"], str) or not item["surface_id"]):
+                return None, "Invalid surface_id"
+            live = {"replace": item.get("surface_id"), "display_only": display}
+            if display:
+                return [{"surface": surface, **live}], None
             form = surface[1]["updateComponents"]["components"][-1]
-            normalized.append({"qid": "q0", "question": text, "surface": surface,
+            normalized.append({"qid": "q0", "question": text, "surface": surface, **live,
                                "choices": form["choices"], "choices_offered": form["choices"], "multi_select": False})
             continue
         choices = item.get("choices")
@@ -130,12 +138,25 @@ def clarify_tool(questions, callback: Optional[Callable] = None) -> str:
         return tool_error(error)
     if callback is None:
         return tool_error(_UNAVAILABLE)
+    if normalized[0].get("display_only"):
+        entry = normalized[0]
+        try:
+            result = callback(normalized)
+        except Exception:
+            return tool_error("Card delivery failed")
+        if result.get("outcome") != "displayed":
+            return tool_error(result.get("notice") or "Live cards unavailable")
+        surface = entry["surface"]
+        return json.dumps({"outcome": "displayed", "surface_id": surface[0]["createSurface"]["surfaceId"],
+                           "responses": [{"status": "displayed", "surface": surface}]}, ensure_ascii=False)
     from tools.human_input_hooks import human_input_request
     # Observers see the questions only; the answers stay in the tool result.
     with human_input_request("clarify", prompt="\n".join(q["question"] for q in normalized)) as human:
         try:
             reply = callback(normalized)
             human.outcome = str(reply.get("outcome") or "")
+            if normalized[0].get("replace") and human.outcome == "undelivered":
+                return tool_error(reply.get("notice") or "Card delivery failed")
             return _result(normalized, reply)
         except Exception as exc:
             human.outcome = "error"

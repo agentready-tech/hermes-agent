@@ -138,6 +138,14 @@ async def rpc(connection, ref, params):
 
 async def read_page(connection, ref, **params):
     authority = connection.authority
+    # Capture before reading the archive. Updates after attach are also streamed and
+    # Panel merges both sources by surface id and revision, independently of the cursor.
+    live = authority.sessions[ref.session_id]
+    with live.event_stream.lock:
+        cards = tuple(live.work_cards.values()) if not params else ()
     result = await asyncio.to_thread(
         history_page, authority.db, authority.physical_target(ref), authority.profile_id, **params)
+    for card in cards:
+        response = {"surface": card["surface"], "user_response": card.get("answer")}
+        result["messages"].append({"role": "tool", "name": "clarify", "content": {"responses": [response]}})
     return {'session_id': ref.session_id, **result}

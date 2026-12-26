@@ -151,6 +151,8 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
     def __init__(self, runner: GatewayRunner, ctx: TurnContext) -> None:
         self._runner = runner
         self._ctx = ctx
+        # Delivery receipts stay on this turn, never in the model's arguments or shared profile state.
+        self._work_cards: dict[str, tuple[int, dict]] = {}
         self._panel_silence_buf: list[str] = []
         self._panel_silence_passed = False
         from gateway.session_authorities import active_authority
@@ -580,6 +582,53 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         return result
 
     def _clarify_callback_sync(self, questions) -> dict:
+        item = questions[0]
+        if not (item.get("display_only") or item.get("replace")):
+            return self._ask_questions(questions)
+        from gateway.run_turn_progress import local_viewer_turn
+        from hermes_runtime.sessions import HOME_SESSION_ID
+
+        owner = self._approval_owner
+        if not owner or owner[1] != HOME_SESSION_ID or not self._ctx._run_still_current():
+            return {"outcome": "undelivered", "notice": "Live cards require an active employee turn"}
+        surface = item["surface"]
+        update = surface[1]["updateComponents"]
+        sid = item.get("replace") or update["surfaceId"]
+        if item.get("replace") and sid not in self._work_cards:
+            return {"outcome": "undelivered", "notice": "Unknown or closed card in this turn"}
+        version, receipt = self._work_cards.get(sid, (0, {}))
+        surface[0]["createSurface"]["surfaceId"] = update["surfaceId"] = sid
+        update["revision"] = version + 1
+        # A Panel admission can share a session whose stored origin is Telegram.
+        # Keep a live card and its final prompt on the submitting surface.
+        panel = local_viewer_turn(self)
+        if not item["display_only"]:
+            if panel:
+                from gateway.session_clarify_batch import ask_clarify_batch
+                reply = ask_clarify_batch(self, questions)
+            else:
+                item["receipt"] = receipt
+                reply = self._ask_questions(questions)
+            if reply["outcome"] != "undelivered":
+                del self._work_cards[sid]
+                self._publish_execution("surface.update", {
+                    "surface": surface, "answer": (reply.get("answers") or {}).get(item["qid"]) or ""})
+            return reply
+        if not panel:
+            adapter = self._ctx._status_adapter
+            if not self._status_live() or not hasattr(type(adapter), "update_work_card"):
+                return {"outcome": "undelivered", "notice": "This channel does not support live cards"}
+            future = self._schedule(adapter.update_work_card(
+                self._ctx._status_chat_id, surface, receipt, self._ctx._status_thread_metadata),
+                "Work card delivery failed")
+            if future is None:
+                return {"outcome": "undelivered"}
+            receipt = future.result(timeout=30)
+        self._work_cards[sid] = (version + 1, receipt)
+        self._publish_execution("surface.update", {"surface": surface})
+        return {"outcome": "displayed"}
+
+    def _ask_questions(self, questions) -> dict:
         """Answer the clarify tool's questions (clarify_tool's synchronous contract): one card per
         question, stop at the first the user never answers. The stream/typing re-arm waits for the
         last question — between two cards it only opens a bubble the next boundary closes."""
@@ -606,7 +655,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             question = f"{entry['question']}{hint}"
             raw, answered = self._ask_clarify_question(
                 question, entry["choices"], bool(entry["multi_select"]), rearm=index == last,
-                **({"surface": entry["surface"]} if "surface" in entry else {}))
+                **{k: entry[k] for k in ("surface", "receipt") if k in entry})
             if raw == CANCELLED:
                 reply["outcome"] = "cancelled"
                 break
@@ -620,7 +669,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             answers[entry["qid"]] = None if raw == SKIPPED else raw
         return reply
 
-    def _ask_clarify_question(self, question, choices, multi_select, rearm: bool = True, *, surface=None) -> tuple[str, bool]:
+    def _ask_clarify_question(self, question, choices, multi_select, rearm: bool = True, *, surface=None, receipt=None) -> tuple[str, bool]:
         """One card: register, send, wait, then retire it (no answer) or re-arm (answer).
         Returns ``(response, answered)``; the caller decides what "no answer" means."""
         from gateway.run_turn_runner_clarify_delivery import (
@@ -650,7 +699,8 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         )
         if surface:
             entry.surface = surface
-            send_kwargs["metadata"] = {**(ctx._status_thread_metadata or {}), "decision_surface": surface}
+            send_kwargs["metadata"] = {**(ctx._status_thread_metadata or {}), "decision_surface": surface,
+                                       "decision_receipt": receipt}
         # Unlike approval, clarify passes reopen=True so the continuation re-opens a native stream
         # below the question; if the re-seed fails the consumer degrades to send() automatically.
         self._close_native_stream_boundary("Clarify", t("gateway.clarify.native_stream_placeholder"), reopen=True)
