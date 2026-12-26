@@ -53,7 +53,7 @@ organization admin/owner. Run the displayed command on the VM:
 
 ```bash
 hermes-autonomous install-service --enable --computer \
-  --panel-url https://agent-ready.tech --environment-id <environment-id>
+  --panel-url https://agent-see.ai --environment-id <environment-id>
 ```
 
 Enter the 15-minute code at the masked prompt. Automation may pipe the code using
@@ -67,7 +67,7 @@ autonomous:
   computer:
     enabled: true
   panel:
-    url: https://agent-ready.tech
+    url: https://agent-see.ai
     environment_id: env_example
 ```
 
