@@ -45,7 +45,7 @@ def _tool_lifecycle_payload(call_id, tool_name, args) -> dict:
     return payload
 
 
-def _tool_complete_payload(call_id, tool_name, args, result, *, is_error=None, verbose=False) -> dict:
+def _tool_complete_payload(call_id, tool_name, args, result, *, is_error=None, verbose=False, session_id=None) -> dict:
     """``tool.complete`` as every viewer reads it: the start contract plus the executor's verdict and
     the result (ACP renders paths/output and failure from it), and ``result_text`` under /verbose."""
     from gateway.session_tool_events import bounded_result
@@ -54,6 +54,12 @@ def _tool_complete_payload(call_id, tool_name, args, result, *, is_error=None, v
         is_error = _detect_tool_failure(tool_name, result)[0]
     payload = {**_tool_lifecycle_payload(call_id, tool_name, args), "is_error": bool(is_error),
                "result": bounded_result(result, is_error)}
+    from hermes_runtime.sessions import HOME_SESSION_ID
+    if session_id == HOME_SESSION_ID:
+        from hermes_runtime.adapters.tool_views import tool_view
+        view = tool_view(tool_name, args, result)
+        if view:
+            payload["tool_view"] = view
     if verbose:
         from tui_gateway.tool_progress import _tool_result_text
         payload["result_text"] = _tool_result_text(result)
@@ -75,7 +81,8 @@ def publish_worker_tool_event(authority, session_id, generation, frame) -> bool:
         payload = _tool_lifecycle_payload(call_id, name, args)
     else:
         verbose = getattr(authority.sessions[session_id], "tool_progress_mode", None) == "verbose"
-        payload = _tool_complete_payload(call_id, name, args, result, is_error=frame["is_error"], verbose=verbose)
+        payload = _tool_complete_payload(call_id, name, args, result, is_error=frame["is_error"], verbose=verbose,
+                                         session_id=session_id)
     authority.publish_execution(session_id, generation, kind, payload)
     from gateway.session_api_turn import publish_api_tool_event
     publish_api_tool_event(authority, session_id, generation, kind, call_id, name, args, result)
@@ -846,7 +853,8 @@ class GatewayTurnProgressMixin:
         live = owner[0].sessions.get(owner[1]) if owner is not None else None
         # A session's /verbose (gateway/session_busy_controls.py) ships the Result block text.
         verbose = live is not None and (getattr(live, "tool_progress_mode", None) or self._ctx.progress_mode) == "verbose"
-        payload = _tool_complete_payload(call_id, tool_name, args, result, is_error=is_error, verbose=verbose)
+        payload = _tool_complete_payload(call_id, tool_name, args, result, is_error=is_error, verbose=verbose,
+                                         session_id=owner[1] if owner else None)
         if local_viewer_turn(self):
             from gateway import local_viewer_events
             payload.update(local_viewer_events.complete_fields(self, call_id, tool_name, args, result))

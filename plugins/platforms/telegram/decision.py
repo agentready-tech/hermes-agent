@@ -65,6 +65,23 @@ def rich_html(surface: list[dict], status: str | None = None) -> str:
                 return "<tr>" + "".join(f"<{tag}>{escape(x)}</{tag}>" for x in values) + "</tr>"
             rows = row("th", c["columns"]) + "".join(row("td", cells) for cells in c["rows"])
             pieces.append(f'<table compact striped><caption>{escape(c["title"])}</caption>{rows}</table>')
+        elif kind == "McpApp":
+            data = c["structuredContent"]
+            def money(amount):
+                return f'{amount // 100}.{amount % 100:02d} {data["currency"]}'
+            pieces.append(f'<p><b>{escape(c["title"])}</b></p>')
+            for pos in data["positions"]:
+                pieces.append(f'<p>{escape(pos["label"])} · {pos["quantity"]} × {money(pos["priceMinor"])}</p>')
+            pieces.append(f'<p><b>Σ {money(data["totalMinor"])}</b></p>')
+        elif kind == "Metric":
+            pieces.append(f'<p>{escape(c["title"])} · <b>{escape(c["value"])}</b></p>')
+        elif kind == "Progress":
+            pieces.append(f'<p><b>{escape(c["title"])}</b> · {c["completed"]} / {c["total"]}</p>')
+        elif kind == "Steps":
+            pieces.append(f'<p><b>{escape(c["title"])}</b></p>')
+            for i, step in enumerate(c["steps"]):
+                marker = "✓" if i < c["completed"] else "›" if i == c["completed"] else "○"
+                pieces.append(f"<p>{marker} {escape(step)}</p>")
         elif kind == "Text":
             pieces.append(f'<p>{escape(c["text"])}</p>')
         elif kind == "AnswerForm":
@@ -74,8 +91,8 @@ def rich_html(surface: list[dict], status: str | None = None) -> str:
     return "".join(pieces)
 
 
-async def send_decision(adapter, chat_id: str, surface: list[dict], clarify_id: str,
-                        session_key: str, metadata: dict | None) -> str:
+async def deliver_card(adapter, chat_id: str, surface: list[dict], receipt: dict,
+                       metadata: dict | None, clarify_id: str | None = None) -> dict:
     routing = adapter._compute_single_send_routing(chat_id, None, metadata, adapter._metadata_thread_id(metadata))
     if routing is None:
         raise ValueError("No route for decision")
@@ -85,19 +102,49 @@ async def send_decision(adapter, chat_id: str, surface: list[dict], clarify_id: 
     if reply is not None:
         target["reply_parameters"] = {"message_id": reply}
     components = surface[1]["updateComponents"]["components"]
-    for block in components:
-        if block["component"] == "BarChart":
-            photo = await asyncio.to_thread(chart_png, block)
-            await adapter._bot.send_photo(**target, photo=photo, caption=block["title"])
-    payload = {**target, "rich_message": {"html": rich_html(surface)}}
-    choices = components[-1]["choices"]
-    if choices:
+    chart = next((block for block in components if block["component"] == "BarChart"), None)
+    html = rich_html(surface)
+    if "message_id" in receipt and not html:
+        raise ValueError("Keep at least one text block alongside the chart")
+    if receipt.get("photo_id") and not chart:
+        raise ValueError("Keep the chart when updating a live card")
+    # The catalog assigns positional ids. Moving a chart must not re-upload identical media.
+    if chart:
+        chart = {key: value for key, value in chart.items() if key != "id"}
+    if chart and chart != receipt.get("chart"):
+        photo = await asyncio.to_thread(chart_png, chart)
+        if "photo_id" in receipt:
+            from telegram import InputMediaPhoto
+            await adapter._bot.edit_message_media(chat_id=chat_id, message_id=receipt["photo_id"],
+                                                  media=InputMediaPhoto(photo, caption=chart["title"]))
+        else:
+            posted = await adapter._bot.send_photo(**target, photo=photo, caption=chart["title"])
+            receipt["photo_id"] = posted.message_id
+        receipt["chart"] = chart
+
+    if not html or (not clarify_id and html == receipt.get("html")):
+        return receipt
+    payload = {"rich_message": {"html": html}}
+    if clarify_id and (choices := components[-1]["choices"]):
         payload["reply_markup"] = {"inline_keyboard": [
             [{"text": label, "callback_data": f"cl:{clarify_id}:{idx}"}]
             for idx, label in enumerate(choices)
         ]}
-    msg = await adapter._bot.do_api_request("sendRichMessage", api_kwargs=payload)
-    message_id = msg["message_id"]
+    if "message_id" in receipt:
+        await adapter._bot.do_api_request("editMessageText", api_kwargs={
+            "chat_id": chat_id, "message_id": receipt["message_id"], **payload})
+    else:
+        msg = await adapter._bot.do_api_request("sendRichMessage", api_kwargs={**target, **payload})
+        receipt["message_id"] = msg["message_id"]
+    receipt["html"] = html
+    return receipt
+
+
+async def send_decision(adapter, chat_id: str, surface: list[dict], clarify_id: str,
+                        session_key: str, metadata: dict | None) -> str:
+    receipt = (metadata or {}).get("decision_receipt") or {}
+    await deliver_card(adapter, chat_id, surface, receipt, metadata, clarify_id)
+    message_id = receipt["message_id"]
     adapter._clarify_state[clarify_id] = session_key
     adapter._decisions[clarify_id] = (chat_id, message_id, surface)
     return str(message_id)

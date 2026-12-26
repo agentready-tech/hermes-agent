@@ -69,9 +69,15 @@ def history_page(db, target, profile_home, *, before=None, limit=PAGE_LIMIT):
     records, oldest, total = _records(db, target, before, scan)
     raw = [dict(db._row_to_message_dict(row, warn_context='Panel archive', summary_flag=True),
                 _row_id=row['id'], _panel_history_index=order) for order, row in reversed(records)]
+    from hermes_runtime.adapters.tool_views import tool_view
+    results = {m["_panel_history_index"]: m.get("content") for m in raw if m.get("role") == "tool"}
     projected = {}
     for row in server._history_to_messages(raw, profile_home=profile_home, image_urls=False):
         row = project_row({key: value for key, value in row.items() if key not in _REASONING_KEYS})
+        if row.get("role") == "tool":
+            view = tool_view(row.get("name"), row.get("args"), results.get(row["history_index"]))
+            if view:
+                row["tool_view"] = view
         if row.get('role') == 'assistant' and not _has_message(row):
             continue
         if (row.get('display_metadata') or {}).get('goal_publication_v1'):
@@ -138,6 +144,17 @@ async def rpc(connection, ref, params):
 
 async def read_page(connection, ref, **params):
     authority = connection.authority
+    # Capture before reading the archive. Updates after attach are also streamed and
+    # Panel merges both sources by surface id and revision, independently of the cursor.
+    live = authority.sessions[ref.session_id]
+    with live.event_stream.lock:
+        cards = tuple(live.work_cards.values()) if not params else ()
+        plan = live.work_plan if not params else None
     result = await asyncio.to_thread(
         history_page, authority.db, authority.physical_target(ref), authority.profile_id, **params)
+    if plan and not any(row.get("tool_call_id") == plan["tool_call_id"] for row in result["messages"]):
+        result["messages"].append(plan)
+    for card in cards:
+        response = {"surface": card["surface"], "user_response": card.get("answer")}
+        result["messages"].append({"role": "tool", "name": "clarify", "content": {"responses": [response]}})
     return {'session_id': ref.session_id, **result}

@@ -38,6 +38,9 @@ class LiveSession:
     subscribers: dict = field(default_factory=dict)
     event_stream: SessionEvents = field(default_factory=SessionEvents)
     controls: PendingControls = field(init=False)
+    # Latest in-flight snapshots until the transcript owns the turn.
+    work_cards: dict = field(default_factory=dict)
+    work_plan: dict | None = None
     # The messaging ingress tells the platform user once per pause episode (unknown head,
     # preflight refusal), not per message; the drain clears it when the FIFO moves again.
     pause_notified: bool = False
@@ -744,6 +747,13 @@ class SessionAuthority:
             # callback (an agent thread outliving a timed-out turn) never follows the completion.
             if self.executing.get(session_id) != generation:
                 return False
+            if event_type == "tool.complete" and payload.get("tool_view", {}).get("kind") == "plan":
+                view = payload["tool_view"]
+                if not live.work_plan or view["revision"] >= live.work_plan["tool_view"]["revision"]:
+                    live.work_plan = {"role": "tool", "name": "todo_list", "tool_call_id": payload["tool_call_id"],
+                                      "tool_view": view}
+            if event_type == "surface.update":
+                live.work_cards[payload["surface"][0]["createSurface"]["surfaceId"]] = payload
             delivered = live.event_stream.publish(session_id, payload, event_type=event_type)
             from gateway.session_api_turn import publish_api_event
             observed = publish_api_event(self, session_id, event_type, payload)
@@ -918,6 +928,8 @@ class SessionAuthority:
             finally:
                 with live.event_stream.lock:
                     self.executing.pop(ref.session_id, None)
+                    live.work_cards.clear()
+                    live.work_plan = None
         except ManagedExecutionUnknown:
             with live.event_stream.lock:
                 live.event_stream.execution = {}
