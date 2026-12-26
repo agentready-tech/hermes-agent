@@ -125,6 +125,8 @@ def _result(normalized: list[dict], reply: dict) -> str:
                           "status": status, "user_response": value,
                           **({"surface": entry["surface"]} if "surface" in entry else {})})
     result: dict[str, object] = {"responses": responses, "outcome": reply["outcome"]}
+    if reply.get("state_change"):
+        result.update(state_change=reply["state_change"], surface_id=reply["state_change"]["surfaceId"])
     if reply.get("notice"):
         result["notice"] = str(reply["notice"])
     return json.dumps(result, ensure_ascii=False)

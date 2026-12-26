@@ -583,7 +583,11 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
 
     def _clarify_callback_sync(self, questions) -> dict:
         item = questions[0]
-        if not (item.get("display_only") or item.get("replace")):
+        editable = False
+        if item.get("surface"):
+            from hermes_runtime.standalone.surfaces import interactive
+            editable = interactive(item["surface"])
+        if not (item.get("display_only") or item.get("replace") or editable):
             return self._ask_questions(questions)
         from gateway.run_turn_progress import local_viewer_turn
         from hermes_runtime.sessions import HOME_SESSION_ID
@@ -607,10 +611,25 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 from gateway.session_clarify_batch import ask_clarify_batch
                 reply = ask_clarify_batch(self, questions)
             else:
+                # Telegram has its own native question and buttons. Only a Panel waiter accepts patches.
+                for block in update["components"]:
+                    block.pop("editable", None)
+                    if block["component"] == "McpApp":
+                        block["readOnly"] = True
                 item["receipt"] = receipt
                 reply = self._ask_questions(questions)
             if reply["outcome"] != "undelivered":
-                del self._work_cards[sid]
+                if not self._ctx._run_still_current():
+                    return {"outcome": "cancelled", "answers": {}}
+                change = None
+                if panel and editable and reply["outcome"] == "submitted":
+                    from hermes_runtime.standalone.surfaces import apply_change
+                    change = apply_change(surface, (reply.get("answers") or {}).get(item["qid"]))
+                if change:
+                    reply["state_change"], reply["answers"][item["qid"]] = change
+                    self._work_cards[sid] = (reply["state_change"]["revision"], receipt)
+                else:
+                    self._work_cards.pop(sid, None)
                 self._publish_execution("surface.update", {
                     "surface": surface, "answer": (reply.get("answers") or {}).get(item["qid"]) or ""})
             return reply

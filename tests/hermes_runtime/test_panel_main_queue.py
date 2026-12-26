@@ -392,6 +392,21 @@ async def test_panel_work_card_stays_in_panel_on_telegram_owned_main(main_chat):
         sid = initial["surface_id"]
         await async_wait_until(lambda: bool(frames), timeout=5, what="work card update")
         assert frames[-1]["params"]["type"] == "surface.update"
+        table = {"component": "Table", "title": "Смета", "columns": ["Кто", "Цена"],
+                 "rows": [["A", "95"]], "editable": [1]}
+        item = {"question": "Цена верна?", "blocks": [table], "surface_id": sid}
+        task = asyncio.create_task(asyncio.to_thread(clarify_tool, [item], turn._clarify_callback_sync))
+        await async_wait_until(lambda: task.done() or frames[-1].get("method") == "clarify",
+                               timeout=5, what="editable table")
+        request = frames[-1]
+        edit = {"surfaceId": sid, "revision": 2, "id": "b0", "row": 0, "col": 1, "value": "110"}
+        assert resolve({"jsonrpc": "2.0", "id": request["id"],
+                        "result": {"answers": {"q0": "agentsee.edit:" + json.dumps(edit)}}})
+        changed = json.loads(await task)
+        assert changed["state_change"] == {**edit, "previous": "95", "revision": 3}
+        await async_wait_until(lambda: frames[-1].get("method") == "event", timeout=5, what="edited state")
+        assert frames[-1]["params"]["payload"]["surface"] == changed["responses"][0]["surface"]
+        assert changed["responses"][0]["surface"][1]["updateComponents"]["components"][1]["rows"][0][1] == "110"
         item = {"question": "Кто?", "choices": ["A", "B"], "blocks": blocks, "surface_id": sid}
         task = asyncio.create_task(asyncio.to_thread(clarify_tool, [item], turn._clarify_callback_sync))
         await async_wait_until(lambda: task.done() or frames[-1].get("method") == "clarify",

@@ -163,3 +163,55 @@ async def test_live_telegram_card_edits_existing_rich_message_and_chart_then_set
     await settle_decision(adapter, "q", "C")
     assert [call.args[0] for call in bot.do_api_request.await_args_list] == ["sendRichMessage"] + ["editMessageText"] * 3
     assert all(call.kwargs["api_kwargs"]["message_id"] == 88 for call in bot.do_api_request.await_args_list[1:])
+
+
+def test_shared_edits_have_identity_revision_and_server_totals(monkeypatch):
+    from gateway.config import Platform
+    from gateway.run_turn_runner import TurnRunner
+    from hermes_runtime.adapters import hermes
+    from hermes_runtime.sessions import HOME_SESSION_ID
+    from plugins.platforms.telegram.decision import rich_html
+
+    monkeypatch.setattr(hermes, "enabled", lambda: True)
+    events = []
+    runner = TurnRunner.__new__(TurnRunner)
+    runner._ctx = SimpleNamespace(source=SimpleNamespace(platform=Platform.LOCAL), _run_still_current=lambda: True)
+    runner._approval_owner = (SimpleNamespace(publish_execution=lambda *args: events.append(args)), HOME_SESSION_ID, 1)
+    runner._work_cards = {}
+    patch = dict(id="b0", row=1, col=1, value="19")
+
+    def respond(turn, qs):
+        update = qs[0]["surface"][1]["updateComponents"]
+        payload = dict(surfaceId=update["surfaceId"], revision=update["revision"])
+        payload.update(patch)
+        return {"outcome": "submitted", "answers": {"q0": "agentsee.edit:" + json.dumps(payload)}}
+
+    monkeypatch.setattr("gateway.session_clarify_batch.ask_clarify_batch", respond)
+    table = dict(ITEM["blocks"][1], editable=[1])
+    app = dict(component="McpApp", app="estimate", currency="RUB", title="Смета",
+               positions=[dict(label="<деталь>", quantity=3, priceMinor=1234)])
+
+    def send(block, **kwargs):
+        return json.loads(clarify_tool([dict(question="Согласовать?", blocks=[block], **kwargs)], runner._clarify_callback_sync))
+
+    result = send(table)
+    sid = result["surface_id"]
+    assert result["state_change"]["previous"] == "8"
+    assert result["responses"][0]["surface"][1]["updateComponents"]["components"][1]["rows"][1][1] == "19"
+    assert events[-1][-1]["answer"] == "Цена · 19"
+    for patch in [dict(id="b0", col=0, row=0, value="x"), dict(id="b0", row=-1, col=1, value="x"),
+                  dict(id="b0", revision=1, col=1, row=0, value="x"), dict(surfaceId="wrong")]:
+        assert "error" in send(table, surface_id=sid)
+    assert len(events) == 1
+    patch = dict(id="b0", quantities=[4], totalMinor=1, priceMinor=1)
+    result = send(app, surface_id=sid)
+    assert result["state_change"]["totalMinor"] == 4936
+    assert result["state_change"]["revision"] == 4
+    card = result["responses"][0]["surface"]
+    assert card == events[-1][-1]["surface"]
+    assert "&lt;деталь&gt;" in rich_html(card) and "49.36 RUB" in rich_html(card)
+    for quantities in ([True], [1, 2], [-1], [10000]):
+        patch = dict(id="b0", quantities=quantities)
+        assert "error" in send(app, surface_id=sid)
+    assert "error" in send(dict(app, app="https://untrusted"))
+    assert "error" in send(dict(table, editable=[1, 1]))

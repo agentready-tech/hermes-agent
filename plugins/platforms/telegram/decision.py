@@ -65,6 +65,14 @@ def rich_html(surface: list[dict], status: str | None = None) -> str:
                 return "<tr>" + "".join(f"<{tag}>{escape(x)}</{tag}>" for x in values) + "</tr>"
             rows = row("th", c["columns"]) + "".join(row("td", cells) for cells in c["rows"])
             pieces.append(f'<table compact striped><caption>{escape(c["title"])}</caption>{rows}</table>')
+        elif kind == "McpApp":
+            data = c["structuredContent"]
+            def money(amount):
+                return f'{amount // 100}.{amount % 100:02d} {data["currency"]}'
+            pieces.append(f'<p><b>{escape(c["title"])}</b></p>')
+            for pos in data["positions"]:
+                pieces.append(f'<p>{escape(pos["label"])} · {pos["quantity"]} × {money(pos["priceMinor"])}</p>')
+            pieces.append(f'<p><b>Σ {money(data["totalMinor"])}</b></p>')
         elif kind == "Metric":
             pieces.append(f'<p>{escape(c["title"])} · <b>{escape(c["value"])}</b></p>')
         elif kind == "Progress":

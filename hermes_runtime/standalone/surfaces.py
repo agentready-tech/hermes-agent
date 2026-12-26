@@ -8,6 +8,9 @@ from uuid import uuid4
 
 CATALOG = "https://agent-see.ai/catalogs/decisions/v1"
 HINT = (
+    "For multi-step work use todo_list to maintain the live plan and advance its statuses as work happens. "
+    "Do not repeat that plan in a Steps card. Use a display_only card for useful results even when no input "
+    "is required. Choose only the blocks needed. Do not repeat their data as prose. "
     "For an interactive decision (especially comparing options), use clarify with one question, "
     "choices and blocks. Compose Text, Metric, Progress, Steps, Table and BarChart in reading order. Prefer actual data, "
     "label units, and keep the question short. Example blocks: "
@@ -17,6 +20,11 @@ HINT = (
     "This returns immediately. To update it in this turn, include the returned surface_id and ALL current blocks. "
     "Show meaningful milestones only. Keep an existing chart present. To finish with a choice use the same "
     "surface_id with question and choices instead of display_only. "
+    "For an editable Table, specify editable (zero-based column indices) with a question. "
+    "For an interactive estimate use McpApp with app=estimate, title, currency (RUB, USD or EUR) and "
+    "positions [{label,priceMinor,quantity}] (integer minor units, whole quantities). "
+    "A user edit returns state_change with the updated surface. Apply it immediately. "
+    "To continue editing, reuse its surface_id and supply the revised blocks and question. "
     "Ask only if input is needed. Use a new card for a revised decision. Never ask for secrets or "
     "use a decision as a privileged action approval."
 )
@@ -43,12 +51,19 @@ def clarify_schema(definition: dict) -> dict:
         "type": "array", "minItems": 1, "maxItems": 6,
         "description": "Optional A2UI decision card. One question, single selection or free text.",
         "items": {"type": "object", "required": ["component"], "properties": {
-            "component": {"type": "string", "enum": ["Text", "Table", "BarChart", "Metric", "Progress", "Steps"]},
+            "component": {"type": "string", "enum": ["Text", "Table", "BarChart", "Metric", "Progress", "Steps", "McpApp"]},
             "text": {"type": "string"}, "title": {"type": "string"},
             "value": {"type": "string", "description": "Metric value with units"},
             "completed": {"type": "integer", "minimum": 0, "description": "Finished count for Progress or Steps"},
             "total": {"type": "integer", "minimum": 1, "description": "Total count for Progress"},
             "steps": {**strings, "description": "Ordered labels for Steps, up to 12"},
+            "editable": {"type": "array", "items": {"type": "integer", "minimum": 0}, "uniqueItems": True},
+            "app": {"type": "string", "enum": ["estimate"]},
+            "currency": {"type": "string", "enum": ["RUB", "USD", "EUR"]},
+            "positions": {"type": "array", "minItems": 1, "maxItems": 12, "items": {
+                "type": "object", "required": ["label", "priceMinor", "quantity"], "properties": {
+                    "label": {"type": "string"}, "priceMinor": {"type": "integer", "minimum": 0, "maximum": 10**10},
+                    "quantity": {"type": "integer", "minimum": 0, "maximum": 9999}}}},
             "columns": strings, "rows": {"type": "array", "items": strings},
             "labels": strings, "values": {"type": "array", "items": {"type": "number"}},
         }},
@@ -85,6 +100,19 @@ def _block(raw: dict) -> dict:
             raise ValueError("Expected a completed count between zero and a positive total")
         return {"component": kind, "title": title, "completed": done,
                 **({"steps": steps} if steps else {"total": total})}
+    if kind == "McpApp":
+        positions = raw.get("positions")
+        if (raw.get("app") != "estimate" or raw.get("currency") not in ("RUB", "USD", "EUR")
+                or not isinstance(positions, list) or not 1 <= len(positions) <= 12):
+            raise ValueError("Expected estimate with currency and 1 to 12 positions")
+        items = []
+        for pos in positions:
+            if (not isinstance(pos, dict) or type(pos.get("quantity")) is not int or not 0 <= pos["quantity"] <= 9999
+                    or type(pos.get("priceMinor")) is not int or not 0 <= pos["priceMinor"] <= 10**10):
+                raise ValueError("Invalid estimate quantity or unit price")
+            items.append({"label": _text(pos.get("label")), "priceMinor": pos["priceMinor"], "quantity": pos["quantity"]})
+        return {"component": kind, "title": title, "_meta": {"ui": {"resourceUri": "ui://agentsee/estimate/v1"}},
+                "structuredContent": {"currency": raw["currency"], "positions": items, "totalMinor": _total(items)}}
     if kind == "Table":
         columns = _strings(raw.get("columns"), 6)
         rows = raw.get("rows")
@@ -93,7 +121,12 @@ def _block(raw: dict) -> dict:
         rows = [_strings(row, 6) for row in rows]
         if any(len(row) != len(columns) for row in rows):
             raise ValueError("Each row must match columns")
-        return {"component": kind, "title": title, "columns": columns, "rows": rows}
+        editable = raw.get("editable", [])
+        if (not isinstance(editable, list) or any(type(i) is not int or not 0 <= i < len(columns) for i in editable)
+                or len(editable) != len(set(editable))):
+            raise ValueError("Invalid editable columns")
+        return {"component": kind, "title": title, "columns": columns, "rows": rows,
+                **({"editable": editable} if editable else {})}
     if kind == "BarChart":
         labels = _strings(raw.get("labels"), 12)
         values = raw.get("values")
@@ -102,7 +135,7 @@ def _block(raw: dict) -> dict:
         ):
             raise ValueError("Expected a non-negative number for each chart label")
         return {"component": kind, "title": title, "labels": labels, "values": values}
-    raise ValueError("Allowed A2UI blocks: Text, Table, BarChart, Metric, Progress, Steps")
+    raise ValueError("Allowed A2UI blocks: Text, Table, BarChart, Metric, Progress, Steps, McpApp")
 
 
 def decision(item: dict) -> list[dict]:
@@ -113,6 +146,8 @@ def decision(item: dict) -> list[dict]:
     if sum(c["component"] == "BarChart" for c in components) > 1:
         raise ValueError("Only one chart per decision")
     if item.get("display_only") is True:
+        if any(c.get("editable") or c["component"] == "McpApp" for c in components):
+            raise ValueError("Interactive blocks require a question")
         if "choices" in item or "question" in item:
             raise ValueError("A display card cannot ask for input")
     else:
@@ -130,3 +165,56 @@ def decision(item: dict) -> list[dict]:
     if len(json.dumps(messages, ensure_ascii=False).encode()) > 12000:
         raise ValueError("Decision exceeds 12 KB. Use fewer rows or shorter labels.")
     return messages
+
+
+def _total(items: list[dict]) -> int:
+    return sum(pos["priceMinor"] * pos["quantity"] for pos in items)
+
+
+def interactive(surface: list[dict]) -> bool:
+    return any(c.get("editable") or c["component"] == "McpApp" for c in surface[1]["updateComponents"]["components"])
+
+
+def apply_change(surface: list[dict], answer: object) -> tuple[dict, str] | None:
+    """Apply one version-bound reply to a copy. Never accept client prices, totals or component definitions."""
+    if not isinstance(answer, str) or not answer.startswith("agentsee.edit:"):
+        return None
+    if len(answer) > 2000:
+        raise ValueError("Edit too large")
+    patch = json.loads(answer.removeprefix("agentsee.edit:"))
+    update = deepcopy(surface[1]["updateComponents"])
+    if (not isinstance(patch, dict) or patch.get("surfaceId") != update["surfaceId"]
+            or type(patch.get("revision")) is not int or patch["revision"] != update["revision"]):
+        raise ValueError("Stale edit")
+    block = next((c for c in update["components"] if c["id"] == patch.get("id")), None)
+    if not block:
+        raise ValueError("Unknown component")
+    change = {"id": block["id"], "surfaceId": update["surfaceId"]}
+    if block["component"] == "Table":
+        row, col = patch.get("row"), patch.get("col")
+        if (type(row) is not int or not 0 <= row < len(block["rows"]) or type(col) is not int
+                or col not in block.get("editable", [])):
+            raise ValueError("Cell is not editable")
+        value = _text(patch.get("value"))
+        change.update(row=row, col=col, previous=block["rows"][row][col], value=value)
+        block["rows"][row][col] = value
+        label = f'{block["columns"][col]} · {value}'
+    elif block["component"] == "McpApp":
+        data = block["structuredContent"]
+        quantities = patch.get("quantities")
+        if (not isinstance(quantities, list) or len(quantities) != len(data["positions"])
+                or any(type(n) is not int or not 0 <= n <= 9999 for n in quantities)):
+            raise ValueError("Invalid quantities")
+        for pos, qty in zip(data["positions"], quantities):
+            pos["quantity"] = qty
+        data["totalMinor"] = _total(data["positions"])
+        change.update(quantities=quantities, totalMinor=data["totalMinor"], currency=data["currency"])
+        label = f'{data["totalMinor"] // 100}.{data["totalMinor"] % 100:02d} {data["currency"]}'
+    else:
+        raise ValueError("Read-only component")
+    update["revision"] += 1
+    if len(json.dumps([surface[0], {"version": "1.0", "updateComponents": update}], ensure_ascii=False).encode()) > 12000:
+        raise ValueError("Decision exceeds 12 KB")
+    surface[1]["updateComponents"] = update
+    change["revision"] = update["revision"]
+    return change, label
