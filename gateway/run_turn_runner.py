@@ -528,6 +528,8 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             mem_notif = "on" if mem_notif else "off"
         agent.memory_notifications = str(mem_notif).lower() if mem_notif else "on"
         agent.clarify_callback = self._clarify_callback_sync
+        from hermes_runtime.adapters.panel_interaction import Preview, active
+        agent.panel_preview_factory = (lambda: Preview(self._publish_execution)) if active(self) else None
         # Thinking between tool calls is independent of tool_progress mode (Mattermost opts in
         # per platform so global scratch-text doesn't leak into threads).
         agent.thinking_progress = ctx._thinking_enabled
@@ -583,6 +585,9 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
 
     def _clarify_callback_sync(self, questions) -> dict:
         item = questions[0]
+        if "frontend" in item:
+            from hermes_runtime.adapters.panel_interaction import frontend
+            return frontend(self, item["frontend"])
         editable = False
         if item.get("surface"):
             from hermes_runtime.standalone.surfaces import interactive
@@ -1428,7 +1433,9 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             from gateway.session_secret_prompt import secret_prompt_scope
             from gateway.session_sudo_prompt import sudo_prompt_scope
             from gateway.session_vault_prompt import vault_prompt_scope
-            with sudo_prompt_scope(self, agent), secret_prompt_scope(self, agent), vault_prompt_scope(self, agent):
+            from hermes_runtime.adapters.panel_apps import viewer_scope
+            with (sudo_prompt_scope(self, agent), secret_prompt_scope(self, agent),
+                  vault_prompt_scope(self, agent), viewer_scope(self)):
                 result = run_classic_cli_turn(self, lambda: self._run_conversation_with_approval(
                     agent, agent_history, observed_group_context, persist_msg, persist_ts))
         finally:

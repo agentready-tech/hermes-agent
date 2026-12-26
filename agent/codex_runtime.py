@@ -1218,6 +1218,17 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
             logger.info("Codex stream first substantive progress at %.3f (attempt=%s/%s, model=%s)",
                 now, attempt + 1, max_stream_retries + 1, model)
         agent._touch_activity("receiving stream response")
+        if preview is not None:
+            event_type = _event_field(event, "type")
+            key = _event_field(event, "output_index")
+            if event_type == "response.output_item.added":
+                item = _event_field(event, "item")
+                if _event_field(item, "type") == "function_call":
+                    preview.feed(key if key is not None else _event_field(item, "id"),
+                                 _event_field(item, "name"), _event_field(item, "arguments"))
+            elif event_type == "response.function_call_arguments.delta":
+                preview.feed(key if key is not None else _event_field(event, "item_id"),
+                             None, _event_field(event, "delta"))
 
     def _interrupt_or_superseded() -> bool:
         # A retired request must NOT break out of the consume loop (that returns a partial ``final`` with
@@ -1372,6 +1383,8 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                               "api_request_id": getattr(agent, "_current_api_request_id", None)},
                     defer_logical_completion=True,
                 )
+                preview_factory = getattr(agent, "panel_preview_factory", None)
+                preview = preview_factory() if preview_factory else None
                 final = _consume_codex_event_stream(
                     event_stream, model=model, on_text_delta=_fenced(_on_text_delta),
                     on_reasoning_delta=_live(agent._fire_reasoning_delta), on_commentary_message=on_commentary_message,

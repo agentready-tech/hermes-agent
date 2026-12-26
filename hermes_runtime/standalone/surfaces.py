@@ -25,6 +25,13 @@ HINT = (
     "positions [{label,priceMinor,quantity}] (integer minor units, whole quantities). "
     "A user edit returns state_change with the updated surface. Apply it immediately. "
     "To continue editing, reuse its surface_id and supply the revised blocks and question. "
+    "For flexible layouts set layout:[{component:'Grid',items:[0,1]},{component:'Tabs',items:[2,3],"
+    "labels:['Details','Trend']}] on the question. Stack and Disclosure (title required) are also available. "
+    "Place every block once. For fixed cards replace blocks with template plus data: summary(title,value,note), "
+    "comparison(title,unit,labels,values), checklist(title,steps,completed). "
+    "Only in Panel, use clarify with a single item {frontend:{name:'show_work'}} or hide_work to control "
+    "the work pane when requested. focus_card needs surface_id. sort_table needs surface_id, block and column "
+    "(both zero based) and direction asc/desc. Only use IDs returned this turn. "
     "Ask only if input is needed. Use a new card for a revised decision. Never ask for secrets or "
     "use a decision as a privileged action approval."
 )
@@ -38,12 +45,14 @@ def clarify_schema(definition: dict) -> dict:
     entry = result["function"]["parameters"]["properties"]["questions"]["items"]
     entry.pop("required", None)
     item = entry["properties"]
-    item["display_only"] = {"type": "boolean", "description": "True for a nonblocking card with blocks only, no question or choices."}
+    from hermes_runtime.standalone.card_layout import schema
+    schema(item)
+    item["display_only"] = {"type": "boolean", "description": "True for a nonblocking card with blocks or template and data, no question or choices."}
     item["surface_id"] = {"type": "string", "description": "Update a live card from this turn using its returned id."}
     result["function"]["description"] += (
         " For a decision card with blocks, offer up to 8 distinct choices in a single question. "
         "These choices are shown verbatim without automatic recommendations. "
-        "For a nonblocking display_only card, omit question and choices and include blocks."
+        "For a nonblocking display_only card, omit question and choices. Include blocks or a template with data."
     )
     item["choices"]["maxItems"] = 8
     strings = {"type": "array", "items": {"type": "string"}}
@@ -92,7 +101,7 @@ def _block(raw: dict) -> dict:
     title = _text(raw.get("title"))
     if kind == "Metric":
         return {"component": kind, "title": title, "value": _text(raw.get("value"), 48)}
-    if kind in {"Progress", "Steps"}:
+    if kind in ("Progress", "Steps"):
         steps = _strings(raw.get("steps"), 12) if kind == "Steps" else None
         total = len(steps) if steps else raw.get("total")
         done = raw.get("completed")
@@ -139,7 +148,22 @@ def _block(raw: dict) -> dict:
 
 
 def decision(item: dict) -> list[dict]:
-    blocks = item["blocks"]
+    from hermes_runtime.standalone.card_layout import fixed, repair
+    if "template" in item or "data" in item:
+        item = fixed(item)
+    try:
+        return _compile(item)
+    except ValueError:
+        repaired = repair(item)
+        if repaired == item:
+            raise
+        messages = _compile(repaired)
+        messages[1]["updateComponents"]["repaired"] = True
+        return messages
+
+
+def _compile(item: dict) -> list[dict]:
+    blocks = item.get("blocks")
     if not isinstance(blocks, list) or not 1 <= len(blocks) <= 6 or item.get("multi_select"):
         raise ValueError("Expected 1 to 6 blocks and a single answer")
     components = [{"id": f"b{i}", **_block(raw)} for i, raw in enumerate(blocks)]
@@ -157,6 +181,9 @@ def decision(item: dict) -> list[dict]:
         components.append({"id": "answer", "component": "AnswerForm", "label": _text(item.get("question"), 500),
                            "choices": choices, "action": {"event": {"name": "answer"}}})
     root = {"component": "Card", "id": "root", "children": [c["id"] for c in components]}
+    if "layout" in item:
+        from hermes_runtime.standalone.card_layout import layout
+        root["layout"] = layout(item["layout"], len(blocks), _text)
     surface = uuid4().hex
     messages = [
         {"version": "1.0", "createSurface": {"surfaceId": surface, "catalogId": CATALOG}},

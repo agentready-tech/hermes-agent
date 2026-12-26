@@ -59,13 +59,25 @@ def _normalize_questions(questions) -> tuple:
     for index, item in enumerate(questions):
         if not isinstance(item, dict):
             return None, f"questions[{index}] must be an object. {_SHAPE}"
+        if any(key in item for key in ("frontend", "layout", "template", "data")):
+            from hermes_runtime.adapters.hermes import enabled
+            if len(questions) != 1 or not enabled():
+                return None, "A card or frontend action requires one managed question"
+            if "frontend" in item:
+                from hermes_runtime.standalone.card_layout import frontend_command
+                try:
+                    return [{"frontend": frontend_command(item)}], None
+                except ValueError as exc:
+                    return None, str(exc)
+            if not ("blocks" in item or "template" in item):
+                return None, "Expected blocks or template"
         text = str(item.get("question") or "").strip()
         display = item.get("display_only") is True
         if not text and not display:
             return None, f"questions[{index}].question must be non-empty text."
-        if ("surface_id" in item or display) and "blocks" not in item:
+        if ("surface_id" in item or display) and "blocks" not in item and "template" not in item:
             return None, "A live card needs blocks."
-        if "blocks" in item:
+        if "blocks" in item or "template" in item:
             from hermes_runtime.adapters.hermes import enabled
             from hermes_runtime.standalone.surfaces import decision
             if len(questions) != 1 or not enabled():
@@ -140,6 +152,11 @@ def clarify_tool(questions, callback: Optional[Callable] = None) -> str:
         return tool_error(error)
     if callback is None:
         return tool_error(_UNAVAILABLE)
+    if normalized[0].get("frontend"):
+        reply = callback(normalized)
+        if reply.get("outcome") != "applied":
+            return tool_error("Panel action unavailable or target not visible")
+        return json.dumps(reply)
     if normalized[0].get("display_only"):
         entry = normalized[0]
         try:

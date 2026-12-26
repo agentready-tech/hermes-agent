@@ -258,9 +258,10 @@ def _tool_candidates(name: str, tools: Iterable[Any], should_register: Callable[
                      tool_timeout) -> list[_Candidate]:
     """Native tools (live SDK objects or cache stand-ins) -> candidates. The injection scan runs on
     BOTH paths: the cache file is user-writable JSON."""
+    from hermes_runtime.adapters.panel_apps import visible
     out: list[_Candidate] = []
     for t in tools:
-        if not should_register(t.name):
+        if not visible(t, "model") or not should_register(t.name):
             logger.debug("MCP server '%s': skipping tool '%s' (filtered by config)", name, t.name)
             continue
         _schema._scan_mcp_description(name, t.name, t.description or "")
@@ -374,9 +375,10 @@ def _write_schema_cache(name: str, server: "MCPServerTask", config: dict, should
         # Write-through (#56832): refresh the on-disk schema cache after a live connect so the next startup
         # can lazily register this server without spawning it. Cache failures never break registration.
         from tools.mcp_schema_cache import config_fingerprint, write_cache_entry
+        from hermes_runtime.adapters.panel_apps import visible
         tools_payload = []
         for t in server._tools:
-            if not should_register(t.name):
+            if not visible(t, "model") or not should_register(t.name):
                 continue
             # mcp 2.0 renamed every Tool model field to snake_case and left camelCase as a
             # *serialization* alias only, which pydantic does not apply to attribute access: a bare

@@ -180,6 +180,9 @@ class MCPServerTransportMixin:
     def _session_kwargs(self) -> dict:
         """ClientSession kwargs: sampling, elicitation, notification + logging callbacks."""
         kwargs = {}
+        from hermes_runtime.adapters.panel_apps import MIME, rules
+        if rules(self):
+            kwargs["extensions"] = {"io.modelcontextprotocol/ui": {"mimeTypes": [MIME]}}
         for handler in (self._sampling, self._elicitation):
             if handler:
                 kwargs.update(handler.session_kwargs())

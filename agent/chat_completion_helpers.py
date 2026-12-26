@@ -3018,6 +3018,8 @@ class _StreamingCall(StreamingWaitMonitor):
         reasoning_details: list = []  # OpenRouter replay data (signatures, encrypted blocks)
         pending_text_parts: list[str] = []
         from agent.chat_completion_helpers_tool_calls import _ToolCallAccumulator
+        preview_factory = getattr(self.agent, "panel_preview_factory", None)
+        preview = preview_factory() if preview_factory else None
         tool_calls = _ToolCallAccumulator()
         tool_calls_acc = tool_calls.acc
         from agent.reasoning_carriers import StreamCarriers
@@ -3175,6 +3177,10 @@ class _StreamingCall(StreamingWaitMonitor):
                 _flush_pending_stream_text()
                 for tc_delta in delta_tool_calls:
                     name = tool_calls.feed(tc_delta)
+                    if preview is not None:
+                        fn = getattr(tc_delta, "function", None)
+                        self._quiet(lambda: preview.feed(getattr(tc_delta, "index", None) or 0,
+                                                        getattr(fn, "name", None), getattr(fn, "arguments", None)))
                     if name is not None:
                         self._emit_tool_started(name)
                         # Lets the stub-builder warn if streaming dies before the args
@@ -3378,6 +3384,8 @@ class _StreamingCall(StreamingWaitMonitor):
         from agent import relay_llm
         from agent.anthropic_adapter import normalize_stream_usage, sanitize_anthropic_kwargs
         accumulator = relay_llm.AnthropicStreamAccumulator()
+        preview_factory = getattr(self.agent, "panel_preview_factory", None)
+        preview = preview_factory() if preview_factory else None
 
         def _open_anthropic_stream(next_api_kwargs: dict[str, Any]):
             final_kwargs = dict(next_api_kwargs)
@@ -3418,12 +3426,16 @@ class _StreamingCall(StreamingWaitMonitor):
                         has_tool_use = True
                         if getattr(block, "name", None):
                             self._emit_tool_started(block.name)
+                            if preview is not None:
+                                self._quiet(lambda: preview.feed(event.index, block.name, ""))
                             # Same as the chat_completions wire: a stream that dies inside the
                             # tool args is retried (no tool has run yet) instead of stubbed.
                             self.result["partial_tool_names"].append(block.name)
                 elif event_type == "content_block_delta":
                     delta = getattr(event, "delta", None)
                     delta_type = getattr(delta, "type", None) if delta else None
+                    if preview is not None and delta_type == "input_json_delta":
+                        self._quiet(lambda: preview.feed(event.index, None, delta.partial_json))
                     if delta_type == "text_delta":
                         text = getattr(delta, "text", "")
                         if text and not has_tool_use:
