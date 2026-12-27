@@ -59,10 +59,25 @@ def _normalize_questions(questions) -> tuple:
     for index, item in enumerate(questions):
         if not isinstance(item, dict):
             return None, f"questions[{index}] must be an object. {_SHAPE}"
+        if any(key in item for key in ("frontend", "layout", "template", "data")):
+            from hermes_runtime.adapters.hermes import enabled
+            if len(questions) != 1 or not enabled():
+                return None, "A card or frontend action requires one managed question"
+            if "frontend" in item:
+                from hermes_runtime.standalone.card_layout import frontend_command
+                try:
+                    return [{"frontend": frontend_command(item)}], None
+                except ValueError as exc:
+                    return None, str(exc)
+            if not ("blocks" in item or "template" in item):
+                return None, "Expected blocks or template"
         text = str(item.get("question") or "").strip()
-        if not text:
+        display = item.get("display_only") is True
+        if not text and not display:
             return None, f"questions[{index}].question must be non-empty text."
-        if "blocks" in item:
+        if ("surface_id" in item or display) and "blocks" not in item and "template" not in item:
+            return None, "A live card needs blocks."
+        if "blocks" in item or "template" in item:
             from hermes_runtime.adapters.hermes import enabled
             from hermes_runtime.standalone.surfaces import decision
             if len(questions) != 1 or not enabled():
@@ -71,8 +86,13 @@ def _normalize_questions(questions) -> tuple:
                 surface = decision(item)
             except ValueError as exc:
                 return None, str(exc)
+            if "surface_id" in item and (not isinstance(item["surface_id"], str) or not item["surface_id"]):
+                return None, "Invalid surface_id"
+            live = {"replace": item.get("surface_id"), "display_only": display}
+            if display:
+                return [{"surface": surface, **live}], None
             form = surface[1]["updateComponents"]["components"][-1]
-            normalized.append({"qid": "q0", "question": text, "surface": surface,
+            normalized.append({"qid": "q0", "question": text, "surface": surface, **live,
                                "choices": form["choices"], "choices_offered": form["choices"], "multi_select": False})
             continue
         choices = item.get("choices")
@@ -117,6 +137,8 @@ def _result(normalized: list[dict], reply: dict) -> str:
                           "status": status, "user_response": value,
                           **({"surface": entry["surface"]} if "surface" in entry else {})})
     result: dict[str, object] = {"responses": responses, "outcome": reply["outcome"]}
+    if reply.get("state_change"):
+        result.update(state_change=reply["state_change"], surface_id=reply["state_change"]["surfaceId"])
     if reply.get("notice"):
         result["notice"] = str(reply["notice"])
     return json.dumps(result, ensure_ascii=False)
@@ -130,12 +152,30 @@ def clarify_tool(questions, callback: Optional[Callable] = None) -> str:
         return tool_error(error)
     if callback is None:
         return tool_error(_UNAVAILABLE)
+    if normalized[0].get("frontend"):
+        reply = callback(normalized)
+        if reply.get("outcome") != "applied":
+            return tool_error("Panel action unavailable or target not visible")
+        return json.dumps(reply)
+    if normalized[0].get("display_only"):
+        entry = normalized[0]
+        try:
+            result = callback(normalized)
+        except Exception:
+            return tool_error("Card delivery failed")
+        if result.get("outcome") != "displayed":
+            return tool_error(result.get("notice") or "Live cards unavailable")
+        surface = entry["surface"]
+        return json.dumps({"outcome": "displayed", "surface_id": surface[0]["createSurface"]["surfaceId"],
+                           "responses": [{"status": "displayed", "surface": surface}]}, ensure_ascii=False)
     from tools.human_input_hooks import human_input_request
     # Observers see the questions only; the answers stay in the tool result.
     with human_input_request("clarify", prompt="\n".join(q["question"] for q in normalized)) as human:
         try:
             reply = callback(normalized)
             human.outcome = str(reply.get("outcome") or "")
+            if normalized[0].get("replace") and human.outcome == "undelivered":
+                return tool_error(reply.get("notice") or "Card delivery failed")
             return _result(normalized, reply)
         except Exception as exc:
             human.outcome = "error"

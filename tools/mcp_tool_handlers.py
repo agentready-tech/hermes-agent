@@ -575,7 +575,8 @@ def _with_sandbox_call(server_name, callback):
         return tool_error(f"The sandbox for MCP server '{server_name}' is unavailable")
 
 
-def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *, native_images: bool = False):
+def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *, native_images: bool = False,
+                       app_session=None, app_results=None):
     """Sync handler (``handler(args_dict, **kwargs)``) calling an MCP tool via the background loop. Always a JSON
     string, except with ``native_images`` (the registry handler the agent loop dispatches): a result carrying
     images then becomes the ``_multimodal`` envelope when the active route takes images in tool results.
@@ -594,6 +595,14 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
         server, error = _acquire_call_server(server_name, tool_timeout, **options)
         if server is None:
             return error
+        from hermes_runtime.adapters import panel_apps
+        app_rule = panel_apps.match(server, tool_name) if native_images else None
+        captured = []
+        app_server_session = server.session if app_rule else None
+        # A stale lazy schema must not expose an app-only tool to the model.
+        if native_images and any(t.name == tool_name and not panel_apps.visible(t, "model")
+                                 for t in getattr(server, "_tools", ())):
+            return tool_error("MCP tool is not visible to the model")
         # Only a tool annotated readOnlyHint=True is replayed after session expiry; a 401 is always
         # pre-dispatch so the auth recoverer keeps its retry for every tool.
         read_only = _tool_is_read_only(server_name, tool_name)
@@ -603,12 +612,18 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
             async with server._rpc_lock, _track_inflight_rpc(server, server_name, op, retry_safe=read_only):
                 server._pending_call_context = contextvars.copy_context()  # for the elicitation callback
                 try:
+                    if app_session is not None and server.session is not app_session:
+                        return tool_error("MCP app server session changed")
                     result = await _call_tool_racing_stdio_death(server, server_name, tool_name, args)
+                    if app_rule or app_results is not None:
+                        captured[:] = [result]
                 finally:
                     server._pending_call_context = None
             if getattr(server, "_mark_session_proven", None) is not None:  # round-trip done: transport healthy
                 server._mark_session_proven()
             image_paths.clear()
+            if app_rule:
+                result = result.model_copy(update={"meta": None})
             return _render_call_tool_result(result, server_name, image_paths)
 
         def _on_failure(exc):
@@ -619,6 +634,16 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
             server_name, server, op, _call, tool_timeout,
             (_handle_stdio_child_exited_and_retry, _handle_auth_error_and_retry, session_expired),
             _on_failure, record_outcome=True)
+        if app_results is not None:
+            app_results.extend(captured)
+        if app_rule and captured and not _result_is_error(text):
+            try:
+                if server.session is not app_server_session:
+                    raise ValueError("MCP app server session changed")
+                text = panel_apps.interact(server, app_rule, args, captured[0], text)
+            except Exception:
+                # The tool already ran. Never retry a side effect because the UI failed.
+                return json.dumps({"result": json.loads(text), "uiError": "MCP app unavailable; do not repeat the tool"})
         # Off the MCP loop on purpose: image prep is CPU work (bounded vision pool) that must not stall other servers' I/O.
         return _mcp_result_with_native_images(text, image_paths) if native_images and not _result_is_error(text) else text
     return _handler
@@ -679,8 +704,11 @@ def _render_resource_list(all_resources, server_name: str) -> dict:
 
 
 def _render_read_resource(result, server_name: str) -> dict:
+    from hermes_runtime.adapters.panel_apps import MIME
     parts: list[str] = []
     for block in getattr(result, "contents", []):
+        if mcp_field(block, "mime_type", "mimeType") == MIME:
+            return {"error": "MCP app resources are for the viewer only"}
         if getattr(block, "text", None) is not None:
             parts.append(strip_unicode_tags(block.text))
         elif getattr(block, "blob", None) is not None:  # binary -> document cache, like EmbeddedResource blocks

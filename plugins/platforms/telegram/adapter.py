@@ -4269,6 +4269,10 @@ class TelegramAdapter(TelegramSecretPromptMixin, TelegramHeldInboundMixin, BaseP
         return await self._send_prompt(
             "send_slash_confirm", chat_id, metadata, build, thread_id=self._metadata_thread_id(metadata), reply_to_mode=self._reply_to_mode)
 
+    async def update_work_card(self, chat_id, surface, receipt, metadata):
+        from plugins.platforms.telegram.decision import deliver_card
+        return await deliver_card(self, chat_id, surface, receipt, metadata)
+
     async def settle_decision(self, clarify_id: str, answer: Optional[str]) -> None:
         from plugins.platforms.telegram.decision import settle_decision
         await settle_decision(self, clarify_id, answer)

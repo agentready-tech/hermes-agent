@@ -182,3 +182,58 @@ def test_panel_turn_runner_silence_buffer_and_interim_filter():
     assert published == []
     tr._finish_stream_consumer({'final_response': 'No', 'messages': []}, [], None)
     assert published == [('message.delta', {'text': 'No'})]
+
+
+@pytest.mark.asyncio
+async def test_resume_in_flight_card_before_turn_commit_preserves_archive_cursor(main_home, monkeypatch):
+    from hermes_runtime.standalone.surfaces import decision
+    from tui_gateway.contracts.canonical_sessions import CanonicalSnapshot
+
+    home, db = main_home
+    authority, connection = runtime(home, db, monkeypatch)
+    request = {"id": 1, "method": "session.resume", "params": {"session_id": MAIN, "history_native": True}}
+    first = (await connection.dispatch(request))["result"]
+    generation = first["execution_generation"]
+    authority.executing[MAIN] = generation
+    surface = decision({"blocks": [{"component": "Text", "text": "In progress"}], "display_only": True})
+    for revision in (1, 2):
+        surface[1]["updateComponents"]["revision"] = revision
+        authority.publish_execution(MAIN, generation, "surface.update", {"surface": json.loads(json.dumps(surface))})
+    authority.publish_execution(MAIN, generation + 1, "surface.update", {"surface": []})
+    from gateway.run_turn_progress import publish_worker_tool_event
+    for rev in (1, 3, 2):
+        assert publish_worker_tool_event(authority, MAIN, generation, {
+            "type": "tool.complete", "tool_call_id": str(rev), "name": "todo_list", "args": {}, "is_error": False,
+            "result": json.dumps({"todos": [{"content": "Check", "status": "in_progress"}], "revision": rev})})
+    result = (await connection.dispatch(request))["result"]
+    assert result["history"] == first["history"]
+    typed = CanonicalSnapshot.model_validate(result)
+    assert len(typed.messages) == len(first["messages"]) + 2
+    assert result["messages"][-2]["tool_view"]["revision"] == 3
+    assert typed.messages[-1].content["responses"][0]["surface"] == surface
+
+
+def test_display_results_from_real_history(main_home):
+    from hermes_runtime.adapters.tool_views import tool_view
+    home, db = main_home
+    plan = {"revision": 2, "todos": [{"content": "Check prices", "status": "in_progress", "id": "p"}]}
+    calls = [
+        ("todo_list", {}, plan),
+        ("tool_call", {"calls": [{"name": "todo_list", "arguments": {}}]}, plan),
+        ("web_search", {}, {"data": {"web": [{"title": "Source", "url": "https://example.org"},
+            {"title": "bad", "url": "javascript:alert(1)"}, {"title": "bad", "url": "https://user:pw@example.org"}]}}),
+        ("terminal", {}, {"exit_code": 2, "output": "private output"}),
+        ("read_file", {"path": "docs/item.txt"}, {"total_lines": 12, "content": "private output"}),
+    ]
+    for i, (name, args, result) in enumerate(calls):
+        db.append_messages_batch(MAIN, [
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": str(i), "function": {"name": name, "arguments": json.dumps(args)}}]},
+            {"role": "tool", "tool_call_id": str(i), "content": json.dumps(result)}])
+    page = history_page(db, MAIN, home)
+    views = [r.get("tool_view") for r in page["messages"] if r["role"] == "tool"]
+    assert views == [tool_view(*call) for call in calls]
+    assert [v["kind"] for v in views] == ["plan", "plan", "sources", "command", "file"]
+    assert views[0] == views[1]
+    assert len(views[2]["items"]) == 1
+    assert "private output" not in json.dumps(views)
