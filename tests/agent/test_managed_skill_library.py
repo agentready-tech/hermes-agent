@@ -316,14 +316,12 @@ def test_shared_read_lease_prevents_writer_gc_until_reader_finishes(home):
 
 
 def test_orchestration_requires_active_system_package_even_with_skill_view(home):
-    from agent.skill_utils import get_system_skill_names, parse_frontmatter
+    from agent.skill_utils import get_system_skill_names
     from hermes_runtime.standalone.instructions import install_main_delegation_instructions
 
     name = "dynamic-orchestration"
-    content = (Path(__file__).resolve().parents[2] / "skills/agentsee" / name / "SKILL.md").read_text()
-    metadata, _ = parse_frontmatter(content)
-    package = {"name": name, "description": metadata["description"], "kind": "system",
-               "files": [{"path": "SKILL.md", "content": content}]}
+    package = skill(name)
+    content = package["files"][0]["content"]
 
     def route_count():
         agent = SimpleNamespace(valid_tool_names={"skill_view"})
