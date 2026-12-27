@@ -86,6 +86,16 @@ def test_first_request_installs_common_policy_without_managed_adapter_or_skill(r
         agent.close()
 
 
+@pytest.fixture
+def published_skills(runtime, monkeypatch):
+    import os
+    from tests.agent.test_managed_skill_library import publish, skill
+
+    monkeypatch.setattr("agent.skill_library._CUSTODIAN_UID", os.getuid())
+    publish(runtime[0], [skill("agentsee-google-browser-login"), skill("dynamic-orchestration")])
+
+
+@pytest.mark.usefixtures("published_skills")
 @pytest.mark.parametrize("prompt", ["Sign in to my Google account in the browser", "What is 2 + 2?"])
 def test_first_request_exposes_skill_view_without_prior_catalog_or_skill_read(runtime, monkeypatch, prompt):
     _, db, seen = runtime
@@ -180,6 +190,7 @@ def test_assigned_workers_do_not_get_main_routing_policy(runtime, monkeypatch, r
         agent.close()
 
 
+@pytest.mark.usefixtures("published_skills")
 def test_resumed_prefix_old_rows_and_compressed_main_lineage_stay_intact(runtime):
     home, db, seen = runtime
     legacy = "Previously saved immutable system bytes."
@@ -242,6 +253,7 @@ def test_personality_reinstall_keeps_common_policy_once(runtime, monkeypatch, ma
         agent.close()
 
 
+@pytest.mark.usefixtures("published_skills")
 def test_review_fork_can_inherit_suffix_without_becoming_main(runtime):
     _, db, seen = runtime
     db.create_session("ordinary-main", source="cli")
