@@ -5041,6 +5041,17 @@ export interface CanonicalResumeParams {
   display_projection?: boolean
   history_native?: boolean
 }
+export interface PanelAppCallParams {
+  session_id: string
+  instance: string
+  token: string
+  name: string
+  arguments: Record<string, unknown>
+  approved: true
+}
+export interface PanelAppCallResult {
+  accepted: true
+}
 export interface PanelHistoryParams {
   profile?: string | null
   session_id: string
@@ -6110,6 +6121,18 @@ export interface PetHatchProgressPayload {
 }
 /** ``change_watcher._CHANGE_WATCHES`` payload fn — ``{}`` for every watch except pet.changed. */
 export type ChangeSignalPayload = Record<string, unknown>
+export interface PanelAppOpenPayload {
+  app: Record<string, unknown>
+}
+export interface PanelAppClosedPayload {
+  instance: string
+}
+export interface PanelAppResultPayload {
+  instance: string
+  token: string
+  result?: Record<string, unknown> | null
+  failed?: boolean | null
+}
 export type PanelSubagentsChanged = Record<string, never>
 export type ConnectorErrorReason = 'INVALID_PARAMS' | 'NOT_OWNER' | 'UNSUPPORTED_RUNTIME' | 'CONNECTOR_REQUEST_FAILED' | 'INVALID_CONNECTOR_RESPONSE' | 'UNKNOWN_TARGET' | 'LINK_STILL_VALID' | 'REISSUE_REFUSED' | 'UNKNOWN_OPERATION' | 'INVALID_ANSWER' | 'NEEDS_NOUS_AUTH' | 'CONNECTOR_NOT_FOUND' | 'TOOLS_UNAVAILABLE' | 'CONNECTORS_UNAVAILABLE' | 'CATALOG_UNAVAILABLE' | 'ACCOUNTS_UNAVAILABLE' | 'CONNECTION_NOT_FOUND' | 'POLICY_UNAVAILABLE' | 'POLICY_CONFLICT' | 'FORBIDDEN_SCOPE' | 'ORG_REQUIRED' | 'ORG_ACCESS_DENIED' | 'INVALID_POLICY' | 'ALIAS_TAKEN'
 
@@ -6924,6 +6947,7 @@ export interface CanonicalRpcMethods {
   'image.attach_bytes': { params: ImageAttachBytesParams; result: CanonicalAttachedImageResult }
   /** Native-owner only: admit the dispatcher's current claim on a kanban task. */
   'kanban.run': { params: KanbanRunParams; result: KanbanRunResult }
+  'panel.app.call': { params: PanelAppCallParams; result: PanelAppCallResult }
   'panel.history.before': { params: PanelHistoryParams; result: PanelHistoryResult }
   'panel.prompt.submit': { params: PanelSubmitParams; result: PanelSubmitResult }
   'panel.subagents.assignments': { params: PanelAssignmentPageParams; result: PanelAssignmentList }
@@ -6992,6 +7016,7 @@ export const CANONICAL_RPC_METHODS = [
   'groups.retry',
   'image.attach_bytes',
   'kanban.run',
+  'panel.app.call',
   'panel.history.before',
   'panel.prompt.submit',
   'panel.subagents.assignments',
@@ -7214,6 +7239,12 @@ export interface BackendGatewayEventMap {
   'subagent.thinking': SubagentEventPayload
   /** A child called a tool. */
   'subagent.tool': SubagentEventPayload
+  /** A live app handle was retired. */
+  'surface.app.closed': PanelAppClosedPayload
+  /** An approved app opened in the live chat. */
+  'surface.app.open': PanelAppOpenPayload
+  /** Private result of an approved app action. */
+  'surface.app.result': PanelAppResultPayload
   /** An agent-owned background process closed. */
   'terminal.close': TerminalClosePayload
   /** Legacy thinking-text chunk (thinking_callback). */
@@ -7309,6 +7340,9 @@ export const GATEWAY_EVENT_TYPES = [
   'subagent.start',
   'subagent.thinking',
   'subagent.tool',
+  'surface.app.closed',
+  'surface.app.open',
+  'surface.app.result',
   'terminal.close',
   'thinking.delta',
   'tip.show',

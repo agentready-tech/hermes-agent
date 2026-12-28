@@ -24960,6 +24960,135 @@
         "title": "PaneRevealPayload",
         "type": "object"
       },
+      "PanelAppCallParams": {
+        "additionalProperties": false,
+        "properties": {
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "instance": {
+            "title": "Instance",
+            "type": "string"
+          },
+          "token": {
+            "title": "Token",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "arguments": {
+            "additionalProperties": true,
+            "title": "Arguments",
+            "type": "object"
+          },
+          "approved": {
+            "const": true,
+            "title": "Approved",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "session_id",
+          "instance",
+          "token",
+          "name",
+          "arguments",
+          "approved"
+        ],
+        "title": "PanelAppCallParams",
+        "type": "object"
+      },
+      "PanelAppCallResult": {
+        "additionalProperties": false,
+        "properties": {
+          "accepted": {
+            "const": true,
+            "title": "Accepted",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "accepted"
+        ],
+        "title": "PanelAppCallResult",
+        "type": "object"
+      },
+      "PanelAppClosedPayload": {
+        "additionalProperties": false,
+        "properties": {
+          "instance": {
+            "title": "Instance",
+            "type": "string"
+          }
+        },
+        "required": [
+          "instance"
+        ],
+        "title": "PanelAppClosedPayload",
+        "type": "object"
+      },
+      "PanelAppOpenPayload": {
+        "additionalProperties": false,
+        "properties": {
+          "app": {
+            "additionalProperties": true,
+            "title": "App",
+            "type": "object"
+          }
+        },
+        "required": [
+          "app"
+        ],
+        "title": "PanelAppOpenPayload",
+        "type": "object"
+      },
+      "PanelAppResultPayload": {
+        "additionalProperties": false,
+        "properties": {
+          "instance": {
+            "title": "Instance",
+            "type": "string"
+          },
+          "token": {
+            "title": "Token",
+            "type": "string"
+          },
+          "result": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Result"
+          },
+          "failed": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Failed"
+          }
+        },
+        "required": [
+          "instance",
+          "token"
+        ],
+        "title": "PanelAppResultPayload",
+        "type": "object"
+      },
       "PanelAssignment": {
         "additionalProperties": false,
         "properties": {
@@ -48262,6 +48391,24 @@
       }
     },
     {
+      "name": "panel.app.call",
+      "summary": "",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/PanelAppCallParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/PanelAppCallResult"
+        }
+      }
+    },
+    {
       "name": "panel.history.before",
       "summary": "",
       "params": [
@@ -49917,6 +50064,42 @@
           "name": "payload",
           "schema": {
             "$ref": "#/components/schemas/SubagentEventPayload"
+          }
+        }
+      ]
+    },
+    {
+      "name": "surface.app.closed",
+      "summary": "A live app handle was retired.",
+      "params": [
+        {
+          "name": "payload",
+          "schema": {
+            "$ref": "#/components/schemas/PanelAppClosedPayload"
+          }
+        }
+      ]
+    },
+    {
+      "name": "surface.app.open",
+      "summary": "An approved app opened in the live chat.",
+      "params": [
+        {
+          "name": "payload",
+          "schema": {
+            "$ref": "#/components/schemas/PanelAppOpenPayload"
+          }
+        }
+      ]
+    },
+    {
+      "name": "surface.app.result",
+      "summary": "Private result of an approved app action.",
+      "params": [
+        {
+          "name": "payload",
+          "schema": {
+            "$ref": "#/components/schemas/PanelAppResultPayload"
           }
         }
       ]

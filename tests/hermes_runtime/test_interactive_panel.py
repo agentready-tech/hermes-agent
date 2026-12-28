@@ -177,52 +177,38 @@ def test_approved_mcp_resource_and_single_use_callback(monkeypatch, tmp_path):
         "_call_tool_racing_stdio_death",
         lambda srv, name, tool, args: srv.session.call_tool(tool, arguments=args),
     )
-    seen = []
-
-    def reply(turn, params, timeout):
-        app = params["mcpApp"]
-        seen.append(dict(app))
+    frames = []
+    live, turn = app_viewer(frames)
+    handler = handlers._make_tool_handler("catalog", "find", 10, native_images=True)
+    with panel_apps.viewer_scope(turn):
+        text = handler({"query": "item"})
+        assert "<b>" not in text and "uiError" not in text
+        assert session.call_tool.await_count == 1
+        assert frames[0]["params"]["type"] == "surface.app.open"
+        app = frames[0]["params"]["payload"]["app"]
         assert app["html"] == "<b>App</b>"
         assert [t["name"] for t in app["tools"]] == ["select"]
-        action = (
-            dict(type="call", name="select", arguments={"item": 2}, approved=True, id=2)
-            if len(seen) == 1
-            else dict(type="context", data={"selected": 2})
-        )
-        return {"q0": json.dumps(dict(action, instance=app["instance"]))}
-
-    monkeypatch.setattr(panel_interaction, "request", reply)
-    handler = handlers._make_tool_handler("catalog", "find", 10, native_images=True)
-    with panel_apps.viewer_scope(
-        SimpleNamespace(_publish_execution=lambda *args: True)
-    ):
-        text = handler({"query": "item"})
-        assert json.loads(text)["userSubmittedAppData"] == {"selected": 2}
-        assert "<b>" not in text and seen[1]["reply"]["result"][
-            "structuredContent"
-        ] == {"count": 3}
-        assert session.call_tool.await_count == 2 and read.await_count == 1
-        server._config["url"] = "https://other.invalid"
-        assert not panel_apps.match(server, "find")
-        server._config["url"] = rule["endpoint"]
         assert not panel_apps.match(server, "drop")
-        monkeypatch.setattr(
-            panel_interaction,
-            "request",
-            lambda turn, p, t: {
-                "q0": json.dumps(
-                    dict(
-                        instance=p["mcpApp"]["instance"],
-                        type="call",
-                        name="drop",
-                        arguments={},
-                        approved=True,
-                    )
-                )
-            },
-        )
-        assert "uiError" in json.loads(handler({}))
-        assert session.call_tool.await_count == 3
+    handle = live.panel_apps[app["instance"]]
+    assert handle.call("select", {"item": 2})["structuredContent"] == {"count": 3}
+    with pytest.raises(ValueError):
+        handle.call("drop", {})
+    server._config["url"] = "https://other.invalid"
+    with pytest.raises(ValueError):
+        handle.call("select", {})
+    assert session.call_tool.await_count == 2 and read.await_count == 1
+
+
+def app_viewer(frames):
+    from gateway.session_authority import LiveSession
+    from hermes_runtime.sessions import HOME_SESSION_ID
+
+    live = LiveSession(source=None, route="test")
+    live.event_stream.fanout = SimpleNamespace(
+        transports=lambda: [1], write=frames.append
+    )
+    authority = SimpleNamespace(sessions={HOME_SESSION_ID: live})
+    return live, SimpleNamespace(_approval_owner=(authority, HOME_SESSION_ID, 1))
 
 
 def test_preview_streams_template_as_the_note_arrives():
@@ -264,7 +250,6 @@ def test_sdk_app_roundtrip(monkeypatch, tmp_path):
     monkeypatch.setattr(panel_apps, "CATALOG", policy)
     monkeypatch.setattr(hermes, "enabled", lambda: True)
     from gateway.config import Platform
-    from gateway.session_sudo_prompt import resolve
     from hermes_runtime.sessions import HOME_SESSION_ID
 
     sdk = MCPServer("store")
@@ -289,41 +274,9 @@ def test_sdk_app_roundtrip(monkeypatch, tmp_path):
     def private() -> str:
         raise AssertionError("not for app")
 
-    def reply(turn, params, timeout):
-        app = params["mcpApp"]
-        assert app["html"] == "<main>Catalog</main>"
-        assert app["result"]["_meta"]["uiOnly"] == "hidden"
-        assert [t["name"] for t in app["tools"]] == ["select"]
-        if "reply" in app:
-            assert app["reply"]["result"]["content"][0]["text"] == "selected"
-            return {"q0": "close"}
-        return {
-            "q0": json.dumps(
-                dict(
-                    type="call",
-                    name="select",
-                    arguments={"item": "A"},
-                    approved=True,
-                    id=1,
-                    instance=app["instance"],
-                )
-            )
-        }
-
-    def viewer(frame):
-        assert frame["method"] == "clarify"
-        answer = reply(turn, frame["params"]["questions"][0], 300)
-        response = {
-            "id": frame["id"],
-            "result": {"outcome": "submitted", "answers": answer},
-        }
-        assert not resolve(response, session_ok=lambda sid: False)
-        assert resolve(response, session_ok=lambda sid: sid == HOME_SESSION_ID)
-        assert not resolve(response)
-
-    fanout = SimpleNamespace(transports=lambda: [viewer], write=viewer)
-    live = SimpleNamespace(event_stream=SimpleNamespace(fanout=fanout))
-    authority = SimpleNamespace(sessions={HOME_SESSION_ID: live})
+    frames = []
+    live, viewer = app_viewer(frames)
+    authority = viewer._approval_owner[0]
     agent = SimpleNamespace(_interrupt_requested=False)
     ctx = SimpleNamespace(
         source=SimpleNamespace(platform=Platform.LOCAL),
@@ -381,8 +334,49 @@ def test_sdk_app_roundtrip(monkeypatch, tmp_path):
                     and "hidden" not in text
                     and "Catalog" not in text
                 )
-                assert calls == ["A"]
+                assert not calls
                 agent._interrupt_requested = True
                 assert not panel_interaction.active(turn)
+            app = frames[0]["params"]["payload"]["app"]
+            assert app["html"] == "<main>Catalog</main>"
+            assert app["result"]["_meta"]["uiOnly"] == "hidden"
+            assert [t["name"] for t in app["tools"]] == ["select"]
+            from hermes_runtime.adapters import main_history
+            from hermes_state_runtime import RuntimeStoreError
+
+            monkeypatch.setattr(
+                main_history, "require_history_owner", lambda c, r: None
+            )
+            authority.authorize = lambda *args: None
+            replies = []
+            conn = SimpleNamespace(
+                authority=authority,
+                subscriptions={HOME_SESSION_ID: True},
+                actor=SimpleNamespace(capabilities={"session:respond"}),
+                transport=SimpleNamespace(write=replies.append),
+            )
+            ref = SimpleNamespace(session_id=HOME_SESSION_ID)
+            params = dict(
+                session_id=HOME_SESSION_ID,
+                instance=app["instance"],
+                token="a" * 32,
+                name="select",
+                arguments={"item": "A"},
+                approved=True,
+            )
+            for invalid in (dict(approved=False), dict(instance="b" * 32)):
+                with pytest.raises(RuntimeStoreError):
+                    await panel_apps.rpc(conn, ref, {**params, **invalid})
+            assert await panel_apps.rpc(conn, ref, params) == {"accepted": True}
+            assert not calls
+            with pytest.raises(RuntimeStoreError):
+                await panel_apps.rpc(conn, ref, params)
+            await live.panel_apps[app["instance"]].task
+            assert calls == ["A"]
+            assert replies[0]["params"]["type"] == "surface.app.result"
+            payload = replies[0]["params"]["payload"]
+            assert payload["token"] == params["token"]
+            assert payload["result"]["content"][0]["text"] == "selected"
+            assert len(frames) == 1
 
     asyncio.run(exercise())

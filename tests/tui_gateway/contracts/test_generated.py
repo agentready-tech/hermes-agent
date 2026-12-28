@@ -78,7 +78,8 @@ def emitted_event_names() -> set[str]:
     names.update(_SETUP_READY.findall(_read(REPO / "hermes_cli" / "free_tier_bootstrap.py")))
     names.update(_FREE_TIER_CHALLENGE.findall(_read(REPO / "hermes_cli" / "anon_challenge.py")))
     names.update(_LOCAL_VIEWER_PUBLISH.findall(_read(REPO / "gateway" / "local_viewer_events.py")))
-    names.update(_AUTHORITY_PUBLISH.findall(_read(REPO / "hermes_runtime" / "adapters" / "main_subagents.py")))
+    for adapter in ("main_subagents.py", "panel_apps.py"):
+        names.update(_AUTHORITY_PUBLISH.findall(_read(REPO / "hermes_runtime" / "adapters" / adapter)))
     return names
 
 

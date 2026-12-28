@@ -186,6 +186,8 @@ class AuthorityConnection:
         from hermes_runtime.adapters.main_assignments import handlers as assignment_handlers
         handlers.update(assignment_handlers(self))
         from hermes_runtime.adapters.main_history import rpc as history_read
+        from hermes_runtime.adapters.panel_apps import rpc as app_call
+        handlers['panel.app.call'] = partial(app_call, self)
         handlers['panel.history.before'] = partial(history_read, self)
         handlers['panel.prompt.submit'] = partial(self.submit, panel_followup=True)
         return handlers
