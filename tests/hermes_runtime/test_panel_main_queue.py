@@ -417,3 +417,39 @@ async def test_panel_work_card_stays_in_panel_on_telegram_owned_main(main_chat):
         assert request["params"]["questions"][0]["surface"][0]["createSurface"]["surfaceId"] == sid
         await async_wait_until(lambda: frames[-1].get("method") == "event", timeout=5, what="settled card")
         assert frames[-1]["params"]["payload"]["answer"] == "B"
+
+
+@pytest.mark.asyncio
+async def test_slow_mcp_app_does_not_hold_main_chat(main_chat):
+    from hermes_runtime.sessions import HOME_SESSION_ID
+    from hermes_state_runtime import list_session_admissions
+
+    chat, authority, db, _ = main_chat
+    await chat.snapshot()
+    started, release = threading.Event(), threading.Event()
+
+    def save(name, arguments):
+        started.set()
+        assert release.wait(5)
+        return {'content': [{'type': 'text', 'text': 'saved'}]}
+
+    app = SimpleNamespace(task=None, call=save)
+    live = authority.sessions[HOME_SESSION_ID]
+    instance = 'c' * 32
+    live.panel_apps[instance] = app
+    receipt = await chat.dispatch({'method': 'panel.app.call', 'params': {
+        'session_id': HOME_SESSION_ID, 'instance': instance, 'token': 'd' * 32,
+        'approved': True, 'name': 'save', 'arguments': {},
+    }})
+    assert receipt == {'accepted': True}
+    task = app.task
+    try:
+        assert await asyncio.to_thread(started.wait, 2)
+        assert not (await chat.snapshot())['open_requests']
+        await chat.dispatch({'method': 'prompt.submit', 'params': {'session_id': HOME_SESSION_ID,
+            'submission_id': 'while-saving', 'text': 'Continue working'}})
+        assert not task.done()
+        assert [row['request_id'] for row in list_session_admissions(db, session_id=HOME_SESSION_ID)] == ['while-saving']
+    finally:
+        release.set()
+        await task

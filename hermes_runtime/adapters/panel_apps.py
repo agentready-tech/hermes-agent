@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+from dataclasses import dataclass
 import re
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -137,7 +139,7 @@ def approved_tools(server, rule: dict) -> list[dict]:
 
 
 def interact(server, rule, args, result, text):
-    """A series of single-use viewer replies. Tools stay on the original authorized server."""
+    """Publish only to live viewers. Never retain the turn or wait for the UI."""
     turn = _turn.get()
     session = server.session
     app = {
@@ -154,41 +156,61 @@ def interact(server, rule, args, result, text):
     }
     if len(json.dumps(app, ensure_ascii=False).encode()) > 2_500_000:
         raise ValueError("MCP UI payload exceeds 2.5 MB")
-    try:
-        return _converse(turn, app, rule, server, session, text)
-    finally:
-        turn._publish_execution("surface.app.closed", {"instance": app["instance"]})
-
-
-def _converse(turn, app, rule, server, session, text):
-    from hermes_runtime.adapters.panel_interaction import request
-    from tools.mcp_tool_handlers import _make_tool_handler
-
-    for _ in range(24):
-        reply = request(turn, {"mcpApp": app}, 300).get("q0")
-        if not reply or reply == "close":
-            return text
-        if not isinstance(reply, str) or len(reply) > 8000:
-            raise ValueError("Invalid app reply")
-        action = json.loads(reply)
-        if not isinstance(action, dict) or action.get("instance") != app["instance"]:
-            raise ValueError("Stale app reply")
-        if action.get("type") == "context":
-            return json.dumps(
-                {
-                    "toolResult": json.loads(text),
-                    "userSubmittedAppData": action["data"],
-                },
-                ensure_ascii=False,
+    authority, sid, _ = turn._approval_owner
+    live = authority.sessions[sid]
+    events = live.event_stream
+    with events.lock:
+        if not events.fanout.transports():
+            raise ValueError("No active viewer")
+        if len(live.panel_apps) >= 8:
+            oldest = next(
+                (key for key, entry in live.panel_apps.items() if not entry.task), None
             )
-        name, params = action.get("name"), action.get("arguments")
+            if oldest is None:
+                raise ValueError("Too many active apps")
+            del live.panel_apps[oldest]
+            events.fanout.write(
+                _event(
+                    sid, event_type="surface.app.closed", payload={"instance": oldest}
+                )
+            )
+        live.panel_apps[app["instance"]] = _App(server, session, rule)
+        events.fanout.write(
+            _event(sid, event_type="surface.app.open", payload={"app": app})
+        )
+    return text
+
+
+def _event(sid, *, event_type, payload):
+    from tui_gateway.contracts.registry import check_payload
+
+    check_payload(event_type, payload)
+    return {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+            "type": event_type,
+            "session_id": sid,
+            "payload": payload,
+        },
+    }
+
+
+@dataclass
+class _App:
+    server: object
+    session: object
+    rule: dict
+    task: asyncio.Task | None = None
+
+    def call(self, name, arguments):
+        from tools.mcp_tool_handlers import _make_tool_handler
+
+        server = self.server
         if (
-            action.get("type") != "call"
-            or action.get("approved") is not True
-            or not isinstance(params, dict)
-            or server.session is not session
-            or rule not in rules(server)
-            or name not in {t["name"] for t in approved_tools(server, rule)}
+            server.session is not self.session
+            or self.rule not in rules(server)
+            or name not in {t["name"] for t in approved_tools(server, self.rule)}
         ):
             raise ValueError("Unapproved MCP app call")
         captured = []
@@ -196,14 +218,69 @@ def _converse(turn, app, rule, server, session, text):
             server.name,
             name,
             server.tool_timeout,
-            app_session=session,
+            app_session=self.session,
             app_results=captured,
         )
-        handler(params)
+        handler(arguments)
         if not captured:
             raise ValueError("MCP tool unavailable")
         response = view_result(captured[0])
         if len(json.dumps(response, ensure_ascii=False).encode()) > 128000:
             raise ValueError("MCP response too large")
-        app["reply"] = {"id": action["id"], "result": response}
-    raise ValueError("MCP app interaction limit reached")
+        return response
+
+
+async def rpc(connection, ref, params):
+    """The gateway reads its socket serially. A slow app must not queue chat behind it."""
+    from hermes_runtime.adapters.main_history import require_history_owner
+    from hermes_state_runtime import RuntimeStoreError
+
+    require_history_owner(connection, ref)
+    sid = ref.session_id
+    if (
+        sid not in connection.subscriptions
+        or "session:respond" not in connection.actor.capabilities
+    ):
+        raise RuntimeStoreError("permission_denied")
+    connection.authority.authorize(connection.actor, ref, "session:respond")
+    instance, token = params.get("instance"), params.get("token")
+    name, arguments = params.get("name"), params.get("arguments")
+    if (
+        set(params)
+        != {"session_id", "instance", "token", "name", "arguments", "approved"}
+        or params["approved"] is not True
+        or not isinstance(arguments, dict)
+        or not isinstance(name, str)
+        or not name
+        or len(name) > 256
+        or not all(
+            isinstance(v, str) and re.fullmatch("[a-f0-9]{32}", v)
+            for v in (instance, token)
+        )
+        or len(json.dumps(arguments, ensure_ascii=False).encode()) > 128000
+    ):
+        raise RuntimeStoreError("invalid_params")
+    live = connection.authority.sessions[sid]
+
+    async def execute():
+        payload = {"instance": instance, "token": token}
+        try:
+            payload["result"] = await asyncio.to_thread(app.call, name, arguments)
+        except Exception:
+            payload["failed"] = True
+        finally:
+            app.task = None
+        if (
+            sid in connection.subscriptions
+            and connection.authority.sessions.get(sid) is live
+        ):
+            connection.transport.write(
+                _event(sid, event_type="surface.app.result", payload=payload)
+            )
+
+    with live.event_stream.lock:
+        app = live.panel_apps.get(instance)
+        if app is None or app.task is not None:
+            raise RuntimeStoreError("invalid_params")
+        app.task = asyncio.create_task(execute())
+    return {"accepted": True}

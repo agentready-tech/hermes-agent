@@ -824,6 +824,25 @@ event("pairing.changed", ChangeSignalPayload, doc="Pairing state moved; refetch 
 event("bot_relay.outbox.pending", ChangeSignalPayload, doc="A bot-relay outbox envelope is queued; drain it.")
 
 
+class PanelAppOpenPayload(Payload):
+    app: dict[str, JsonValue]
+
+
+class PanelAppClosedPayload(Payload):
+    instance: str
+
+
+class PanelAppResultPayload(PanelAppClosedPayload):
+    token: str
+    result: dict[str, JsonValue] | None = None
+    failed: bool | None = None
+
+
+event("surface.app.open", PanelAppOpenPayload, doc="An approved app opened in the live chat.")
+event("surface.app.closed", PanelAppClosedPayload, doc="A live app handle was retired.")
+event("surface.app.result", PanelAppResultPayload, doc="Private result of an approved app action.")
+
+
 __all__ = [
     "BillingBlock", "BillingStepUpVerificationPayload", "BrowserControllerCancelPayload",
     "BrowserControllerCommandPayload", "BrowserProgressPayload", "ChangeSignalPayload", "ErrorPayload",

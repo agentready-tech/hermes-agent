@@ -40,6 +40,7 @@ class LiveSession:
     controls: PendingControls = field(init=False)
     # Latest in-flight snapshots until the transcript owns the turn.
     work_cards: dict = field(default_factory=dict)
+    panel_apps: dict = field(default_factory=dict)
     work_plan: dict | None = None
     # The messaging ingress tells the platform user once per pause episode (unknown head,
     # preflight refusal), not per message; the drain clears it when the FIFO moves again.

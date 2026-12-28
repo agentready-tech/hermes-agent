@@ -111,6 +111,8 @@ class MainChat:
             return await self.client.rpc(method, **params)
         if not self.session_id or params.get('session_id') != self.session_id:
             raise ValueError('Resume the main conversation first')
+        if method == 'panel.app.call':
+            return await self.client.rpc(method, **params)
         if method == 'panel.history.before':
             if set(params) - {'session_id', 'before', 'limit'}:
                 raise ValueError('Invalid history request')

@@ -230,6 +230,19 @@ class CanonicalSubmitParams(CanonicalSessionParams):
     clarify_batch: bool = False
 
 
+class PanelAppCallParams(Params):
+    session_id: str
+    instance: str
+    token: str
+    name: str
+    arguments: dict[str, JsonValue]
+    approved: Literal[True]
+
+
+class PanelAppCallResult(Result):
+    accepted: Literal[True]
+
+
 class PanelSubmitParams(Params):
     session_id: str
     submission_id: str
@@ -298,6 +311,7 @@ class CanonicalEventsResult(Result):
 for _name, _params, _result in (
     ('session.create', CanonicalCreateParams, CanonicalSnapshot),
     ('session.resume', CanonicalResumeParams, CanonicalSnapshot),
+    ('panel.app.call', PanelAppCallParams, PanelAppCallResult),
     ('panel.history.before', PanelHistoryParams, PanelHistoryResult),
     ('session.list', CanonicalListParams, CanonicalListResult),
     ('session.interrupt', CanonicalControlParams, CanonicalSessionHandle),
