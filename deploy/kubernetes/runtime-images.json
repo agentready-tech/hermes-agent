@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "defaultRuntimeVersion": "2026.12.28.1",
+  "defaultRuntimeVersion": "2026.12.29.1",
   "versions": {
     "af0266796d58-mail-replies": {
       "image": "ghcr.io/agentready-tech/agentsee-hermes-kubernetes@sha256:e2abde50c28c20919210f766546a0857f4620f077a476433ee14d558718da7ef",
@@ -5960,6 +5960,44 @@
         "productionTestsPerformed": false
       },
       "description": "Keep main chat available while MCP Apps are open.",
+      "sandboxImage": "ghcr.io/agentready-tech/agentsee-worker-sandbox@sha256:d2fcb117ec8673d601a01804941ce3b34974d91a12f4434129e45a48145bc6a2",
+      "publisherRecipe": "agentready-tech/AgentReady:.github/workflows/agentsee-hermes-release.yml"
+    },
+    "2026.12.29.1": {
+      "image": "ghcr.io/agentready-tech/agentsee-worker-hermes@sha256:fd63aae8665b936fc400613b83729c1d46a89beb246dad93ae941681f8ba53f4",
+      "tag": "ghcr.io/agentready-tech/agentsee-worker-hermes:2026.12.29.1",
+      "configDigest": "sha256:de878e3e0eb5d6e2223882a1e34174481e63c7730995af652a49ee117394d516",
+      "platform": "linux/amd64",
+      "sourceRevision": "87753e146a4502bdf631f583c26396ffcb112c38",
+      "runtimePolicy": "shared-per-worker",
+      "distribution": {
+        "registryImage": "ghcr.io/agentready-tech/agentsee-worker-hermes@sha256:fd63aae8665b936fc400613b83729c1d46a89beb246dad93ae941681f8ba53f4",
+        "registryTag": "ghcr.io/agentready-tech/agentsee-worker-hermes:2026.12.29.1",
+        "digest": "sha256:fd63aae8665b936fc400613b83729c1d46a89beb246dad93ae941681f8ba53f4",
+        "configDigest": "sha256:de878e3e0eb5d6e2223882a1e34174481e63c7730995af652a49ee117394d516",
+        "sourceRevision": "87753e146a4502bdf631f583c26396ffcb112c38",
+        "sourceRepository": "agentready-tech/hermes-agent",
+        "packagePublisherRepository": "agentready-tech/AgentReady",
+        "private": false,
+        "packageVisibility": "public",
+        "pullVerified": true,
+        "runtimePolicy": "shared-per-worker",
+        "fullSourceBuild": true,
+        "workflowRunId": 52526954525,
+        "workflowAttempt": 1,
+        "delivery": "kubernetes-native-ghcr-pull",
+        "ordinaryRolloutReadiness": true,
+        "productionTestsPerformed": false,
+        "previousRuntimeImage": "ghcr.io/agentready-tech/agentsee-worker-hermes@sha256:1cacef44d1d1e358e576f0aaef5fe01458c2c53a1115ee0d7d309bfcc81290c5",
+        "deployRunId": 52530277773
+      },
+      "validation": {
+        "runtimeReady": true,
+        "futureDefaultConfigured": true,
+        "releaseRegressionTestsPassed": 603,
+        "productionTestsPerformed": false
+      },
+      "description": "Run Kubernetes Desktop as pn and recover from failed Chromium probes.",
       "sandboxImage": "ghcr.io/agentready-tech/agentsee-worker-sandbox@sha256:d2fcb117ec8673d601a01804941ce3b34974d91a12f4434129e45a48145bc6a2",
       "publisherRecipe": "agentready-tech/AgentReady:.github/workflows/agentsee-hermes-release.yml"
     }
