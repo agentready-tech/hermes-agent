@@ -49,7 +49,7 @@ for name, source in json.load(sys.stdin).items():
 
 # The user desktop processes run as inside the sandbox image. nikolaik (and hermes-sandbox:desktop on top of
 # it) ships uid 1000 `pn`; a root Xvnc/Chromium/cua-driver is the wrong shape (Chromium refuses the sandbox,
-# AT-SPI wants a user session). Falls back to the exec default when the image has no such user.
+# AT-SPI wants a user session). Kubernetes and Firecracker require this account.
 DESKTOP_USER = "pn"
 _REQUIRED = ("Xvnc", "xfwm4", "xfce4-panel", "xfdesktop", "xfsettingsd", "dbus-run-session", "xauth", "xdpyinfo", "xprop")
 SANDBOX_IMAGE_HINT = "nousresearch/hermes-sandbox:desktop"
@@ -259,13 +259,24 @@ _CHROMIUM_PROBE = (
 
 def chromium_executable(env: Any) -> Optional[str]:
     """Path of the Playwright Chromium agent-browser uses inside ``env`` (the dock's Browser icon must run
-    the same binary), or None when the image has none. Cached on the env."""
+    the same binary). Kubernetes requires a working browser before desktop launch."""
+    from tools.environments.kubernetes import KubernetesEnvironment
+
     cached = getattr(env, "_bd_chromium", "unset")
     if cached != "unset":
         return cached
-    proc = streams.run_in(env, ["bash", "-c", 'printf "%s\\n" "$HOME"; ' + _CHROMIUM_PROBE],
-                          user=_user_for(env), timeout=20)
+    argv = ["bash", "-c", 'printf "%s\\n" "$HOME"; ' + _CHROMIUM_PROBE]
+    user = _user_for(env)
+    proc = streams.run_in(env, argv, user=user, timeout=20)
+    # The shell prints HOME before searching. Retry only a failed exec with no
+    # output, within the existing launch budget, never the browser launch itself.
+    if isinstance(env, KubernetesEnvironment) and proc.returncode and not proc.stdout:
+        proc = streams.run_in(env, argv, user=user, timeout=5)
     home, _, exe = proc.stdout.decode("utf-8", "replace").partition("\n")
+    if isinstance(env, KubernetesEnvironment) and (
+        proc.returncode or home != f"/home/{DESKTOP_USER}" or not exe.strip()
+    ):
+        raise RuntimeError(f"Could not verify Chromium as {DESKTOP_USER} in the Kubernetes sandbox")
     if home.startswith("/"):
         env._bd_desktop_home = home
     env._bd_chromium = (exe.strip() or None) if proc.returncode == 0 else None
@@ -303,11 +314,12 @@ def grab_jpeg(env: Any, published: dict[str, str], max_size: tuple[int, int], qu
 
 
 def _user_for(env: Any) -> Optional[str]:
-    """DESKTOP_USER when the sandbox has it, else None (exec default). Cached on the env object."""
+    """Fixed account on managed images. Only probe backends with optional desktop users."""
     from tools.environments.firecracker import FirecrackerEnvironment
+    from tools.environments.kubernetes import KubernetesEnvironment
 
-    if isinstance(env, FirecrackerEnvironment):
-        return DESKTOP_USER  # The enrolled Firecracker guest executor fixes this account.
+    if isinstance(env, (FirecrackerEnvironment, KubernetesEnvironment)):
+        return DESKTOP_USER
     cached = getattr(env, "_bd_desktop_user", "unset")
     if cached != "unset":
         return cached

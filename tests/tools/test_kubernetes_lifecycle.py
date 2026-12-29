@@ -620,6 +620,49 @@ with owner._lock('active.lock', fcntl.LOCK_SH):
     assert attempted == [lifecycle.pod_path]
 
 
+def test_desktop_and_browser_recover_as_pn_after_exec_failure(tmp_path, monkeypatch):
+    from subprocess import CompletedProcess
+    from tools.bot_desktop import sandbox_host as host
+    from tools.environments.kubernetes import KubernetesEnvironment
+
+    env = KubernetesEnvironment.__new__(KubernetesEnvironment)
+    env.kubernetes_identity = {"uid": "pod-a"}
+    marker = tmp_path / "sandbox.json"
+    monkeypatch.setattr(host, "_marker", lambda: marker)
+    monkeypatch.setattr(env, "get_temp_dir", lambda: "/tmp")
+    monkeypatch.setattr("tools.bot_desktop.browser_memory.configure", lambda _: True)
+    launches = []
+    probes = []
+
+    def execute(env, argv, *, user=None, **kwargs):
+        if argv[0] == "id":
+            return CompletedProcess(argv, 1, b"", b"pod not ready")
+        if argv == ["bash", "-s"]:
+            launches.append((user, kwargs["child_env"]["HERMES_BD_CONFIG_HOME"]))
+            if len(launches) == 1:
+                return CompletedProcess(argv, 1, b"", b"exec failed")
+            return CompletedProcess(argv, 0, b"DISPLAY=:20\n", b"")
+        probes.append(user)
+        if len(probes) == 1:
+            return CompletedProcess(argv, 0, b"/root\n/opt/chrome", b"")
+        if len(probes) == 2:
+            return CompletedProcess(argv, 1, b"", b"pod not ready")
+        return CompletedProcess(argv, 0, b"/home/pn\n/opt/chrome", b"")
+
+    monkeypatch.setattr(host.streams, "run_in", execute)
+    monkeypatch.setattr(host.streams, "probe_in", lambda *a, **kw: CompletedProcess([], 1, b"", b""))
+    with pytest.raises(RuntimeError, match="Chromium"):
+        host.chromium_executable(env)
+    assert host.chromium_executable(env) == "/opt/chrome"
+    assert probes == ["pn", "pn", "pn"]
+    assert host.browser_profile_dir(env) == "/home/pn/.hermes/bot-desktop/browser-profile"
+    with pytest.raises(RuntimeError, match="exec failed"):
+        host.start(env, "default", geometry="1440x900")
+    assert not marker.exists()
+    assert host.start(env, "default", geometry="1440x900")["DISPLAY"] == ":20"
+    assert launches == [("pn", "/home/pn/.hermes/bot-desktop/config/default")] * 2
+
+
 def test_display_start_arms_without_frames_or_human_lease(managed_sandbox, monkeypatch):
     from tools.bot_desktop import runtime
     from tools.bot_desktop.placement import Placement
