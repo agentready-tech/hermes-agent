@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "defaultRuntimeVersion": "2026.12.25.2",
+  "defaultRuntimeVersion": "2026.12.28.1",
   "versions": {
     "af0266796d58-mail-replies": {
       "image": "ghcr.io/agentready-tech/agentsee-hermes-kubernetes@sha256:e2abde50c28c20919210f766546a0857f4620f077a476433ee14d558718da7ef",
@@ -5922,6 +5922,44 @@
         "productionTestsPerformed": false
       },
       "description": "Require a scheduled check for waiting assignments and wake main when monitoring ends.",
+      "sandboxImage": "ghcr.io/agentready-tech/agentsee-worker-sandbox@sha256:d2fcb117ec8673d601a01804941ce3b34974d91a12f4434129e45a48145bc6a2",
+      "publisherRecipe": "agentready-tech/AgentReady:.github/workflows/agentsee-hermes-release.yml"
+    },
+    "2026.12.28.1": {
+      "image": "ghcr.io/agentready-tech/agentsee-worker-hermes@sha256:1cacef44d1d1e358e576f0aaef5fe01458c2c53a1115ee0d7d309bfcc81290c5",
+      "tag": "ghcr.io/agentready-tech/agentsee-worker-hermes:2026.12.28.1",
+      "configDigest": "sha256:8b736a6720f425fbfa2c48204a33dbb09bbbce1b5e0e36985893427a3fa87521",
+      "platform": "linux/amd64",
+      "sourceRevision": "e9bef428fbecafc84a72b59c8a6d965ed132bda4",
+      "runtimePolicy": "shared-per-worker",
+      "distribution": {
+        "registryImage": "ghcr.io/agentready-tech/agentsee-worker-hermes@sha256:1cacef44d1d1e358e576f0aaef5fe01458c2c53a1115ee0d7d309bfcc81290c5",
+        "registryTag": "ghcr.io/agentready-tech/agentsee-worker-hermes:2026.12.28.1",
+        "digest": "sha256:1cacef44d1d1e358e576f0aaef5fe01458c2c53a1115ee0d7d309bfcc81290c5",
+        "configDigest": "sha256:8b736a6720f425fbfa2c48204a33dbb09bbbce1b5e0e36985893427a3fa87521",
+        "sourceRevision": "e9bef428fbecafc84a72b59c8a6d965ed132bda4",
+        "sourceRepository": "agentready-tech/hermes-agent",
+        "packagePublisherRepository": "agentready-tech/AgentReady",
+        "private": false,
+        "packageVisibility": "public",
+        "pullVerified": true,
+        "runtimePolicy": "shared-per-worker",
+        "fullSourceBuild": true,
+        "workflowRunId": 52383096585,
+        "workflowAttempt": 1,
+        "delivery": "kubernetes-native-ghcr-pull",
+        "ordinaryRolloutReadiness": true,
+        "productionTestsPerformed": false,
+        "previousRuntimeImage": "ghcr.io/agentready-tech/agentsee-worker-hermes@sha256:824f8006bb496d5ef5eeb3cae50089b7fcad2a940c8c1fd0fb7e767580efcbbd",
+        "deployRunId": 52484908262
+      },
+      "validation": {
+        "runtimeReady": true,
+        "futureDefaultConfigured": true,
+        "releaseRegressionTestsPassed": 602,
+        "productionTestsPerformed": false
+      },
+      "description": "Keep main chat available while MCP Apps are open.",
       "sandboxImage": "ghcr.io/agentready-tech/agentsee-worker-sandbox@sha256:d2fcb117ec8673d601a01804941ce3b34974d91a12f4434129e45a48145bc6a2",
       "publisherRecipe": "agentready-tech/AgentReady:.github/workflows/agentsee-hermes-release.yml"
     }
